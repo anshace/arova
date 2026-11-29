@@ -8,8 +8,9 @@
 
 import { randomBytes } from "node:crypto";
 import { validateFetchTarget, type FetchPolicy } from "./web-fetch.ts";
+import { sendMail, type SmtpConfig } from "./smtp.ts";
 
-export type ChannelKind = "webhook" | "slack" | "teams" | "telegram";
+export type ChannelKind = "webhook" | "slack" | "teams" | "telegram" | "email";
 export const CHANNEL_KINDS: ChannelKind[] = ["webhook", "slack"];
 
 export type ChannelEventKind = "run" | "approval" | "test" | "digest";
@@ -29,7 +30,7 @@ export function newChannelToken(): string {
 }
 
 export function isChannelKind(value: string): value is ChannelKind {
-  return value === "webhook" || value === "slack" || value === "teams" || value === "telegram";
+  return value === "webhook" || value === "slack" || value === "teams" || value === "telegram" || value === "email";
 }
 
 /** What the browser may know about a target: its host, never its path or query. */
@@ -64,7 +65,7 @@ export function webhookPayload(kind: ChannelKind, event: ChannelEvent): Record<s
     : { text, event: event.kind, title: event.title, status: event.status, runId: event.runId ?? null, approvalId: event.approvalId ?? null };
 }
 
-export type DeliveryDeps = FetchPolicy & { fetchImpl?: typeof fetch; timeoutMs?: number; attempts?: number; retryDelayMs?: number };
+export type DeliveryDeps = FetchPolicy & { fetchImpl?: typeof fetch; timeoutMs?: number; attempts?: number; retryDelayMs?: number; smtpConfig?: SmtpConfig };
 export type DeliveryResult = { ok: boolean; status: "DELIVERED" | "FAILED" | "REFUSED"; detail: string };
 
 /** Check a target without sending: same policy as delivery, so the form can refuse before saving. */
@@ -80,6 +81,14 @@ export async function deliverToChannel(
   if (!isChannelKind(channel.kind)) return { ok: false, status: "REFUSED", detail: `Unknown channel kind "${channel.kind}".` };
   // Spec 49 — Telegram is an API, not a webhook: the bot token arrives from the vault (resolved by
   // the caller), the target is the chat id, and Telegram's own text limit applies.
+  // Spec 53 — email goes over the dependency-free SMTP client; the server config (host, auth,
+  // from address) lives in the vault as a JSON credential resolved by the caller.
+  if (channel.kind === "email") {
+    if (!deps.smtpConfig) return { ok: false, status: "REFUSED", detail: "No SMTP configuration — point the channel at a vault credential holding it." };
+    if (!/^\S+@\S+\.\S+$/.test(channel.target)) return { ok: false, status: "REFUSED", detail: "The target is not an email address." };
+    const sent = await sendMail(deps.smtpConfig, { to: channel.target, subject: `Arova · ${event.title}`, text: channelEventText(event) }, { timeoutMs: deps.timeoutMs });
+    return { ok: sent.ok, status: sent.ok ? "DELIVERED" : "FAILED", detail: sent.detail };
+  }
   if (channel.kind === "telegram") {
     if (!deps.botToken) return { ok: false, status: "REFUSED", detail: "No Telegram bot token — point the channel at a vault credential." };
     if (!/^(-?\d+|@[A-Za-z0-9_]{4,})$/.test(channel.target)) return { ok: false, status: "REFUSED", detail: "The target is not a chat id." };

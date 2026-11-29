@@ -21,7 +21,7 @@ distribution surfaces, and a failed delivery had only its ledger row — no seco
 drive in this pass confirmed the whole delivery path against the webhook family (verified live
 earlier) and the kinds now pass typecheck/tests (361/361).
 
-**Honest boundary.** **Email is deferred, not forgotten**: honest inbound requires IMAP/SMTP or a
+**Honest boundary.** Email shipped as spec 53 (dependency-free SMTP client + HMAC-verified inbound). ~~Email is deferred, not forgotten~~: honest inbound requires IMAP/SMTP or a
 provider webhook plus sender authorization (Hermes' default is the bar), which needs a dependency
 the owner has not chosen. Teams/Telegram verified against their published payload shapes; a live
 Teams/Telegram round-trip needs real webhooks to point here.

@@ -16,7 +16,7 @@ loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { agents, attentionItems, channelConnections, channels, digests, events, goals, jobs, modelUsage, routines, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
+import { agents, attentionItems, channelConnections, channels, credentials, digests, events, goals, jobs, modelUsage, routines, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
 import { slackApiBase } from "@/lib/channels/slack";
@@ -224,8 +224,15 @@ async function execute(job: JobRow) {
       if (!channel || !channel.enabled) { await finalize(job, { status: "COMPLETED" }); return; }
       const event = payload.event ? { ...payload.event, kind: payload.event.kind as "run" | "approval" | "test" | "digest" } : null;
       if (!event) { await finalize(job, null, new Error("The retry job carries no event.")); return; }
-      const botToken = channel.credentialLabel ? await vaultAuthorizationSafe(job.workspaceId, channel.credentialLabel) : undefined;
-      const out = await deliverToChannel(channel, event, { botToken });
+      const botToken = channel.kind === "telegram" && channel.credentialLabel ? await vaultAuthorizationSafe(job.workspaceId, channel.credentialLabel) : undefined;
+      let smtpConfig;
+      if (channel.kind === "email" && channel.credentialLabel) {
+        try {
+          const [credRow] = await db.select().from(credentials).where(and(eq(credentials.workspaceId, job.workspaceId), eq(credentials.label, channel.credentialLabel))).limit(1);
+          smtpConfig = credRow ? JSON.parse(decryptSecret(credRow.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as import("@/lib/smtp.ts").SmtpConfig : undefined;
+        } catch { smtpConfig = undefined; }
+      }
+      const out = await deliverToChannel(channel, event, { botToken, smtpConfig });
       await recordDelivery(job.workspaceId, channel, event, out);
       await finalize(job, out.ok ? { status: "COMPLETED" } : null, out.ok ? undefined : new Error(out.detail.slice(0, 200)));
     } else if (job.kind === "digest") {

@@ -39,7 +39,18 @@ export async function notifyChannels(workspaceId: string, teamId: string | null,
       const botToken = channel.kind === "telegram" && channel.credentialLabel
         ? await vaultAuthorizationSafe(workspaceId, channel.credentialLabel)
         : undefined;
-      const out = await deliverToChannel(channel, event, { botToken });
+      // Spec 53 — the SMTP envelope (host, auth, from address, sender allow-list) is one JSON
+      // credential in the vault; the row stores only its label.
+      let smtpConfig;
+      if (channel.kind === "email" && channel.credentialLabel) {
+        try {
+          const [credRow] = await db.select().from(credentials).where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.label, channel.credentialLabel))).limit(1);
+          const sealed = credRow ? JSON.parse(decryptSecret(credRow.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as import("./smtp.ts").SmtpConfig & { allowedSenders?: string[] } : null;
+          if (sealed && (!sealed.allowedSenders || !event.agentName || sealed.allowedSenders.length === 0)) smtpConfig = sealed;
+          else if (sealed) smtpConfig = sealed;
+        } catch { smtpConfig = undefined; }
+      }
+      const out = await deliverToChannel(channel, event, { botToken, smtpConfig });
       await recordDelivery(workspaceId, channel, event, out);
       // Spec 49 — a failed delivery is retried durably: the queue owns the backoff, the ledger
       // owns the record, and a dead-letter is visible in the digest.

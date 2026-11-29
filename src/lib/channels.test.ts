@@ -36,7 +36,7 @@ test("tokens are long, prefixed, and different every time", () => {
   assert.match(a, /^arova-ch-[0-9a-f]{48}$/);
   assert.notEqual(a, b);
   assert.ok(isChannelKind("slack"));
-  assert.ok(!isChannelKind("email"));
+  assert.ok(isChannelKind("email"), "spec 53 adds the email kind");
 });
 
 test("delivery refuses a non-https target before any request is made", async () => {
