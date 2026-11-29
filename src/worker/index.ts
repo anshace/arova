@@ -26,6 +26,10 @@ import { attentionDecision, evaluateCondition, watchDedupeKey, watchFailure } fr
 import { webFetch } from "@/lib/web-fetch";
 import { nextRunAt } from "@/lib/scheduler";
 import { resolveLead } from "@/lib/channel";
+import { runSuiteTasks } from "@/lib/suite";
+import { executeEvalTask } from "@/lib/eval-runner";
+import { systemPromptFor } from "@/lib/board-core";
+import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
 import { executeRoutine } from "@/lib/routine-runner";
 import { renderDigest } from "@/lib/digest";
 import { deliverToChannel } from "@/lib/channels";
@@ -217,6 +221,36 @@ async function execute(job: JobRow) {
           console.error(`slack delivery failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+    } else if (job.kind === "eval_suite") {
+      // Spec 54 — continuous evals: the queued suite runs through the same runner the board and
+      // the CI gate use. Without a model key the run SKIPS honestly into the history, so the
+      // trend shows the gap instead of hiding it.
+      const payload = job.payload as { suiteId?: string };
+      const suiteRef = payload.suiteId ?? job.subjectId;
+      if (!suiteRef) throw new Error("The job names no suite.");
+      const [suite] = await db.select().from(evalSuites).where(eq(evalSuites.id, suiteRef)).limit(1);
+      if (!suite) { await finalize(job, { status: "COMPLETED" }); return; }
+      const [agent] = await db.select().from(agents).where(eq(agents.id, suite.agentId)).limit(1);
+      const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, suite.workspaceId), eq(evalTasks.agentId, suite.agentId))))
+        .filter(t => suite.taskIds.includes(t.id))
+        .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
+      const startedAt = new Date();
+      let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
+      let status = "COMPLETE";
+      const profile = agent ? resolveForAgent(agent.provider, loadProfiles()) : null;
+      if (!agent || !profile || !profile.configured || profile.name === "local" || !tasks.length) {
+        status = "SKIPPED";
+        counts = { ...counts, skipped: tasks.length };
+      } else {
+        const system = await systemPromptFor(job.workspaceId, agent, []);
+        const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system }).then(a => a.outcome));
+        counts = outcome.counts;
+        status = outcome.status;
+      }
+      await finalize(job, { status: "COMPLETED" });
+      await db.insert(suiteRuns).values({ workspaceId: suite.workspaceId, suiteId: suite.id, status, ...counts, trigger: "queue", startedAt, finishedAt: new Date() });
+      await db.update(evalSuites).set({ ...counts, status, startedAt, finishedAt: new Date() }).where(eq(evalSuites.id, suite.id));
+      await db.insert(events).values({ workspaceId: suite.workspaceId, agentId: suite.agentId, type: "suite.scheduled_run", detail: `${suite.name}: ${status} (${counts.passed}/${counts.passed + counts.failed} scored)` });
     } else if (job.kind === "channel_retry") {
       // Spec 49 — the durable second chance for a failed delivery. The job's own retry/backoff
       // policy is the schedule; three dead attempts land in the ledger and the digest.
@@ -305,7 +339,17 @@ async function execute(job: JobRow) {
         return;
       }
       const event = { kind: "digest" as const, title: "Morning digest", status: "SENT", summary: text };
-      const out = await deliverToChannel(channel, event);
+      // Spec 53/49 — vault-backed channels need their credentials resolved here too: the SMTP
+      // envelope for email, the bot token for telegram.
+      let smtpConfig;
+      if (channel.kind === "email" && channel.credentialLabel) {
+        try {
+          const [credRow] = await db.select().from(credentials).where(and(eq(credentials.workspaceId, job.workspaceId), eq(credentials.label, channel.credentialLabel))).limit(1);
+          smtpConfig = credRow ? JSON.parse(decryptSecret(credRow.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as import("@/lib/smtp.ts").SmtpConfig : undefined;
+        } catch { smtpConfig = undefined; }
+      }
+      const botToken = channel.kind === "telegram" && channel.credentialLabel ? await vaultAuthorizationSafe(job.workspaceId, channel.credentialLabel) : undefined;
+      const out = await deliverToChannel(channel, event, { botToken, smtpConfig });
       await recordDelivery(job.workspaceId, channel, event, out);
       await db.update(digests).set({ lastSentAt: new Date() }).where(eq(digests.id, digest.id));
       await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "digest.sent", detail: out.ok ? `delivered to ${channel.name}` : `delivery to ${channel.name} failed: ${out.detail.slice(0, 100)}` });

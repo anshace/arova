@@ -137,7 +137,9 @@ export async function readActor(): Promise<Actor | null> {
   if (!row.session.lastUsedAt || Date.now() - row.session.lastUsedAt.getTime() > SLIDING_TOUCH_MS) {
     await db.update(sessions).set({ lastUsedAt: new Date() }).where(eq(sessions.id, row.session.id));
   }
-  return { userId: row.user.id, workspaceId: row.session.workspaceId, role: row.membership.role === "owner" ? "owner" : "member", name: row.user.name, email: row.user.email, picture: row.user.picture };
+  // Spec 47 — the stored role passes through as-is: a viewer must reach the route's gate as a
+  // viewer. Legacy "member" rows keep their value and act as operators everywhere else.
+  return { userId: row.user.id, workspaceId: row.session.workspaceId, role: row.membership.role === "member" ? "operator" : (row.membership.role as Actor["role"]), name: row.user.name, email: row.user.email, picture: row.user.picture };
 }
 
 export async function signOut(): Promise<boolean> {

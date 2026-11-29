@@ -1,6 +1,6 @@
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { digests, messages, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
+import { digests, evalSuites, messages, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
 import { audit } from "@/lib/audit";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
 import { occurrenceKey } from "@/lib/jobs";
@@ -105,6 +105,22 @@ export async function tickSchedules(workspaceId: string): Promise<Promise<unknow
     const enqueued = await enqueueJob({ workspaceId, kind: "digest", subjectId: digest.id, payload: { digestId: digest.id }, idempotencyKey: occurrenceKey("digest", digest.id, dueAt ?? now), createdBy: "tick" });
     if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
   }
+  // Spec 54 — due suites enqueue as durable eval jobs: continuous evals ride the same queue, the
+  // same claim and the same honest SKIP the board and the CI gate use.
+  const dueSuites = await db.select().from(evalSuites)
+    .where(and(eq(evalSuites.workspaceId, workspaceId), sql`${evalSuites.cadence} IS NOT NULL`, lte(evalSuites.nextRunAt, now), sql`${evalSuites.nextRunAt} IS NOT NULL`))
+    .orderBy(evalSuites.nextRunAt).limit(5);
+  for (const suite of dueSuites) {
+    const dueAt = suite.nextRunAt;
+    const next = nextRunAt(suite.cadence!, ws?.timezone || "UTC", now);
+    const [claimedSuite] = await db.update(evalSuites)
+      .set({ nextRunAt: next })
+      .where(and(eq(evalSuites.id, suite.id), lte(evalSuites.nextRunAt, now)))
+      .returning();
+    if (!claimedSuite) continue;
+    const enqueued = await enqueueJob({ workspaceId, kind: "eval_suite", subjectId: suite.id, payload: { suiteId: suite.id }, idempotencyKey: occurrenceKey("eval_suite", suite.id, dueAt ?? now), createdBy: "tick" });
+    if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
+  }
   return started;
 }
 
@@ -138,14 +154,24 @@ export async function tickAllWorkspaces(source: TickSource, options: { wait?: bo
   try {
     reaped = await reapStuckRuns();
     const now = new Date();
+    // Spec 30/44/54 — the always-on pass covers every queue-bearing table, not just routines: a
+    // workspace whose only due work is a digest, a watch or a scheduled suite must tick too.
     const due = await db.selectDistinct({ workspaceId: routines.workspaceId }).from(routines)
       .where(and(eq(routines.enabled, true), or(isNull(routines.nextRunAt), lte(routines.nextRunAt, now))));
+    const dueSuites = await db.selectDistinct({ workspaceId: evalSuites.workspaceId }).from(evalSuites)
+      .where(and(sql`${evalSuites.cadence} IS NOT NULL`, or(isNull(evalSuites.nextRunAt), lte(evalSuites.nextRunAt, now))));
+    const dueDigests = await db.selectDistinct({ workspaceId: digests.workspaceId }).from(digests)
+      .where(and(eq(digests.enabled, true), or(isNull(digests.nextSendAt), lte(digests.nextSendAt, now))));
+    const dueWatches = await db.selectDistinct({ workspaceId: watches.workspaceId }).from(watches)
+      .where(and(eq(watches.enabled, true), or(isNull(watches.nextCheckAt), lte(watches.nextCheckAt, now))));
+    const workspaceIds = new Set([...due, ...dueSuites, ...dueDigests, ...dueWatches].map(r => r.workspaceId));
+    const dueList = [...workspaceIds].map(workspaceId => ({ workspaceId }));
     // One tick never opens an unbounded number of per-workspace passes. Whatever is left waits for
     // the next beat, which is what keeps a restart from firing every overdue routine at once.
     const MAX_TICK_WORKSPACES = 20;
-    workspaceCount = due.length;
+    workspaceCount = dueList.length;
     const pending: Promise<unknown>[] = [];
-    for (const { workspaceId } of due.slice(0, MAX_TICK_WORKSPACES)) {
+    for (const { workspaceId } of dueList.slice(0, MAX_TICK_WORKSPACES)) {
       try {
         const started = await tickSchedules(workspaceId);
         claimed += started.length;

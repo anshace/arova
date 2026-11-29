@@ -38,7 +38,8 @@ export async function POST(request: NextRequest) {
   const from = String(payload.from ?? "");
   const text = String(payload.text ?? "").trim();
   if (!text) return NextResponse.json({ ok: true, ignored: true });
-  const [team] = await db.select().from(teams).where(eq(teams.id, channel.teamId ?? "")).limit(1);
+  if (!channel.teamId) return NextResponse.json({ ok: true, refused: "The channel maps to no organisation yet." });
+  const [team] = await db.select().from(teams).where(eq(teams.id, channel.teamId)).limit(1);
   if (!team) return NextResponse.json({ ok: true, refused: "The channel maps to no organisation yet." });
 
   // The Hermes bar, by default: the sender allow-list rides in the vault credential next to the

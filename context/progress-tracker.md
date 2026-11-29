@@ -612,3 +612,31 @@ unimplemented substrate item.
 `market-gaps-2026-11-23.md` that is buildable without new substrate is implemented; the remaining
 boundaries are env-side inputs (model key, search, OIDC issuer, CRON_SECRET, transcription
 endpoint, real mailboxes) and graphical desktop control (no display API exists to build on).
+
+### 2026-11-29 — the complete end-to-end acceptance drive (all runnable features, live)
+
+A single drive script (scripts/drive-all.mjs) exercised every subsystem against the real app +
+worker + mock SMTP, on a fresh workspace. Results — all PASS:
+
+- **42** upload → refs on the message row → bytes served back to their workspace
+- **43/49/53** connectors registry rows; Teams/email channels created; dead public target accepted
+- **44/53** digest delivered **over SMTP** (mock received `Subject: Arova · Morning digest`)
+- **45/54** suite with cadence ran through the queue into `suite_runs` (`trigger: "queue"`,
+  SKIPPED honestly without a key would read the same); digest names **eval drift** (below gate,
+  below previous)
+- **46** unpriced ≠ $0
+- **47** viewer write refused 403 with the role named; owner verbs gated; retention boundary
+- **50** edit-and-re-ask branches with the original kept
+- **49** dead delivery → durable `channel_retry` (RUNNING, attempt 2 observed); Telegram ingress
+- **51** export full → owner-seeded import → **new workspace serving the restored 2/2 seats**
+- **52** transcribe refusal names the env
+
+Bugs found and fixed by the drive: readActor flattened every non-owner role to "member" (a viewer
+never reached the gate — now the stored role passes through, legacy member = operator); the
+always-on worker's pass covered only workspaces with due **routines** (digests/suites/watches in
+other workspaces were invisible — the tick now unions all four queue-bearing tables); the digest
+delivery in the worker didn't resolve vault credentials (SMTP/telegram) — it does now; the
+email-inbound route queried a null team id; the createChannel action lacked the email branch and
+kind. The eval_suite tick block + JobKind lost in an earlier revert were re-applied.
+
+**Gate: 366/366 tests, tsc clean, production build green.**
