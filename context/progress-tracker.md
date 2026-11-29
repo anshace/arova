@@ -592,3 +592,23 @@ Honest boundaries: model-facing paths (digest polish, capture proposals, eval sc
 round-trip, transcription) still need real provider env to run live — mechanics wired and typed;
 email adapter deferred with its bar recorded; graphical desktop control remains the single
 unimplemented substrate item.
+
+### 2026-11-29 — the last two buildable items (specs 53–54)
+
+- **Spec 53 email adapter** (`531662e`): dependency-free SMTP client (conversation pinned by 4
+  tests incl. hostile-header flattening and dot-stuffing), the email channel kind with the SMTP
+  envelope as one vault JSON credential, HMAC-verified inbound webhook with the sender allow-list
+  from the same credential (the Hermes bar), worker retry resolves the envelope per attempt.
+  Trap fixed en route: a real SMTP server greets unprompted — the mock now greets on connection,
+  and readReply accepts a reply at buffer position zero.
+- **Spec 54 continuous evals** (`3b5855f`): suite cadences enqueued as durable `eval_suite` jobs;
+  the worker runs them through the same runner (SKIPS honestly into the history without a key);
+  the digest names eval drift (below gate or below its own previous run) — the gate is the
+  operator's env, the pure section takes pre-filtered facts. Shared gate config module.
+- Postgres-restart trap hit twice more: after any hard kill, `npm run db:start` + idempotent
+  re-apply of drizzle/*.sql restores the schema (db:check confirms).
+
+**Gate: 366/366 tests, tsc clean, build green.** With specs 53–54, every item in
+`market-gaps-2026-11-23.md` that is buildable without new substrate is implemented; the remaining
+boundaries are env-side inputs (model key, search, OIDC issuer, CRON_SECRET, transcription
+endpoint, real mailboxes) and graphical desktop control (no display API exists to build on).
