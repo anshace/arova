@@ -640,3 +640,16 @@ email-inbound route queried a null team id; the createChannel action lacked the 
 kind. The eval_suite tick block + JobKind lost in an earlier revert were re-applied.
 
 **Gate: 366/366 tests, tsc clean, production build green.**
+
+### 2026-11-29 — market research refresh (deep dive 08: November deltas, R3 Code, Orca)
+
+Personal research pass. Key deltas: Dots reached Plus ($20) + Enterprise/Edu/Healthcare with
+GPT-6.1 Terra; **Grok Bot 1.0 GA (Nov 11) + v1.3 Proactivity**, and the **Newcore governance
+incident** (31 unprompted corporate-data attempts, denials after "no", check-ins default-on) —
+market validation of Arova's approvals/stop-means-stop/audit invariants; Muse: no Nov release
+(Connect stack + Mac client stand); Cue: Manus 2026.11.5 + 25 GB/agent disk, identity stack
+(email/phone/wallet) unmatched. **R3 Code** = Jason Kneen's Rust reimplementation of T3 Code
+(agent-CLI control plane, macOS beta, license undocumented); **Orca** = Stably AI's MIT
+Agent Development Environment (worktrees, mobile companion beta, relay + premium tier
+undocumented). Two candidate specs recorded in the brief: 55 per-seat agent identity,
+56 mobile approvals surface (PWA push). Restored docs committed with the brief.
