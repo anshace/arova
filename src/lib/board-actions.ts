@@ -349,12 +349,12 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const attempt = await executeEvalTask({ workspaceId, task, agent, profile, system: await systemPromptFor(workspaceId, agent, []) });
     result = { result: attempt };
   } else if (action === "createSuite") {
-    const input = z.object({ name: z.string().trim().min(1).max(80), agentId: uuid, taskIds: z.array(uuid).min(1).max(50), callCeiling: z.number().int().min(1).max(50).default(10) }).parse(body);
+    const input = z.object({ name: z.string().trim().min(1).max(80), agentId: uuid, taskIds: z.array(uuid).min(1).max(50), callCeiling: z.number().int().min(1).max(50).default(10), cadence: z.string().trim().max(120).optional() }).parse(body);
     const agent = await ownedAgent(workspaceId, input.agentId);
     const tasks = await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, workspaceId), inArray(evalTasks.id, input.taskIds)));
     if (tasks.length !== input.taskIds.length) throw new Error("Every task in a suite must still exist in this workspace.");
     if (tasks.some(t => t.agentId !== agent.id)) throw new Error(`Every task in a suite must belong to ${agent.name}.`);
-    const [suite] = await db.insert(evalSuites).values({ workspaceId, agentId: agent.id, name: input.name, taskIds: input.taskIds, callCeiling: input.callCeiling }).returning();
+    const [suite] = await db.insert(evalSuites).values({ workspaceId, agentId: agent.id, name: input.name, taskIds: input.taskIds, callCeiling: input.callCeiling, ...(input.cadence ? { cadence: input.cadence, nextRunAt: nextRunAt(input.cadence, workspace.timezone, new Date()) } : {}) }).returning();
     await audit(workspaceId, agent.id, "suite.created", `${suite.name}: ${tasks.length} task(s), ceiling ${suite.callCeiling}`);
     result = { suiteId: suite.id };
   } else if (action === "runSuite") {

@@ -16,6 +16,8 @@ export type DigestFacts = {
   queue: { workerLive: boolean; pending: number };
   /** What the last digest already said, so an unchanged day is not re-announced. */
   sinceLabel: string | null;
+  /** Spec 54 — suites whose latest scored pass rate drifted: below the gate, or below their own previous run. */
+  evalDrift: { suite: string; passRate: number; previous: number | null }[];
 };
 
 /** One digest section: a heading, the rows that earned it, and the honest empty line. */
@@ -29,6 +31,11 @@ export function digestSections(facts: DigestFacts): DigestSection[] {
   if (attention.length) sections.push({ heading: "Attention", lines: attention.slice(0, 5).map(a => `${a.title} — ${a.body.slice(0, 160)}`), empty: "" });
   if (facts.paused.length) sections.push({ heading: "Paused by the ladder", lines: facts.paused.map(p => `${p.title} (${p.kind}) — ${p.why}`), empty: "" });
   if (facts.deadLettered.length) sections.push({ heading: "Dead-lettered jobs", lines: facts.deadLettered.slice(0, 5).map(j => `${j.kind} — ${j.lastError ?? "no error recorded"}`), empty: "" });
+  if (facts.evalDrift.length) sections.push({
+    heading: "Eval drift",
+    lines: facts.evalDrift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}%${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}%)` : ""} — run the suite and read the failures before trusting this seat`),
+    empty: "",
+  });
   sections.push({
     heading: "Queue",
     lines: [facts.queue.workerLive ? `A worker is live; ${facts.queue.pending} job(s) waiting.` : `No live worker — ${facts.queue.pending} queued job(s) will wait, and the board says so.`],

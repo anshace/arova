@@ -204,8 +204,11 @@ export const evalSuites = pgTable("eval_suites", {
   modelCalls: integer("model_calls").notNull().default(0),
   startedAt: timestamp("started_at", { withTimezone: true }),
   finishedAt: timestamp("finished_at", { withTimezone: true }),
+  /** Spec 54 — a cadence turns the suite into continuous evals: the tick enqueues it as a durable
+   * job, the worker runs it through the same runner, and the history says so. */
+  cadence: text("cadence"), nextRunAt: timestamp("next_run_at", { withTimezone: true }),
   createdAt: created(),
-}, t => [uniqueIndex("eval_suites_workspace_name_unique").on(t.workspaceId, t.name), index("eval_suites_workspace_index").on(t.workspaceId, t.createdAt)]);
+}, t => [uniqueIndex("eval_suites_workspace_name_unique").on(t.workspaceId, t.name), index("eval_suites_workspace_index").on(t.workspaceId, t.createdAt), index("eval_suites_due_index").on(t.cadence, t.nextRunAt)]);
 
 /**
  * Spec 45 — a suite's run history. The suite row holds only the latest counts; every run is also a

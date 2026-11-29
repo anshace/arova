@@ -7,7 +7,7 @@ import { digestSections, renderDigest } from "./digest.ts";
 const facts = (over: Record<string, unknown> = {}) => ({
   attention: [], paused: [], deadLettered: [],
   queue: { workerLive: false, pending: 0 },
-  sinceLabel: null, ...over,
+  evalDrift: [], sinceLabel: null, ...over,
 }) as Parameters<typeof digestSections>[0];
 
 test("urgent attention gets its own section ahead of the rest", () => {
@@ -37,4 +37,11 @@ test("no live worker is named as the reason work waits", () => {
 test("a live worker states the same queue honestly", () => {
   const s = digestSections(facts({ queue: { workerLive: true, pending: 2 } }));
   assert.match(s[s.length - 1].lines[0], /worker is live; 2 job/);
+});
+
+test("eval drift is named with its own numbers", () => {
+  const drifted = digestSections(facts({ evalDrift: [{ suite: "Weekly baseline", passRate: 0.5, previous: 0.9 }] }));
+  assert.match(drifted[0].lines[0], /Weekly baseline: 50% \(was 90%\)/);
+  // A suite at its gate never reaches this function: the worker filters drift before passing it,
+  // because the gate is the operator's env (EVAL_GATE_MIN_PASS), not a constant of this module.
 });
