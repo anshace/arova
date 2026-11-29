@@ -50,6 +50,7 @@ type Skill = { id: string; scope: string; teamId: string | null; agentId: string
 type SlackConnection = { id: string; kind: string; name: string; externalId: string; allowedSenders: string[]; teamId: string | null; enabled: boolean; lastEventAt: string | null; createdAt: string };
 type JobRow = { id: string; kind: string; subjectId: string | null; status: string; attempts: number; maxAttempts: number; runAt: string; lastError: string | null; createdAt: string };
 type DigestRow = { id: string; cadence: string; channelId: string | null; enabled: boolean; lastSentAt: string | null; nextSendAt: string | null };
+type InboxRow = { id: string; agentId: string; slug: string; token: string; enabled: boolean; allowedSenders: string[]; lastInboundAt: string | null; createdAt: string };
 type SuiteRun = { id: string; suiteId: string; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; trigger: string; startedAt: string; finishedAt: string | null };
 type Seat = { name: string; role: string; instructions: string; reportsTo: string | null };
 type Delegation = { id: string; messageId: string | null; fromAgentId: string; toAgentId: string; question: string; answer: string; model: string; inputTokens: number; outputTokens: number; createdAt: string };
@@ -82,7 +83,7 @@ type Board = {
   registry: RegistryRow[];
   limits: { dailyModelCalls: number; usage: Usage[]; todayCostUsd: number; pricingConfigured: boolean; maxDelegations: number };
   scheduler: SchedulerInfo;
-  goals: Goal[]; watches: Watch[]; attention: AttentionItem[]; credentials: VaultCredential[]; skills: Skill[]; slackConnections: SlackConnection[]; digest: DigestRow[]; suiteRuns: SuiteRun[];
+  goals: Goal[]; watches: Watch[]; attention: AttentionItem[]; credentials: VaultCredential[]; skills: Skill[]; slackConnections: SlackConnection[]; digest: DigestRow[]; suiteRuns: SuiteRun[]; inboxes: InboxRow[];
   jobs: JobRow[];
   queue: { workerLive: boolean; lastSeenAt: string | null; pid: number | null; staleWindowMs: number; paused: boolean; pending: number };
   toolPolicy: { allowedHosts: number; credentialKeyConfigured: boolean };
@@ -246,6 +247,20 @@ export default function Workbench() {
   const [watchForGoal, setWatchForGoal] = useState<string | null>(null);
   const [digestForm, setDigestForm] = useState({ cadence: "Every weekday at 8:00 AM", channelId: "" });
   const [promoteExpected, setPromoteExpected] = useState("");
+  const [pushState, setPushState] = useState<{ configured: boolean; publicKey?: string } | null>(null);
+  useEffect(() => { fetch("/api/push/vapid").then(r => r.json()).then(j => setPushState(j)).catch(() => setPushState({ configured: false })); }, []);
+  /** Spec 56 — subscribe this browser: register the worker, ask permission, send the subscription. */
+  const enablePush = async () => {
+    if (!pushState?.configured || !pushState.publicKey) return;
+    try {
+      const reg = await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushState.publicKey });
+      const r = await fetch("/api/push/subscribe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(sub.toJSON()) });
+      if (r.ok) setToast("Push enabled — approvals and urgent attention will reach this browser.");
+      else setToast((await r.json().catch(() => ({}))).error ?? "Push could not be enabled.");
+    } catch { setToast("Push was refused by the browser or is unavailable."); }
+  };
   const [retentionForm, setRetentionForm] = useState<{ events: string; usage: string }>({ events: "", usage: "" });
   const [branching, setBranching] = useState<{ id: string; content: string } | null>(null);
   const [dictating, setDictating] = useState(false);
@@ -326,7 +341,7 @@ export default function Workbench() {
   }, []);
   const [atBottom, setAtBottom] = useState(true);
   const [dialog, setDialog] = useState<null | "agent" | "routine" | "team" | "research" | Run>(null);
-  const [askDelete, setAskDelete] = useState<{ kind: "routine" | "agent" | "team" | "channel" | "eval" | "suite" | "sandbox" | "research" | "goal" | "watch" | "skill" | "credential" | "digest"; id: string; name: string } | null>(null);
+  const [askDelete, setAskDelete] = useState<{ kind: "routine" | "agent" | "team" | "channel" | "eval" | "suite" | "sandbox" | "research" | "goal" | "watch" | "skill" | "credential" | "digest" | "inbox"; id: string; name: string } | null>(null);
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const [agentForm, setAgentForm] = useState({ name: "", role: "", instructions: "", provider: "auto" });
   const [routineForm, setRoutineForm] = useState({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: "" });
@@ -1741,6 +1756,7 @@ export default function Workbench() {
                 <input aria-label="Usage retention days" type="number" min={0} max={3650} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
                 <span className="hint">The worker's sweep reads these first; env is only the fallback. Deletion is irreversible — events and usage only, never messages, runs or memories.</span></div>
               <button className="ghost" type="button" disabled={busy} onClick={() => act("updateRetention", { eventsDays: retentionForm.events ? Number(retentionForm.events) : null, usageDays: retentionForm.usage ? Number(retentionForm.usage) : null }, "Retention saved")}>Save retention</button>
+              <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
                 <input type="file" accept="application/json" aria-label="Import file" onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; void (async () => {
                   try {
@@ -1977,7 +1993,7 @@ export default function Workbench() {
       </div>}
     </div>}
 
-    {settingsFor && byId(settingsFor) && <AgentDialog key={settingsFor} agent={byId(settingsFor)!} team={(() => { const id = byId(settingsFor)?.teamId; return id ? data.teams.find(t => t.id === id) ?? null : null; })()} tierActive={!!data.workspace.creatorAgentId} profiles={data.profiles} teammates={(() => { const target = byId(settingsFor); if (!target?.teamId) return []; return data.agents.filter(a => a.teamId === target.teamId && a.id !== target.id).map(a => ({ id: a.id, name: a.name, role: a.role })); })()} busy={busy} act={act} toolNotes={data.toolNotes} onClose={() => setSettingsFor(null)} onAskDelete={(id, name) => setAskDelete({ kind: "agent", id, name })} />}
+    {settingsFor && byId(settingsFor) && <AgentDialog key={settingsFor} agent={byId(settingsFor)!} team={(() => { const id = byId(settingsFor)?.teamId; return id ? data.teams.find(t => t.id === id) ?? null : null; })()} tierActive={!!data.workspace.creatorAgentId} profiles={data.profiles} teammates={(() => { const target = byId(settingsFor); if (!target?.teamId) return []; return data.agents.filter(a => a.teamId === target.teamId && a.id !== target.id).map(a => ({ id: a.id, name: a.name, role: a.role })); })()} busy={busy} act={act} toolNotes={data.toolNotes} inbox={data.inboxes.find(i => i.agentId === settingsFor) ?? null} origin={origin} notify={setToast} onClose={() => setSettingsFor(null)} onAskDelete={(id, name) => setAskDelete({ kind: "agent", id, name })} />}
 
     {askDelete && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setAskDelete(null); }}>
       <div className="dialog" style={{ width: 'min(380px, 100%)' }}>
@@ -1985,7 +2001,7 @@ export default function Workbench() {
         <p className="dialog-summary" style={{ marginBottom: 0 }}>{askDelete.kind === 'team' ? 'The organisation and its reporting lines are removed, and every post in its channel goes with it — that record cannot be recovered. The seats stay, moved to the bench with their own threads intact.' : askDelete.kind === 'routine' ? 'The schedule and its recorded runs stay in the audit; the routine stops firing.' : askDelete.kind === 'channel' ? 'The channel and its delivery history are removed. Outbound posts stop and the inbound token stops working.' : askDelete.kind === 'eval' ? 'The task and its measured results are removed. The runs it created stay in the audit.' : askDelete.kind === 'suite' ? 'The suite and its stored counts are removed. The eval results it already measured stay.' : askDelete.kind === 'research' ? 'The project, every source and every finding in it are removed. Nothing outside this workspace is touched.' : askDelete.kind === 'sandbox' ? 'The per-agent sandbox workspace is deleted; its runs and audit rows stay. The next command starts from an empty workspace.' : 'The seat, their thread, and their stored instructions are removed from the board.'}</p>
         <div className="dialog-actions">
           <button className="ghost" onClick={() => setAskDelete(null)}>Keep it</button>
-          <button className="primary solid-fault" disabled={busy} onClick={async () => { const target = askDelete; setAskDelete(null); if (target.kind === 'team') await act('deleteTeam', { teamId: target.id }, 'Team deleted'); else if (target.kind === 'routine') await act('deleteRoutine', { routineId: target.id }, 'Routine deleted'); else if (target.kind === 'channel') await act('deleteChannel', { channelId: target.id }, 'Channel deleted'); else if (target.kind === 'eval') await act('deleteEvalTask', { taskId: target.id }, 'Eval task deleted'); else if (target.kind === 'suite') await act('deleteSuite', { suiteId: target.id }, 'Suite deleted'); else if (target.kind === 'research') await act('deleteResearchProject', { projectId: target.id }, 'Project deleted'); else if (target.kind === 'sandbox') await act('resetSandbox', { agentId: target.id }, 'Sandbox workspace reset'); else if (target.kind === 'goal') await act('deleteGoal', { goalId: target.id }, 'Goal deleted'); else if (target.kind === 'watch') await act('deleteWatch', { watchId: target.id }, 'Watch deleted'); else if (target.kind === 'skill') await act('deleteSkill', { skillId: target.id }, 'Skill deleted'); else if (target.kind === 'credential') await act('deleteCredential', { label: target.id }, 'Credential deleted'); else if (target.kind === 'digest') await act('deleteDigest', { digestId: target.id }, 'Digest deleted'); else { if (await act('deleteAgent', { agentId: target.id }, 'Agent deleted')) { setSettingsFor(null); if (agentId === target.id) setAgentId(null); } } }}>Delete</button>
+          <button className="primary solid-fault" disabled={busy} onClick={async () => { const target = askDelete; setAskDelete(null); if (target.kind === 'team') await act('deleteTeam', { teamId: target.id }, 'Team deleted'); else if (target.kind === 'routine') await act('deleteRoutine', { routineId: target.id }, 'Routine deleted'); else if (target.kind === 'channel') await act('deleteChannel', { channelId: target.id }, 'Channel deleted'); else if (target.kind === 'eval') await act('deleteEvalTask', { taskId: target.id }, 'Eval task deleted'); else if (target.kind === 'suite') await act('deleteSuite', { suiteId: target.id }, 'Suite deleted'); else if (target.kind === 'research') await act('deleteResearchProject', { projectId: target.id }, 'Project deleted'); else if (target.kind === 'sandbox') await act('resetSandbox', { agentId: target.id }, 'Sandbox workspace reset'); else if (target.kind === 'goal') await act('deleteGoal', { goalId: target.id }, 'Goal deleted'); else if (target.kind === 'watch') await act('deleteWatch', { watchId: target.id }, 'Watch deleted'); else if (target.kind === 'skill') await act('deleteSkill', { skillId: target.id }, 'Skill deleted'); else if (target.kind === 'credential') await act('deleteCredential', { label: target.id }, 'Credential deleted'); else if (target.kind === 'digest') await act('deleteDigest', { digestId: target.id }, 'Digest deleted'); else if (target.kind === 'inbox') await act('deleteInbox', { inboxId: target.id }, 'Inbox deleted'); else { if (await act('deleteAgent', { agentId: target.id }, 'Agent deleted')) { setSettingsFor(null); if (agentId === target.id) setAgentId(null); } } }}>Delete</button>
         </div>
       </div>
     </div>}
@@ -2230,7 +2246,8 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
   </div>;
 }
 
-function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, busy, act, onClose, onAskDelete }: { agent: Agent; team: Team | null; tierActive: boolean; profiles: Profile[]; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string>; busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>; onClose: () => void; onAskDelete: (id: string, name: string) => void }) {
+function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, busy, act, onClose, onAskDelete, inbox, origin, notify }: { agent: Agent; team: Team | null; tierActive: boolean; profiles: Profile[]; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string>; busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>; onClose: () => void; onAskDelete: (id: string, name: string) => void; inbox: InboxRow | null; origin: string; notify: (t: string) => void }) {
+  const [inboxSenders, setInboxSenders] = useState("");
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
   const [instructions, setInstructions] = useState(agent.instructions);
@@ -2252,7 +2269,24 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
           <button type="button" className={section === "capabilities" ? "on" : ""} onClick={() => setSection("capabilities")}><ListChecks size={13} />Capabilities</button>
         </div>
         {section === "capabilities" ? <CapabilitiesEditor caps={caps} setCaps={setCaps} teammates={teammates} toolNotes={toolNotes} /> : null}
-        <div className="dialog-actions"><button className="primary" type="submit" disabled={busy}>Save</button></div>
+        <div className="dialog-actions">      <div className="caps-group">
+        <label className="caps-label">Inbox (spec 55)</label>
+        {inbox
+          ? <div className="stack">
+              <div className="field"><label>Inbound webhook</label><div className="code"><div className="code-bar"><span className="code-lang">POST {inbox.slug}@inbox</span><CopyBtn text={`${origin}/api/inbox/${inbox.token}`} label="Copy URL" /></div><pre><code>{origin}/api/inbox/{inbox.token}</code></pre></div><span className="hint">Point an inbound-parse provider (or any automation) here with {"{"} from, subject, text, messageId {"}"}. The reply runs through the same path as chat.</span></div>
+              <div className="field"><label>Allowed senders<span className="mono">comma-separated · empty = nobody inbound</span></label><input value={inboxSenders} onChange={e => setInboxSenders(e.target.value)} placeholder="owner@example.com" /></div>
+              <div className="row-actions">
+                <button className="ghost" type="button" disabled={busy} onClick={() => act("updateInbox", { inboxId: inbox.id, enabled: !inbox.enabled }, inbox.enabled ? "Inbox paused" : "Inbox resumed")}>{inbox.enabled ? "Pause" : "Resume"}</button>
+                <button className="ghost" type="button" disabled={busy} onClick={() => { const list = inboxSenders.split(",").map(s => s.trim()).filter(Boolean); if (!list.length) { notify("Type at least one allowed sender first."); return; } act("updateInbox", { inboxId: inbox.id, allowedSenders: list }, "Allow-list saved"); }}>Save allow-list</button>
+                <button className="ghost solid-fault" type="button" disabled={busy} onClick={() => onAskDelete(inbox.id, `Inbox · ${agent.name}`)}>Delete</button>
+              </div>
+            </div>
+          : <div>
+              <p className="hint">Give this seat its own inbound door: a webhook URL only it answers, so mail and automations reach the seat — not just an organisation. Empty allow-list refuses everybody (the safe default).</p>
+              <button className="ghost" type="button" disabled={busy} onClick={async () => { const r = (await act("createInbox", { agentId: agent.id })) as { token?: string } | null; if (r?.token) notify("Inbox opened — the URL is on this panel now."); }}>Open inbox</button>
+            </div>}
+      </div>
+      <button className="primary" type="submit" disabled={busy}>Save</button></div>
       </form>
       {team && <div className="dialog-hire">
         <h3>Add a teammate as {agent.name}</h3>

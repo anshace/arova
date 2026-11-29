@@ -9,6 +9,7 @@ import { allowsAction, normaliseCapabilities, planBlocks, resolveTools, tokenBud
 import { decollideOrg, normaliseOrg, orgTemplate, type Org } from "@/lib/org";
 import { requestedOrgName, summonCeiling, denialBreaker, type ApprovalOutcome } from "@/lib/channel";
 import { splitReasoning } from "@/lib/markdown";
+import { sendPush } from "@/lib/push";
 import { audit } from "@/lib/audit";
 import { overQuota, recordUsage } from "@/lib/budget";
 import { toolCalls } from "@/db/schema";
@@ -275,6 +276,9 @@ export async function approvalReply(workspaceId: string, agent: ChatAgent, title
   const [approval] = await db.insert(approvals).values({ workspaceId, agentId: agent.id, title, detail, risk: "WRITE", argumentsHash: argumentsHash({ title, detail }), target: "model_action", expiresAt: approvalExpiry(new Date(), false) }).returning();
   await audit(workspaceId, agent.id, "approval.requested", title);
   void notifyChannels(workspaceId, agent.teamId, { kind: "approval", title, status: "PENDING", summary: detail, agentName: agent.name, approvalId: approval.id });
+  // Spec 56 — the phone is the other half of the approval surface: a pending decision pushes to
+  // every subscribed browser in the workspace. Public surface only: title + a sentence.
+  void sendPush(workspaceId, { title: `Approval needed: ${title}`, body: detail.slice(0, 140), url: "/" });
   return { content: `I stopped and raised this for you to decide: ${title}. Nothing was done, and I will not act on it until you approve it.`, kind: "approval_request", metadata: { approvalId: approval.id, title, detail } };
 }
 

@@ -653,3 +653,27 @@ market validation of Arova's approvals/stop-means-stop/audit invariants; Muse: n
 Agent Development Environment (worktrees, mobile companion beta, relay + premium tier
 undocumented). Two candidate specs recorded in the brief: 55 per-seat agent identity,
 56 mobile approvals surface (PWA push). Restored docs committed with the brief.
+
+### 2026-11-29 — specs 55–56 implemented end to end (the research's candidate specs)
+
+- **Spec 55 per-seat agent identity** (`agent_inboxes`, one per seat; token = address = credential;
+  allow-list defaulting to nobody inbound): `POST /api/inbox/<token>` lands the message in the
+  seat's own thread and enqueues a durable `inbox_message` job; the worker answers through the
+  **same reply path as chat** (`buildReply`) — the seat replies to its own mail exactly as it
+  answers the composer (verified live: 202 → job SUCCEEDED → assistant row stored, honest local
+  notice with the mock model). Seat dialog gains the Inbox panel (copyable URL, allow-list,
+  pause/delete). Drive also proved: empty allow-list refuses everyone; redelivery dedupes on
+  Message-ID.
+- **Spec 56 mobile push surface**: `pushSubscriptions` + `web-push` with VAPID env; triggers =
+  pending approval (chat path) + urgent attention (watch failure ladder); payload is public
+  surface (title + sentence + link), never bodies; gone subscriptions (404/410) deleted; PWA
+  manifest + SVG icon + a **deliberately non-caching service worker** (push + notificationclick
+  only — no fetch handler, ever); Settings enable button appears only when VAPID keys exist.
+- **Skills convergence** (spec 37 enhancement): `skillImport` now maps Claude SKILL.md's
+  `allowed-tools` (and Gemini's `tools`) into the grant list — one test pins the Claude shape.
+- finalize() now clears a job's stale error on success (found by the drive: a recovered job's row
+  kept mourning its RETRYING attempt).
+
+**Gate: 367/367 tests, tsc clean, production build green.** Drive-verified live: inbox 202 → job
+SUCCEEDED → seat reply stored; vapid refusal names the env; bad subscription 400; manifest + sw
+served with no fetch handler; Claude SKILL.md imports through the real action.

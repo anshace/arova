@@ -60,3 +60,9 @@ test("export is markdown with frontmatter; import round-trips and refuses junk",
   assert.equal(skillImport("not a skill at all"), null);
   assert.equal(skillImport("---\nname: X\nno closing fence"), null);
 });
+
+test("a Claude SKILL.md imports with allowed-tools mapped to grants", () => {
+  const skill = skillImport("---\r\nname: Release notes\r\ndescription: How we write them\r\nallowed-tools: web_fetch, calc\r\n---\r\nCite the tag, list the fixes.");
+  assert.ok(skill, "the Claude shape imports");
+  assert.deepEqual(skill!.toolGrants, ["web_fetch", "calc"]);
+});

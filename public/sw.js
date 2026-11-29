@@ -1,18 +1,19 @@
 /**
- * A kill switch for a service worker this app never registered.
- *
- * An earlier app on this origin left one behind; its script is gone (the server logs /sw.js 404),
- * so it keeps serving its cached build. Browsers still fetch /sw.js for updates, so this file is
- * served instead: it takes over, drops every cache, unregisters itself and reloads the clients.
- * A browser with no worker never runs it.
+ * Spec 56 — the push service worker. Deliberately NO fetch handler: this app must never serve a
+ * cached build (the 2026-10 kill switch exists precisely because one did). The worker exists only
+ * to receive pushes and open the board on click, and registers only when the server has VAPID keys.
  */
-self.addEventListener("install", () => self.skipWaiting());
-
-self.addEventListener("activate", event => {
-  event.waitUntil((async () => {
-    for (const key of await caches.keys()) await caches.delete(key);
-    await self.registration.unregister();
-    const clients = await self.clients.matchAll({ type: "window" });
-    for (const client of clients) client.navigate(client.url);
-  })());
+self.addEventListener("push", event => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch { data = { title: "Arova", body: event.data ? event.data.text() : "" }; }
+  event.waitUntil(self.registration.showNotification(data.title || "Arova", {
+    body: data.body || "",
+    icon: "/icon.svg",
+    badge: "/icon.svg",
+    data: { url: data.url || "/" },
+  }));
+});
+self.addEventListener("notificationclick", event => {
+  event.notification.close();
+  event.waitUntil(clients.openWindow(event.notification.data?.url || "/"));
 });

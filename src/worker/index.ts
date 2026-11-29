@@ -16,7 +16,7 @@ loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { agents, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
+import { agents, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { EVAL_GATE_DEFAULT_PASS } from "@/lib/eval-gate-config";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
@@ -32,6 +32,7 @@ import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
 import { executeRoutine } from "@/lib/routine-runner";
 import { renderDigest } from "@/lib/digest";
+import { sendPush } from "@/lib/push";
 import { deliverToChannel } from "@/lib/channels";
 import { recordDelivery, vaultAuthorization as vaultAuthForDelivery } from "@/lib/board-core";
 import { runBrief } from "@/lib/brief-runner";
@@ -128,7 +129,8 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
     status,
     ...(runAt ? { runAt } : {}),
     ...(outcome?.runId ? { runId: outcome.runId } : {}),
-    ...(lastError !== undefined ? { lastError } : {}),
+    // A success clears a previous attempt's error — the row should not mourn a failure it recovered from.
+    lastError: status === "SUCCEEDED" ? null : lastError,
     leaseUntil: null,
     updatedAt: new Date(),
   }).where(and(eq(jobs.id, job.id), eq(jobs.status, "RUNNING"), eq(jobs.workerId, workerId)));
@@ -221,6 +223,19 @@ async function execute(job: JobRow) {
           console.error(`slack delivery failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+    } else if (job.kind === "inbox_message") {
+      // Spec 55 — the seat answers its own inbox through the same reply path as chat (unary):
+      // no key on the server means the honest local notice is stored, never silence.
+      const payload = job.payload as { agentId?: string };
+      const agentRef = payload.agentId ?? job.subjectId;
+      if (!agentRef) throw new Error("The job names no seat.");
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentRef)).limit(1);
+      if (!agent || agent.status !== "ACTIVE") { await finalize(job, { status: "COMPLETED" }); return; }
+      const { buildReply } = await import("@/lib/chat-runner");
+      const { recentTurns } = await import("@/lib/board-core");
+      const reply = await buildReply(job.workspaceId, agent, await recentTurns(job.workspaceId, agent.id));
+      await db.insert(messages).values({ workspaceId: job.workspaceId, agentId: agent.id, role: "assistant", ...reply });
+      await finalize(job, { status: "COMPLETED" });
     } else if (job.kind === "eval_suite") {
       // Spec 54 — continuous evals: the queued suite runs through the same runner the board and
       // the CI gate use. Without a model key the run SKIPS honestly into the history, so the
@@ -429,6 +444,7 @@ async function execute(job: JobRow) {
             dedupeKey: `${watch.id}:paused`,
           });
           await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "watch.paused", detail: `${watch.title}: paused after ${failure.streak} failures` });
+          void sendPush(job.workspaceId, { title: `${watch.title} paused`, body: `${failure.streak} failures in a row. Last error: ${why.slice(0, 100)}`, url: "/" });
         }
         await finalize(job, { status: "COMPLETED" });
       }

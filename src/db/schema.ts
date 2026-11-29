@@ -337,6 +337,38 @@ export const skillVersions = pgTable("skill_versions", { id: id(), skillId: uuid
  * a Slack post is a projection of it. */
 export const channelConnections = pgTable("channel_connections", { id: id(), workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }), kind: text("kind").notNull(), name: text("name").notNull(), /** Sealed JSON: { botToken, signingSecret } for slack; never returned. */ envelope: text("envelope").notNull(), /** The provider's workspace id (Slack team_id). */ externalId: text("external_id").notNull().default(""), allowedSenders: jsonb("allowed_senders").$type<string[]>().notNull().default([]), teamId: uuid("team_id").references(() => teams.id, { onDelete: "set null" }), enabled: boolean("enabled").notNull().default(true), lastEventAt: timestamp("last_event_at", { withTimezone: true }), createdAt: created() }, t => [index("channel_connections_external_index").on(t.kind, t.externalId)]);
 
+/**
+ * Spec 55 — a seat's own inbound identity (the Cue pattern, self-hosted): one webhook inbox per
+ * agent, addressed by its token, so a person or a provider can write to a *seat* — not just to an
+ * organisation's channel. Messages land in the seat's own thread and the seat replies through the
+ * same reply path as chat. The token is the address and the credential at once.
+ */
+export const agentInboxes = pgTable("agent_inboxes", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }).unique(),
+  token: text("token").notNull(),
+  slug: text("slug").notNull(),
+  allowedSenders: jsonb("allowed_senders").$type<string[]>().notNull().default([]),
+  enabled: boolean("enabled").notNull().default(true),
+  lastInboundAt: timestamp("last_inbound_at", { withTimezone: true }),
+  createdAt: created(),
+}, t => [uniqueIndex("agent_inboxes_token_unique").on(t.token), index("agent_inboxes_workspace_index").on(t.workspaceId)]);
+
+/**
+ * Spec 56 — a browser's push subscription. One row per endpoint per workspace; the VAPID keys are
+ * the server's env, and the payload is the public surface (titles + a link), never message bodies.
+ */
+export const pushSubscriptions = pgTable("push_subscriptions", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  endpoint: text("endpoint").notNull(),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  userAgent: text("user_agent").notNull().default(""),
+  createdAt: created(),
+}, t => [uniqueIndex("push_subscriptions_endpoint_unique").on(t.endpoint), index("push_subscriptions_workspace_index").on(t.workspaceId)]);
+
 /** Spec 35b — idempotency: one row per external event id; a duplicate insert is a no-op, not a second brief. */
 export const channelEvents = pgTable("channel_events", { id: id(), connectionId: uuid("connection_id").notNull().references(() => channelConnections.id, { onDelete: "cascade" }), externalId: text("external_id").notNull(), payloadHash: text("payload_hash").notNull(), status: text("status").notNull().default("RECEIVED"), createdAt: created() }, t => [uniqueIndex("channel_events_unique").on(t.connectionId, t.externalId)]);
 

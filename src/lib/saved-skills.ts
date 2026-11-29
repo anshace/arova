@@ -78,7 +78,9 @@ export function skillImport(text: string): (SavedSkillLike & { description: stri
     description: (meta.description ?? "").slice(0, 300),
     scope: ["org", "team", "seat"].includes(meta.scope ?? "") ? (meta.scope as string) : "org",
     instructions: instructions.slice(0, 4000),
-    toolGrants: (meta.tools ?? "").split(",").map((t) => t.trim()).filter(Boolean),
+    // Spec 37/53b — Claude SKILL.md files carry `allowed-tools`; Gemini Skills carry `tools`.
+    // Both land in the same grant list, and both are intersected with the seat's own at use.
+    toolGrants: ((meta["allowed-tools"] ?? meta.tools ?? "") as string).split(",").map((t) => t.trim()).filter(Boolean),
     version: Number.isFinite(Number(meta.version)) ? Number(meta.version) : 1,
   };
 }

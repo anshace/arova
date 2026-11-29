@@ -1,0 +1,16 @@
+import { config } from "dotenv";
+config({ path: ".env.local", quiet: true }); config({ path: ".env", quiet: true });
+import { Pool } from "pg";
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+const base = "http://127.0.0.1:3100";
+const inbox = (await pool.query("select token, workspace_id, agent_id from agent_inboxes order by created_at desc limit 1")).rows[0];
+const res = await fetch(base + "/api/inbox/" + inbox.token, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "owner@drive.test", subject: "Second pass", text: "Report the release page again", messageId: "acc-final-" + Date.now() }) });
+console.log("inbound:", res.status, (await res.json()).jobId?.slice(0, 8));
+await pool.end();
+await new Promise(r => setTimeout(r, 30_000));
+const pool2 = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
+const j = (await pool2.query("select status, last_error from jobs where kind = 'inbox_message' order by created_at desc limit 1")).rows[0];
+console.log("inbox job:", j);
+const reply = (await pool2.query("select role, left(content, 90) as c from messages where agent_id = $1 and role = 'assistant' order by created_at desc limit 1", [inbox.agent_id])).rows[0];
+console.log("latest seat reply:", reply);
+await pool2.end();

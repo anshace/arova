@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { agents, approvals, attentionItems, channelConnections, channelDeliveries, channels, connections, credentials, delegations, digests, evalResults, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, schedulerHeartbeats, skillVersions, skills, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces } from "@/db/schema";
+import { agentInboxes, agents, approvals, attentionItems, channelConnections, channelDeliveries, channels, connections, credentials, delegations, digests, evalResults, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, schedulerHeartbeats, skillVersions, skills, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { redactTarget } from "@/lib/channels";
 import { WORKER_STALE_MS, workerIsStale } from "@/lib/jobs";
@@ -29,7 +29,7 @@ export async function board(workspaceId: string) {
   // loadEarlier action. The completed-runs total is counted in SQL over ALL rows, so windowing the
   // payload never changes a number the board claims.
   const MESSAGE_WINDOW = 200, RUN_WINDOW = 60, STEP_WINDOW = 300, APPROVAL_WINDOW = 60;
-  const [agentList, messagePage, routineList, runList, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueBeats, slackConnections, digestList, suiteRunHistory] = await Promise.all([
+  const [agentList, messagePage, routineList, runList, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueBeats, slackConnections, digestList, suiteRunHistory, inboxList] = await Promise.all([
     db.select().from(agents).where(and(eq(agents.workspaceId, workspaceId), isNull(agents.deletedAt))).orderBy(agents.createdAt),
     db.select().from(messages).where(eq(messages.workspaceId, workspaceId)).orderBy(desc(messages.createdAt), desc(messages.id)).limit(MESSAGE_WINDOW + 1),
     db.select().from(routines).where(eq(routines.workspaceId, workspaceId)).orderBy(desc(routines.createdAt)),
@@ -88,6 +88,7 @@ export async function board(workspaceId: string) {
     db.select({ id: channelConnections.id, kind: channelConnections.kind, name: channelConnections.name, externalId: channelConnections.externalId, allowedSenders: channelConnections.allowedSenders, teamId: channelConnections.teamId, enabled: channelConnections.enabled, lastEventAt: channelConnections.lastEventAt, createdAt: channelConnections.createdAt }).from(channelConnections).where(eq(channelConnections.workspaceId, workspaceId)).orderBy(desc(channelConnections.createdAt)),
     db.select().from(digests).where(eq(digests.workspaceId, workspaceId)).orderBy(desc(digests.createdAt)),
     db.select().from(suiteRuns).where(eq(suiteRuns.workspaceId, workspaceId)).orderBy(desc(suiteRuns.startedAt)).limit(120),
+    db.select().from(agentInboxes).where(eq(agentInboxes.workspaceId, workspaceId)).orderBy(desc(agentInboxes.createdAt)),
   ]);
   const olderMessages = messagePage.length > MESSAGE_WINDOW;
   const messageList = (olderMessages ? messagePage.slice(0, MESSAGE_WINDOW) : messagePage).reverse();
@@ -219,6 +220,9 @@ export async function board(workspaceId: string) {
     digest: digestList.map(d => ({ id: d.id, cadence: d.cadence, channelId: d.channelId, enabled: d.enabled, lastSentAt: d.lastSentAt?.toISOString() ?? null, nextSendAt: d.nextSendAt?.toISOString() ?? null })),
     // Spec 45 — the reliability ops loop: every suite run is a point; the trend and the revision
     // rate are read from this sequence, not from the suite's latest-counts row.
+    // Spec 55 — per-seat inbound identity: the token is the address, so the board (which already
+    // holds channel tokens) can render the copyable webhook URL.
+    inboxes: inboxList.map(i => ({ id: i.id, agentId: i.agentId, slug: i.slug, token: i.token, enabled: i.enabled, allowedSenders: i.allowedSenders, lastInboundAt: i.lastInboundAt?.toISOString() ?? null, createdAt: i.createdAt.toISOString() })),
     suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
     toolPolicy: { allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS).length, credentialKeyConfigured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY) },
     // Spec 46 — the usage rows priced where the env declares a price; unpriced providers carry

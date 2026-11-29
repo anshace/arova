@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
-import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
+import { agentInboxes, agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { deliverToChannel, isChannelKind, newChannelToken, redactTarget, validateChannelTarget, type ChannelEvent } from "@/lib/channels";
 import { completionText, ensureServedModel, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson } from "@/lib/model-gateway";
@@ -31,6 +31,7 @@ import { overQuota, recordUsage } from "@/lib/budget";
 import { mayFoundOrg, mayStaffOrg, resolveLead } from "@/lib/channel";
 import { ownedAgent, postToChannel, ownMemory, quotaReply, recentTurns, streamTimeoutMs, systemPromptFor, vaultAuthorization, recordDelivery, MEMORY_SYSTEM } from "@/lib/board-core";
 import { buildReply, streamReply } from "@/lib/chat-runner";
+import { randomBytes } from "node:crypto";
 import { streamBrief } from "@/lib/brief-runner";
 import { streamReply as streamSeatReply } from "@/lib/chat-runner";
 import { approvalExpiry, assertFetchableUrl, argumentsHash, decideToolCall, hashToken, parseAllowlist, tokenPreview, tokenVerdict } from "@/lib/policy";
@@ -689,6 +690,34 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     if (!row) throw new Error("Proposal not found");
     if (row.kind !== "memory_proposal") throw new Error("Only a memory proposal can be dismissed this way; stored messages are the record.");
     await db.delete(messages).where(eq(messages.id, row.id));
+  } else if (["createInbox", "updateInbox", "deleteInbox"].includes(action)) {
+    // Spec 55 — one inbox per seat: the seat's own inbound identity. Token = address = credential.
+    if (action === "createInbox") {
+      const input = z.object({ agentId: uuid, allowedSenders: z.array(z.string().trim().min(3).max(120)).max(20).default([]) }).parse(body);
+      const agent = await ownedAgent(workspaceId, input.agentId);
+      const [existing] = await db.select({ id: agentInboxes.id }).from(agentInboxes).where(eq(agentInboxes.agentId, agent.id)).limit(1);
+      if (existing) throw new Error(`${agent.name} already has an inbox.`);
+      const slug = `${agent.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40)}`;
+      const [row] = await db.insert(agentInboxes).values({ workspaceId, agentId: agent.id, slug, token: randomBytes(24).toString("hex"), allowedSenders: input.allowedSenders }).returning();
+      await audit(workspaceId, agent.id, "inbox.created", `${agent.name}: inbox opened`);
+      result = { inboxId: row.id, token: row.token };
+    } else {
+      const inboxId = uuid.parse(body.inboxId);
+      const [inbox] = await db.select().from(agentInboxes).where(and(eq(agentInboxes.id, inboxId), eq(agentInboxes.workspaceId, workspaceId))).limit(1);
+      if (!inbox) throw new Error("Inbox not found");
+      if (action === "updateInbox") {
+        const input = z.object({ enabled: z.boolean().optional(), allowedSenders: z.array(z.string().trim().min(3).max(120)).max(20).optional() }).parse(body);
+        await db.update(agentInboxes).set({
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          ...(input.allowedSenders ? { allowedSenders: input.allowedSenders } : {}),
+        }).where(eq(agentInboxes.id, inbox.id));
+        await audit(workspaceId, null, "inbox.updated", inbox.slug);
+      }
+      if (action === "deleteInbox") {
+        await db.delete(agentInboxes).where(eq(agentInboxes.id, inbox.id));
+        await audit(workspaceId, null, "inbox.deleted", inbox.slug);
+      }
+    }
   } else if (action === "updateRetention") {
     // Spec 47 — retention in the product, not in env drift: the worker reads these columns first.
     const input = z.object({ eventsDays: z.number().int().min(0).max(3650).nullable(), usageDays: z.number().int().min(0).max(3650).nullable() }).parse(body);
