@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_CAPABILITIES, TOOL_REGISTRY, allowsAction, mcpSummary, normaliseCapabilities, planBlocks, resolveTools, tokenBudgetFor } from "./tools.ts";
+import { DEFAULT_CAPABILITIES, TOOL_REGISTRY, allowsAction, mcpSummary, normaliseCapabilities, planBlocks, resolveTools, staticBuiltInGrants, tokenBudgetFor } from "./tools.ts";
 
 const ids = TOOL_REGISTRY.map(t => t.id);
 
@@ -97,4 +97,13 @@ test("normalise: a malformed mcpInheritance object normalises instead of throwin
   assert.equal(brokenNamed.mcpInheritance, "all");
   const except = normaliseCapabilities({ mcpServers: [{ name: "a" }, { name: "b" }], mcpInheritance: { except: ["a"] } });
   assert.deepEqual(except.mcpServers.map(s => s.name), ["b"]);
+});
+
+test("static built-in grants are unique, available and denied-filtered before runtime team gating", () => {
+  const caps = { ...DEFAULT_CAPABILITIES, tools: ["handoff", "calc", "calc", "consult_teammate", "browser", "unknown", "request_approval"], deniedTools: ["calc"], permissionMode: "plan" as const, toolLoop: false };
+  const expected = ["handoff", "consult_teammate", "request_approval"];
+  assert.deepEqual(staticBuiltInGrants(caps), expected, "mode and team are runtime checks, not grants");
+  assert.deepEqual(resolveTools(caps, { hasTeam: true }), expected);
+  assert.deepEqual(resolveTools(caps, { hasTeam: false }), ["request_approval"]);
+  assert.equal(planBlocks("request_approval", caps.permissionMode), true);
 });
