@@ -463,3 +463,46 @@ timeout --kill-after=5s 75s "${restore[@]}" run --rm --no-deps --pull never -T \
   AND EXISTS (SELECT 1 FROM public.workspaces WHERE id='$workspace' AND paused_at IS NOT NULL)")" == t ]] ||
   fail "pause smoke modified the original recovery database"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "pause guard started a long-running writer"
+
+# Explicitly invalid numeric configuration must stop the actual worker before a heartbeat,
+# job claim or opt-in retention cleanup. Use only another disposable synthetic recovery clone.
+config_db=arova_worker_config_fixture
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture "$config_db"
+configsql() { "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db psql -X -v ON_ERROR_STOP=1 -U arova -d "$config_db" "$@"; }
+config_job=ca000000-0000-4000-8000-000000000008
+config_event=ca000000-0000-4000-8000-000000000009
+configsql -v workspace="$workspace" -v job="$config_job" -v event="$config_event" <<'SQL'
+BEGIN;
+UPDATE public.workspaces SET paused_at = NULL WHERE id = :'workspace'::uuid;
+INSERT INTO public.jobs (id,workspace_id,kind,status) VALUES (:'job'::uuid,:'workspace'::uuid,'config_smoke_no_action','QUEUED');
+INSERT INTO public.events (id,workspace_id,type,detail,created_at)
+VALUES (:'event'::uuid,:'workspace'::uuid,'config.smoke','Synthetic retention fixture',now()-interval '7 days');
+COMMIT;
+SQL
+assert_worker_config_refused() {
+  local name=$1 value=$2 output rc
+  set +e
+  output="$(timeout --kill-after=5s 30s "${restore[@]}" run --rm --no-deps --pull never -T \
+    -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$config_db" \
+    -e SCHEDULER_WORKER=off -e RETENTION_EVENTS_DAYS=1 -e "$name=$value" \
+    --entrypoint node app --import ./scripts/worker-hooks.mjs src/worker/index.ts 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" != 1 || "$output" != *"Queue worker startup refused: $name must be a whole number from"* ||
+        "$output" == *"polling every"* || "$output" == *"claimed "* || "$output" == *"retention: swept"* ||
+        "$output" == *"postgresql://"* || "$output" == *"arova_smoke_fixture"* || "$output" == *"config_smoke_invalid_value"* ]]; then
+    printf '%s\n' "$output" | tail -n 30 >&2
+    fail "worker numeric configuration was not refused before intake"
+  fi
+  [[ "$(configsql -Atqc "SELECT
+    (SELECT count(*) FROM public.worker_heartbeats)=0
+    AND (SELECT count(*) FROM public.jobs WHERE id='$config_job' AND status='QUEUED' AND attempts=0 AND worker_id IS NULL AND lease_until IS NULL)=1
+    AND (SELECT count(*) FROM public.events WHERE id='$config_event')=1")" == t ]] ||
+    fail "invalid worker configuration changed heartbeat, queued job or retention fixture"
+}
+assert_worker_config_refused WORKER_CONCURRENCY 1.5
+assert_worker_config_refused RETENTION_USAGE_DAYS config_smoke_invalid_value
+[[ "$(restoresql -Atqc "SELECT (SELECT count(*) FROM public.jobs)=0 AND EXISTS(SELECT 1 FROM public.workspaces WHERE id='$workspace' AND paused_at IS NOT NULL)")" == t ]] ||
+  fail "worker configuration smoke modified the original recovery database"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "worker configuration guard started a long-running writer"
+echo "PASS invalid worker concurrency and retention configuration refused before heartbeat, claim or deletion without echoing values"
