@@ -14,6 +14,7 @@ import { describeSchedule } from "@/lib/scheduler";
 import { researchBrief } from "@/lib/research";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
 import { ScheduleBuilder } from "./ScheduleBuilder";
+import { RoutinePreflight } from "./RoutinePreflight";
 import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
@@ -1370,7 +1371,8 @@ export default function Workbench() {
                     </div>;
                   })() : null}
                   {m.kind === "routine_proposal" && <div className="propose">
-                    <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span></div>
+                    <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span>
+                      <RoutinePreflight compact seat={agent} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
                     <button className="primary" disabled={busy} onClick={() => act("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>
                   </div>}
                   {(() => {
@@ -2021,7 +2023,8 @@ export default function Workbench() {
         <div className="field"><label htmlFor="rn">Name</label><input id="rn" required placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="ra">Agent</label><select id="ra" value={routineForm.agentId} onChange={e => setRoutineForm({ ...routineForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
         <div className="field"><label htmlFor="rd">What should they do?</label><textarea id="rd" required rows={3} value={routineForm.description} onChange={e => setRoutineForm({ ...routineForm, description: e.target.value })} /></div>
-        <div className="field"><label>Schedule</label><ScheduleBuilder value={routineForm.schedule} timezone={data.workspace.timezone} onChange={schedule => setRoutineForm({ ...routineForm, schedule })} /><span className="hint">{data.scheduler.headline === "always-on" ? "The scheduler is live, so this fires on time." : "Fires while a worker or outside clock is running — see the 24/7 tab."}</span></div>
+        <div className="field"><label>Schedule</label><ScheduleBuilder value={routineForm.schedule} timezone={data.workspace.timezone} onChange={schedule => setRoutineForm({ ...routineForm, schedule })} />
+          <RoutinePreflight seat={data.agents.find(a => a.id === routineForm.agentId)} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
         <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={busy}>Save routine</button></div>
       </form>}
 
