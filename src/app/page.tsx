@@ -19,6 +19,7 @@ import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
+import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
@@ -1252,6 +1253,7 @@ export default function Workbench() {
           <div className="thread channel">
             {data.olderMessages && <button className="ghost load-earlier" type="button" disabled={earlierBusy} onClick={() => void loadEarlier()}><ArrowDown size={13} />{earlierBusy ? "Loading…" : "Load earlier history"}</button>}
             {channelFeed.map((m, i) => {
+              const attachmentNotice = attachmentOmissionNotice(m.metadata);
               const authorId = m.metadata?.authoredBy ? String(m.metadata.authoredBy) : null;
               const author = authorId ? byId(authorId) : null;
               const human = m.role === "user";
@@ -1281,6 +1283,7 @@ export default function Workbench() {
                     {question && <div className="consult"><div className="consult-head"><ArrowDownLeft size={13} /><span><b>{askedBy}</b> asked{author ? <> <b>{author.name}</b></> : null}</span></div><p className="consult-q">{question}</p></div>}
                     <ReasoningFold text={m.content} model={model ?? undefined} truncated={Boolean(m.metadata?.truncated)} />
                     <div className="entry-text">{r.answer || state ? <RichText text={r.answer} /> : <span className="muted">This post carries no answer text.</span>}</div>
+                    {attachmentNotice && <p className="hint" role="note">{attachmentNotice}</p>}
                     {(model || run || memoriesUsed(m.metadata).length > 0) && <div className="post-foot mono">
                       {model && <span>{model} · {r.answer.length} chars{r.reasoning ? ` · ${r.reasoning.length} reasoning` : ""} · {est(r.answer)} tokens (est.){memoryNote(m.metadata)}</span>}
                       {memoriesUsed(m.metadata).length > 0 && <details className="mem-used"><summary>what it was given</summary>{memoriesUsed(m.metadata).map(n => <p key={n.id}><b>{n.kind}</b> · {n.text}</p>)}</details>}
@@ -1324,6 +1327,7 @@ export default function Workbench() {
           </div>}
           {data.olderMessages && <button className="ghost load-earlier" type="button" disabled={earlierBusy} onClick={() => void loadEarlier()}><ArrowDown size={13} />{earlierBusy ? "Loading…" : "Load earlier history"}</button>}
           {thread.filter(m => m.kind === "memory_proposal").map(m => {
+            const attachmentNotice = attachmentOmissionNotice(m.metadata);
             const candidates = (m.metadata?.proposals ?? []) as { kind: string; text: string }[];
             if (!candidates.length || !agent?.teamId) return null;
             return <div className="entry entry-assistant" style={hue} key={m.id}>
@@ -1338,10 +1342,12 @@ export default function Workbench() {
                     <button className="icon-btn" type="button" title="Dismiss this proposal" disabled={busy} onClick={() => discardProposal(m.id)}><X size={14} /></button>
                   </span>
                 </div>)}</div>
+                {attachmentNotice && <p className="hint" role="note">{attachmentNotice}</p>}
               </div>
             </div>;
           })}
           {thread.filter(m => m.kind !== "memory_proposal").map((m, i) => {
+            const attachmentNotice = attachmentOmissionNotice(m.metadata);
             const fault = m.kind === "provider_error";
             const mine = m.role === "user";
             const isLast = m.id === lastReply?.id;
@@ -1352,6 +1358,7 @@ export default function Workbench() {
                 <div className="entry-main">
                   <div className="entry-head"><strong>{mine ? "You" : String(m.metadata?.authoredByName ?? agent.name)}</strong>{m.metadata?.branchFrom ? <span className="who">branched re-ask · the original stays</span> : null}{m.metadata?.handoffFrom ? <span className="who">via {String(m.metadata.handoffFrom)}</span> : null}<time>{clock(m.createdAt)}</time>{mine && <span className="entry-tools"><button className="icon-btn" type="button" title="Edit and re-ask — opens a branch; the original is never rewritten" disabled={busy} onClick={() => { updateDraftAt(draftAddress, current => ({ ...current, branching: { id: m.id, content: m.content }, text: m.content })); document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(); }}><Pencil size={13} /></button></span>}{m.metadata?.scheduled ? <span className="tag" style={{ color: "var(--ink-2)" }}>scheduled</span> : null}{fault ? <span className="tag" style={{ color: "var(--fault)" }}>not answered</span> : m.metadata?.stepLimit ? <span className="tag" style={{ color: "var(--waiting)" }}>tool-step cap</span> : m.metadata?.truncated ? <span className="tag" style={{ color: "var(--waiting)" }}>budget reached</span> : m.metadata?.incomplete ? <span className="tag" style={{ color: m.metadata.stopped ? "var(--ink-2)" : "var(--waiting)" }}>{m.metadata.stopped ? "stopped" : "partial"}</span> : null}<span className="entry-tools">{!mine && !fault && <CopyBtn text={m.content} label="Copy" />}</span></div>
                   {(() => { const r = splitReasoning(m.content); return <> <ReasoningFold text={m.content} model={m.metadata?.model ? String(m.metadata.model) : undefined} truncated={Boolean(m.metadata?.truncated)} />{r.answer || fault ? <div className="entry-text">{fault ? r.answer : <RichText text={r.answer} />}</div> : <div className="entry-text muted">{m.metadata?.truncated ? "The output budget this server gives the agent ran out while it was still reasoning. Raise it in Agent › Capabilities (effort or max tokens), or ask something shorter." : "The model wrote reasoning and stopped before answering. Nothing was invented to fill the gap — the block above is all it produced."}</div>}</>; })()}
+                  {attachmentNotice && <p className="hint" role="note">{attachmentNotice}</p>}
                   {fault && <div className="fault-detail mono">provider: {String(m.metadata.provider)}{m.metadata.detail ? ` · ${String(m.metadata.detail).slice(0, 110)}` : ""}{m.metadata.quota ? " · daily budget reached" : ""}</div>}
                   {Array.isArray(m.metadata?.consulted) && (m.metadata.consulted as { name: string; question: string }[]).map(c => {
                     const peer = data.agents.find(a => a.name === c.name);
@@ -1863,7 +1870,7 @@ export default function Workbench() {
                     await load();
                   } catch (err) { setToast(err instanceof Error ? err.message : "The import failed."); }
                 })(); }} />
-                <span className="hint">An owner-only restore: the file lands as a NEW workspace (the cookie switches to it). Secrets never travel in an export — channels, triggers, the vault and sessions are not imported. An audit-only file is refused with the reason.</span></div>
+                <span className="hint">An owner-only restore into a NEW workspace; existing workspace data is not overwritten. JSON does not contain attachment bytes: file references are marked omitted, and files must be re-uploaded to use them. Channels, triggers, the vault and sessions are not imported. Audit-only files are refused.</span></div>
               <div className="field"><label htmlFor="creator">Creator seat</label><select id="creator" value={data.workspace.creatorAgentId ?? ""} disabled={busy} onChange={e => act("assignCreator", { agentId: e.target.value || null }, e.target.value ? `${byId(e.target.value)?.name} may now found organisations` : "Creator designation cleared")}>
                 <option value="">None designated · any seat may propose an organisation</option>
                 {data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}

@@ -87,9 +87,11 @@ the PostgreSQL database in backups. Host storage is not automatically replicated
    The check must exit 0. It compares each stored message reference with the mounted file and its
    expected size; a checksum comparison or verified backup is still necessary for content integrity.
    Resolve any reported failure before replacing the old container. Preserve backups and old image.
-   A legacy JSON workspace export/import is **not** an attachment backup: it contains references but
-   not file bytes, and older imported workspaces can already have unresolved references. Do not
-   assume such a failure is caused by the new mount or silently discard the references.
+   A JSON workspace export/import is **not** an attachment backup: file bytes are not included. New
+   exports and restores (including legacy v1 JSON) retain descriptive omission metadata without
+   installing usable attachment references. Previously imported workspaces can already have unresolved
+   references; this change does not modify their existing rows or recover missing bytes. Do not assume
+   such a failure is caused by the new mount or silently discard existing references.
 4. When both database and attachment checks pass, start the new services with the same overlay.
    Enable the worker profile only after reviewing existing queued jobs (see the always-on guide).
    Verify representative attachment previews/downloads and keep the old image and backup until

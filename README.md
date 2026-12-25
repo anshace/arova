@@ -152,6 +152,8 @@ SEARCH_ALLOW_LOCAL=1
 
 **Export audit JSON** downloads runs, steps, events, approvals, delegations, memory, channel status and sandbox status for this workspace. It deliberately excludes message bodies, channel target URLs/tokens, model keys, session tokens and agent instructions; the file is capped at 5,000 rows per table.
 
+**Full JSON export/import** carries supported workspace records and message text, not uploaded file bytes. New full exports omit usable attachment references and retain bounded descriptive omission metadata; importing old v1 JSON does the same. A restored message shows that its files were not included. Re-upload files if needed; the source workspace and its stored bytes are untouched. JSON is not a complete installation backup. Preserve the database and the [attachment storage directory](docs/ATTACHMENT-STORAGE.md) together.
+
 ## Infrastructure boundaries
 
 - Anonymous workspace cookies are only demo identities; account sign-in does not grant external account access. Native Gmail, GitHub, Calendar and general Slack-account OAuth tools are still unavailable.
