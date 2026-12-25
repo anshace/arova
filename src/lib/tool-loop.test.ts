@@ -446,3 +446,75 @@ test("a reader abort during the follow-up completion remains a stop, not a provi
   assert.equal(result.partial, true);
   assert.equal(result.completionFailure, undefined);
 });
+
+test("unadvertised MCP names never enter the executor, while exact advertised names still do", async () => {
+  const allowedName = "mcp:docs:search";
+  const seen: string[] = [], events: string[] = [], audits: string[] = [], feedback: string[] = [];
+  let turn = 0;
+  const result = await runToolLoop({
+    messages: [],
+    tools: toolDefinitions([], false, [{ name: allowedName, description: "Search" }]),
+    allowed: [],
+    deps: { mcpExecutor: async name => { seen.push(name); return { ok: true, output: "Actual evidence" }; } },
+    onEvent: e => events.push(e.name + ":" + e.status),
+    audit: detail => audits.push(detail),
+    complete: async messages => {
+      if (++turn === 1) return { content: "", toolCalls: [
+        call("mcp:another-server:search", {}, "server"),
+        call("mcp:docs:unlisted", {}, "tool"),
+        call("mcp:docs:Search", {}, "case"),
+        call(allowedName, { q: "allowed" }, "valid"),
+      ] };
+      feedback.push(...messages.filter(m => m.role === "tool").map(m => String(m.content)));
+      return { content: "Answer from the permitted tool.", toolCalls: [] };
+    },
+  });
+  assert.deepEqual(seen, [allowedName]);
+  assert.deepEqual(result.used, [allowedName]);
+  assert.deepEqual(feedback, [
+    "Tool error: The requested tool was not advertised for this reply and was not executed.",
+    "Tool error: The requested tool was not advertised for this reply and was not executed.",
+    "Tool error: The requested tool was not advertised for this reply and was not executed.",
+    "Actual evidence",
+  ]);
+  assert.deepEqual(events, [
+    "Unadvertised tool:failed", "Unadvertised tool:failed", "Unadvertised tool:failed",
+    allowedName + ":running", allowedName + ":completed",
+  ]);
+  assert.equal(audits.filter(x => x.includes("not offered")).length, 3);
+  assert.equal(result.partial, false);
+});
+
+test("a static grant is not a substitute for the advertised roster", async () => {
+  let calls = 0, turns = 0, feedback = "";
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false), allowed: ["calc", "web_fetch"],
+    deps: { fetchImpl: async () => { calls++; throw new Error("must not fetch"); }, lookup: async () => [{ address: "93.184.216.34", family: 4 }] },
+    complete: async messages => {
+      if (++turns === 1) return { content: "", toolCalls: [call("web_fetch", { url: "https://example.com/" })] };
+      feedback = String(messages.at(-1)?.content);
+      return { content: "No page was read.", toolCalls: [] };
+    },
+  });
+  assert.equal(calls, 0);
+  assert.match(feedback, /not advertised/);
+  assert.deepEqual(result.used, []);
+  assert.deepEqual(result.sources, []);
+});
+
+test("an advertised MCP tool still goes through its existing executor refusal, not a preapproval", async () => {
+  const name = "mcp:docs:write";
+  let called = 0, turn = 0, feedback = "";
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Write" }]), allowed: [],
+    deps: { mcpExecutor: async received => { assert.equal(received, name); called++; return { ok: false, output: "The policy gateway refused: write requires approval." }; } },
+    complete: async messages => {
+      if (++turn === 1) return { content: "", toolCalls: [call(name, {})] };
+      feedback = String(messages.at(-1)?.content);
+      return { content: "Approval is required.", toolCalls: [] };
+    },
+  });
+  assert.equal(called, 1);
+  assert.match(feedback, /write requires approval/);
+  assert.equal(result.content, "Approval is required.");
+});

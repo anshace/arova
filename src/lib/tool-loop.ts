@@ -176,6 +176,9 @@ export async function runToolLoop(input: {
   const used: string[] = [];
   const ledger = createLedger();
   const attempts = new Map<string, number>();
+  // Static grants and dynamic MCP risk checks still apply, but neither can widen the exact
+  // function roster offered to this model turn. An undiscovered/unadvertised name is not a call.
+  const advertised = new Set(input.tools.map(tool => tool.function.name));
   const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? 4));
   let lastContent = "";
   // The report runs on the answer, not on reasoning: a number mentioned while thinking is not a claim.
@@ -223,6 +226,13 @@ export async function runToolLoop(input: {
         return finish(partialWithNotice(lastContent, "Stopped before a third identical tool request. The two earlier requests were processed; this duplicate was not executed and the answer is incomplete. Try a different approach or refine the task."), true, false, false, true);
       }
       attempts.set(key, tries + 1);
+      if (!advertised.has(call.function.name)) {
+        const refusal = "The requested tool was not advertised for this reply and was not executed.";
+        messages.push({ role: "tool", tool_call_id: call.id, content: "Tool error: " + refusal });
+        input.audit?.("Unadvertised tool request: refused (not offered)");
+        input.onEvent?.({ type: "tool", name: "Unadvertised tool", status: "failed", detail: refusal });
+        continue;
+      }
       input.onEvent?.({ type: "tool", name: call.function.name, status: "running" });
       const started = Date.now();
       const result = await executeToolCall(call, input.allowed, input.deps, ledger);
