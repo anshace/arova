@@ -20,11 +20,14 @@ import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
+import { authenticatedRestoreAvailability } from "@/lib/restore-availability";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
 import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
+
+const restoreAvailability = authenticatedRestoreAvailability();
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -1936,7 +1939,7 @@ export default function Workbench() {
               <button className="ghost" type="button" disabled={busy} onClick={() => act("updateRetention", { eventsDays: retentionForm.events ? Number(retentionForm.events) : null, usageDays: retentionForm.usage ? Number(retentionForm.usage) : null }, "Retention saved")}>Save retention</button>
               <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
-                <input type="file" accept="application/json" aria-label="Import file" onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; void (async () => {
+                <input type="file" accept="application/json" aria-label="Import file" aria-describedby="restore-availability-hint" disabled={busy || !restoreAvailability.available} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; void (async () => {
                   try {
                     const data = JSON.parse(await f.text());
                     const r = await fetch("/api/import", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
@@ -1946,7 +1949,7 @@ export default function Workbench() {
                     await load();
                   } catch (err) { setToast(err instanceof Error ? err.message : "The import failed."); }
                 })(); }} />
-                <span className="hint">An owner-only restore into a NEW workspace; existing workspace data is not overwritten. JSON does not contain attachment bytes: file references are marked omitted, and files must be re-uploaded to use them. Channels, triggers, the vault and sessions are not imported. Audit-only files are refused.</span></div>
+                <span className="hint" id="restore-availability-hint">{restoreAvailability.available ? "An owner-only restore into a NEW workspace; existing workspace data is not overwritten." : restoreAvailability.reason} JSON does not contain attachment bytes: file references are marked omitted, and files must be re-uploaded to use them. Channels, triggers, the vault and sessions are not imported. Audit-only files are refused.</span></div>
               <div className="field"><label htmlFor="creator">Creator seat</label><select id="creator" value={data.workspace.creatorAgentId ?? ""} disabled={busy} onChange={e => act("assignCreator", { agentId: e.target.value || null }, e.target.value ? `${byId(e.target.value)?.name} may now found organisations` : "Creator designation cleared")}>
                 <option value="">None designated · any seat may propose an organisation</option>
                 {data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}

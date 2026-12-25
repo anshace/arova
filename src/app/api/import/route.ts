@@ -6,6 +6,8 @@ import { readActor } from "@/lib/auth-sessions";
 import { cookieName } from "@/lib/board-core";
 import { audit } from "@/lib/audit";
 import { attachmentRestoreNote, portableMessages } from "@/lib/portable-attachments";
+import { authenticatedRestoreAvailability } from "@/lib/restore-availability";
+import { sameOrigin } from "@/lib/write-guard";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -21,8 +23,13 @@ export const maxDuration = 300;
  */
 
 export async function POST(request: NextRequest) {
+  if (!sameOrigin(request.headers.get("origin"), request.nextUrl.host)) return NextResponse.json({ error: "Cross-origin workspace restore is refused." }, { status: 403 });
   const actor = await readActor();
   if (!actor || actor.role !== "owner") return NextResponse.json({ error: "Only a signed-in owner can import a workspace." }, { status: 403 });
+  // Fail closed BEFORE reading the export or creating any rows. The existing v1 parser/portable
+  // attachment handling remains for a future atomic restore, not an executable workaround.
+  const availability = authenticatedRestoreAvailability();
+  if (!availability.available) return NextResponse.json({ error: availability.reason }, { status: 409 });
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   if (!body || body.kind !== "arova-export") return NextResponse.json({ error: "That file is not an Arova export (missing the kind marker)." }, { status: 400 });
   if (body.version !== 1) return NextResponse.json({ error: `That export is version ${String(body.version)}; this server imports version 1.` }, { status: 400 });
