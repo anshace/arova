@@ -172,6 +172,9 @@ button.node:hover { background: #1a1e2d; }
 .sheet { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--sheet); position: relative; }
 .sheet-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 78px; padding: 15px 26px; border-bottom: 1px solid var(--rule); background: var(--card); }
 .sheet-bar h1 { margin: 0; font-size: 20px; }
+.turn-notice { display: flex; flex: 0 0 auto; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 8px clamp(12px, 3vw, 26px); border-bottom: 1px solid var(--rule); color: var(--ink-2); background: var(--sheet); font-size: 12px; }
+.turn-notice > span { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
+.turn-notice .ghost { flex: 0 0 auto; }
 .page-heading { min-width: 0; }
 .header-date { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; }
 .sheet-bar .sub { font-size: 12.5px; color: var(--ink-2); overflow-wrap: anywhere; }
