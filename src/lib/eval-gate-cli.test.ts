@@ -35,6 +35,7 @@ const fixtureModules = {
       insert(table){if(table.id!=='history')throw new Error('Unexpected fixture insert');return{values:async row=>{
         if(row.trigger!=='ci')throw new Error('Missing CI history trigger');
         console.log('fixture-history:'+row.status+':'+[row.passed,row.failed,row.skipped,row.errored,row.modelCalls].join(','));
+        console.log('fixture-evidence:'+ [row.expectedTaskCount,row.availableTaskCount,row.gateThreshold,row.gateRequireComplete,row.gateVerdict].join(','));
       }};}
     };
   `,
@@ -89,7 +90,11 @@ test("actual eval-gate fixture preserves explicit skip and no-suite default whil
     const strict = run(["--require-complete"], mode);
     assert.equal(strict.status, 1);
     assert.doesNotMatch(strict.stdout, /→ PASS/);
-    if (mode === "skipped") assert.match(strict.stdout, /fixture-history:SKIPPED:0,0,2,0,0/);
+    if (mode === "skipped") {
+      assert.match(strict.stdout, /fixture-history:SKIPPED:0,0,2,0,0/);
+      assert.match(relaxed.stdout, /fixture-evidence:2,2,0\.9,false,NO_EVIDENCE/);
+      assert.match(strict.stdout, /fixture-evidence:2,2,0\.9,true,FAIL/);
+    }
   }
   const missing = run(["--suite", "Unknown fixture suite", "--require-complete"], "complete");
   assert.equal(missing.status, 2);
@@ -100,7 +105,11 @@ test("actual eval-gate fixture separates partial measured rate from complete ver
   const full = run(["--require-complete", "--suite", "Fixture suite"], "complete");
   assert.equal(full.status, 0);
   assert.match(full.stdout, /fixture-history:COMPLETE:2,0,0,0,2/);
+  assert.match(full.stdout, /fixture-evidence:2,2,0\.9,true,PASS/);
   assert.match(full.stdout, /coverage 2\/2 scored.*evidence complete → PASS/);
+  const zero = run(["--require-complete"], "complete", "0");
+  assert.equal(zero.status, 0);
+  assert.match(zero.stdout, /fixture-evidence:2,2,0,true,PASS/);
   for (const mode of ["partial", "ceiling", "deleted"]) {
     const relaxed = run([], mode);
     assert.equal(relaxed.status, 0);
@@ -110,6 +119,9 @@ test("actual eval-gate fixture separates partial measured rate from complete ver
     assert.equal(strict.status, 1);
     assert.match(strict.stdout, /coverage 1\/2 scored.*evidence partial → FAIL/);
     assert.match(strict.stdout, /fixture-history:/);
+    const available = mode === "deleted" ? 1 : 2;
+    assert.ok(relaxed.stdout.includes(`fixture-evidence:2,${available},0.9,false,PARTIAL`));
+    assert.ok(strict.stdout.includes(`fixture-evidence:2,${available},0.9,true,FAIL`));
   }
   const unscored = run([], "unscored");
   assert.equal(unscored.status, 1);
@@ -117,4 +129,5 @@ test("actual eval-gate fixture separates partial measured rate from complete ver
   const below = run([], "failed");
   assert.equal(below.status, 1);
   assert.match(below.stdout, /gate .*below threshold.*evidence complete → FAIL/);
+  assert.match(below.stdout, /fixture-evidence:2,2,0\.9,false,FAIL/);
 });

@@ -71,17 +71,19 @@ test("actual board writes verify workspace context; authorized reads alone regis
     process.env.REQUIRE_SIGNIN="1";
     f.actor=null;
     assert.equal((await GET()).status,401);
-    assert.deepEqual(f.afterCallbacks,[]);
+    assert.equal(Number(f.afterCallbacks.length),0);
     f.actor={workspaceId:A,role:"unknown"};
     assert.equal((await GET()).status,403);
-    assert.deepEqual(f.afterCallbacks,[]);
+    assert.equal(Number(f.afterCallbacks.length),0);
     f.actor={workspaceId:A,role:"owner"};
     const boardRead=await GET();
     assert.equal(boardRead.status,200);
     assert.equal((await boardRead.json()).workspace.id,A);
-    assert.equal(f.afterCallbacks.length,1);
+    assert.equal(Number(f.afterCallbacks.length),1);
     assert.deepEqual(f.ticks,[]);
-    await f.afterCallbacks[0]();
+    const callback = f.afterCallbacks.at(0);
+    assert.ok(callback);
+    await callback();
     assert.deepEqual(f.ticks,[A]);
   } finally {
     if (prior===undefined) delete process.env.REQUIRE_SIGNIN; else process.env.REQUIRE_SIGNIN=prior;

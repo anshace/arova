@@ -36,7 +36,9 @@ async function snapshot() {
     SELECT
       (SELECT status FROM public.runs WHERE id = $1::uuid) AS run_status,
       (SELECT completed_at::text FROM public.runs WHERE id = $1::uuid) AS run_completed,
+      (SELECT summary FROM public.runs WHERE id = $1::uuid) AS run_summary,
       (SELECT next_check_at::text FROM public.watches WHERE id = $2::uuid) AS watch_due,
+      (SELECT last_checked_at::text FROM public.watches WHERE id = $2::uuid) AS watch_checked,
       (SELECT count(*)::int FROM public.jobs) AS jobs,
       (SELECT count(*)::int FROM public.run_steps) AS steps,
       (SELECT count(*)::int FROM public.events) AS events,
@@ -109,6 +111,7 @@ try {
   assert.equal(after.run_status, "FAILED", "existing reaper behavior is unchanged after readiness recovers");
   assert.notEqual(after.run_completed, null);
   assert.notEqual(after.watch_due, before.watch_due);
+  assert.ok(Date.parse(after.watch_due) > Date.now(), "admitted tick advances the watch to a future occurrence");
   assert.equal(after.jobs, 1);
   assert.equal(after.queue_heartbeats, 0);
   const queued = await pool.query(`

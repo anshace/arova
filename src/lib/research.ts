@@ -28,7 +28,7 @@ export function clampExcerpt(text: string, limit = 4000): string {
   return clean.length <= limit ? clean : `${clean.slice(0, limit)} … truncated at ${limit} characters of ${clean.length}`;
 }
 
-/** Sources first, then findings; a finding cites the number the brief printed for its source. */
+/** A finding cites only source numbers printed in the brief; unavailable references stay visible. */
 export function researchBrief(project: ResearchProjectLike, sources: readonly ResearchSourceLike[], findings: readonly ResearchFindingLike[]): string {
   const ordered = [...sources].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   const number = new Map(ordered.map((source, index) => [source.id, index + 1]));
@@ -38,8 +38,13 @@ export function researchBrief(project: ResearchProjectLike, sources: readonly Re
   lines.push("", "## Findings");
   if (!findings.length) lines.push("No findings recorded.");
   for (const finding of findings) {
-    const cites = finding.sourceIds.map(id => number.get(id)).filter((n): n is number => Boolean(n));
-    lines.push("", `- ${finding.text.trim()}${cites.length ? ` [${cites.join(", ")}]` : " (no source cited)"}`);
+    const sourceIds = [...new Set(finding.sourceIds)];
+    const cites = sourceIds.map(id => number.get(id)).filter((n): n is number => n !== undefined);
+    const unavailable = sourceIds.length - cites.length;
+    const known = cites.length ? ` [${cites.join(", ")}]` : "";
+    const missing = unavailable ? ` (${unavailable} cited source${unavailable === 1 ? "" : "s"} unavailable)` : "";
+    const uncited = sourceIds.length === 0 ? " (no source cited)" : "";
+    lines.push("", `- ${finding.text.trim()}${known}${missing}${uncited}`);
   }
   lines.push("", "## Sources");
   if (!ordered.length) lines.push("No sources yet.");

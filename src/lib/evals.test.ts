@@ -82,3 +82,32 @@ test("historical COMPLETE and zero-error row is scored-only, never a stored full
   assert.equal(none.label, "unscored");
   assert.match(none.detail, /2 skipped/);
 });
+
+test("new recorded coverage distinguishes perfect subset with missing tasks from actual full score", () => {
+  const run = { status: "COMPLETE", passed: 1, failed: 0, skipped: 0, errored: 0, expectedTaskCount: 2, availableTaskCount: 1, trigger: "queue" };
+  const partial = describeHistoricalEvalRun(run);
+  assert.equal(partial.evidence, "incomplete");
+  assert.equal(partial.passRate, 1);
+  assert.match(partial.detail, /1\/2 intended tasks scored.*1 missing.*0 unstarted/);
+  assert.equal(partial.gate, null);
+  const full = describeHistoricalEvalRun({ ...run, passed: 2, availableTaskCount: 2 });
+  assert.equal(full.evidence, "complete");
+  assert.match(full.label, /all scored/);
+  assert.equal(full.tone, "idle", "a manual/queue run has no stored gate verdict");
+  assert.match(full.detail, /no stored CI gate verdict/);
+});
+
+test("new CI history displays persisted gate settings, never manufactures them for legacy or manual rows", () => {
+  const actual = { status: "COMPLETE", passed: 2, failed: 0, skipped: 0, errored: 0, expectedTaskCount: 2, availableTaskCount: 2, trigger: "ci", gateThreshold: 0, gateRequireComplete: true, gateVerdict: "PASS" };
+  const h = describeHistoricalEvalRun(actual);
+  assert.equal(h.tone, "ran");
+  assert.match(h.label, /gate PASS/);
+  assert.match(h.detail, /strict CI gate ≥ 0%: PASS/);
+  const legacy = describeHistoricalEvalRun({ ...actual, expectedTaskCount: null, availableTaskCount: null });
+  assert.equal(legacy.gate, null);
+  assert.equal(legacy.tone, "idle");
+  const partial = describeHistoricalEvalRun({ ...actual, passed: 1, availableTaskCount: 1, gateVerdict: "FAIL" });
+  assert.equal(partial.tone, "fault");
+  assert.match(partial.label, /incomplete.*gate FAIL/);
+  assert.equal(describeHistoricalEvalRun({ ...actual, trigger: "person" }).gate, null);
+});

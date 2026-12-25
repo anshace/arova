@@ -356,6 +356,76 @@ SQL
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "schema guard started a long-running writer"
 echo "PASS worker refused empty and incomplete schemas before heartbeat or job claim; restored schema is ready"
 
+# Suite-history migration: the already collision-checked recovery project is entirely disposable.
+# Build a true 0009 database, archive it, restore into a NEW empty named database, and migrate only
+# that clone. No application writer or model runs on either migration fixture.
+legacy_eval_db=arova_eval_legacy_fixture
+upgrade_eval_db=arova_eval_upgrade_fixture
+evalsql() {
+  local target=$1; shift
+  [[ "$target" == "$legacy_eval_db" || "$target" == "$upgrade_eval_db" ]] || fail "unexpected eval fixture database"
+  "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db \
+    psql -X -v ON_ERROR_STOP=1 -U arova -d "$target" "$@"
+}
+evalschema() {
+  local target=$1 expected=$2
+  [[ "$target" == "$legacy_eval_db" || "$target" == "$upgrade_eval_db" ]] || fail "unexpected eval readiness target"
+  "${restore[@]}" run --rm --no-deps --pull never -T \
+    -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$target" \
+    -e SCHEDULER_WORKER=off --entrypoint node app --input-type=module -e '
+      import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
+      const expected = process.argv[1] === "true";
+      if ((await checkDatabaseSchema(AbortSignal.timeout(2500))) !== expected) process.exitCode = 1;
+    ' "$expected"
+}
+fresh_evidence="$(dbsql -Atqc "SELECT
+  (SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='suite_runs' AND is_nullable='YES'
+   AND column_name IN ('expected_task_count','available_task_count','gate_threshold','gate_require_complete','gate_verdict')) = 5
+  AND (SELECT count(*) FROM pg_constraint WHERE conrelid='public.suite_runs'::regclass AND convalidated
+   AND conname IN ('suite_runs_coverage_counts_check','suite_runs_gate_evidence_check')) = 2")"
+[[ "$fresh_evidence" == t ]] || fail "fresh suite history evidence schema or constraints missing"
+"${restore[@]}" exec -T db createdb -U arova --template=template0 "$legacy_eval_db"
+legacy_eval_files=(drizzle/000[0-9]_*.sql)
+[[ "${#legacy_eval_files[@]}" == 10 ]] || fail "unexpected legacy eval baseline files"
+{
+  for sql_file in "${legacy_eval_files[@]}"; do
+    [[ -f "$sql_file" ]] || fail "legacy baseline file missing"
+    cat "$sql_file"
+    printf '\n'
+  done
+} | evalsql "$legacy_eval_db" --single-transaction -f -
+evalsql "$legacy_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-legacy.sql
+evalschema "$legacy_eval_db" false || fail "new schema readiness incorrectly accepted legacy eval database"
+assert_worker_schema_refused "$legacy_eval_db"
+"${restore[@]}" exec -T db pg_dump -U arova -d "$legacy_eval_db" --format=custom > "$backup_dir/eval-legacy.dump"
+[[ -s "$backup_dir/eval-legacy.dump" ]] || fail "legacy eval archive empty"
+(
+  cd "$backup_dir"
+  sha256sum eval-legacy.dump > EVAL-SHA256SUMS
+  sha256sum -c EVAL-SHA256SUMS
+)
+"${restore[@]}" exec -T db createdb -U arova --template=template0 "$upgrade_eval_db"
+[[ "$(evalsql "$upgrade_eval_db" -Atqc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")" == 0 ]] || fail "eval upgrade clone not empty"
+"${restore[@]}" exec -T db pg_restore -U arova -d "$upgrade_eval_db" --exit-on-error --single-transaction --no-owner --no-privileges < "$backup_dir/eval-legacy.dump"
+evalschema "$upgrade_eval_db" false || fail "restored legacy eval clone unexpectedly ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0010_eval_run_evidence.sql
+evalschema "$upgrade_eval_db" true || fail "migrated eval schema not ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-upgraded.sql
+legacy_unchanged="$(evalsql "$legacy_eval_db" -Atqc "SELECT
+  (SELECT count(*) FROM public.suite_runs)=1
+  AND EXISTS (SELECT 1 FROM public.suite_runs WHERE passed=1 AND failed=1 AND skipped=1 AND errored=0 AND model_calls=2)
+  AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='suite_runs'
+    AND column_name IN ('expected_task_count','available_task_count','gate_threshold','gate_require_complete','gate_verdict'))
+  AND (SELECT count(*) FROM public.jobs)=0 AND (SELECT count(*) FROM public.worker_heartbeats)=0")"
+[[ "$legacy_unchanged" == t ]] || fail "legacy eval source database changed"
+[[ "$(evalsql "$upgrade_eval_db" -Atqc "SELECT (SELECT count(*) FROM public.jobs)=0 AND (SELECT count(*) FROM public.worker_heartbeats)=0")" == t ]] || fail "eval migration fixture unexpectedly ran work"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "eval migration fixture started an application writer"
+(
+  cd "$backup_dir"
+  sha256sum -c EVAL-SHA256SUMS
+)
+echo "PASS fresh eval evidence, archive-restored legacy upgrade, readiness, history and rollback writer compatibility"
+
 # Exercise scheduler admission on a separate clone of the verified synthetic recovery database.
 # Its due watch and stale run are inert fixture data; no queue consumer/provider is started.
 # The actual scheduler/cron entry points must refuse all writes while a required column is missing,
