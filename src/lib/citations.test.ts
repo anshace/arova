@@ -70,3 +70,33 @@ test("a reply with no citations is reported as such, not as verified", () => {
   assert.deepEqual(report.unresolved, []);
   assert.deepEqual(report.uncited, [1]);
 });
+
+test("an unclosed code fence in a partial reply cannot invent an unresolved citation", () => {
+  const report = citationReport("Before the snippet [1].\n```ts\nconst value = xs[9];\n", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1], unresolved: [], uncited: [2] });
+});
+
+test("long fences only close at a matching delimiter length, including tilde fences", () => {
+  const report = citationReport("Before [1].\n````ts\nconst v = xs[7];\n```\nconst other = xs[8];\n`````\nAfter [2].\n~~~js\nxs[9]\n~~~", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1,2], unresolved: [], uncited: [] });
+});
+
+test("multi-backtick code spans with inner backticks do not count numeric code indexes", () => {
+  const report = citationReport("Compare [1] and ``map[`key`][8]``. In ```const v = xs[9]``` then [2].", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1,2], unresolved: [], uncited: [] });
+});
+
+test("an unmatched inline backtick does not hide a normal citation", () => {
+  const report = citationReport("A literal unmatched tick ` then a real [1] and an unresolved [7].", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1], unresolved: [7], uncited: [2] });
+});
+
+test("escaped literal brackets and backtick openers do not suppress or invent citations", () => {
+  const report = citationReport("Literal \\[9], escaped slash \\\\[2], real [1], escaped \\` before [8] and ` unmatched.", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1,2], unresolved: [8], uncited: [] });
+});
+
+test("a language-bearing fence marker inside code is not a closing delimiter", () => {
+  const report = citationReport("[1]\n```js\nconst v = xs[7];\n```ts\nconst another = xs[8];\n```\n[2]", [{ index: 1, title: "One" }, { index: 2, title: "Two" }]);
+  assert.deepEqual(report, { cited: [1,2], unresolved: [], uncited: [] });
+});
