@@ -169,7 +169,8 @@ try {
     await insertBlocker.query("ROLLBACK").catch(() => {});
     throw error;
   } finally { insertBlocker.release(); }
-  assert.ok(admittedTick && pendingPause);
+  assert.ok(admittedTick);
+  assert.ok(pendingPause);
   assert.equal(await admittedTick, true);
   await pendingPause;
   assert.equal(pauseWaited, true, "pause waited on claim until job insertion committed");
