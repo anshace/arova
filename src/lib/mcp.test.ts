@@ -240,3 +240,17 @@ test("MCP accepts a complete body at the byte cap and preserves UTF-8 across chu
   phase = "unicode";
   assert.equal(await run(), "温度 🌡️");
 });
+
+test("MCP refuses redirects from configured endpoints without following or replaying", async t => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    calls++;
+    assert.equal(url, fixtureEndpoint.url);
+    assert.equal(options.redirect, "manual");
+    assert.equal((options.headers as Record<string, string>).authorization, "Bearer fixture");
+    return new Response(null, { status: 307, headers: { location: "https://different.invalid/mcp" } });
+  });
+  await assert.rejects(mcpDiscoverTools(fixtureEndpoint, "Bearer fixture"), /configure its final URL/);
+  await assert.rejects(mcpCallTool(fixtureEndpoint, "synthetic", { value: "fixture" }, "Bearer fixture"), /configure its final URL/);
+  assert.equal(calls, 2);
+});
