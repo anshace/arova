@@ -6,6 +6,7 @@ import { db } from "@/db";
 import { agents, channelDeliveries, channels, events, messages, runs, teams } from "@/db/schema";
 import { resolveLead } from "@/lib/channel";
 import { runBrief } from "@/lib/brief-runner";
+import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -27,13 +28,15 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!channel || !channel.enabled) return NextResponse.json({ error: "Unknown or disabled channel token." }, { status: 404 });
   if (!channel.teamId) return NextResponse.json({ error: "This channel is outbound only. Attach it to an organisation to receive work." }, { status: 400 });
 
+  const admitted = await readTextWebhookBody(request);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The text webhook body exceeds 1 MiB." : 'Send {"text":"..."} or a form field named text.' }, { status: admitted.status });
   const contentType = request.headers.get("content-type") ?? "";
   let raw = "";
   if (contentType.includes("application/json")) {
-    const body = await request.json().catch(() => null);
+    const body = await admitted.reader.json().catch(() => null);
     raw = typeof body?.text === "string" ? body.text : "";
   } else {
-    const form = await request.formData().catch(() => null);
+    const form = await admitted.reader.formData().catch(() => null);
     raw = typeof form?.get("text") === "string" ? String(form.get("text")) : "";
   }
   const input = z.string().trim().min(3).max(4000).safeParse(raw);

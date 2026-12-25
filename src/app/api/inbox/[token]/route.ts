@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { agentInboxes, agents, messages } from "@/db/schema";
 import { enqueueJob } from "@/lib/work-queue";
+import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,9 @@ export async function POST(request: NextRequest, ctx: { params: Promise<{ token:
   const [inbox] = await db.select().from(agentInboxes).where(eq(agentInboxes.token, token)).limit(1);
   if (!inbox || !inbox.enabled) return NextResponse.json({ error: "Unknown or disabled inbox." }, { status: 404 });
 
-  const payload = await request.json().catch(() => null) as { from?: string; subject?: string; text?: string; messageId?: string } | null;
+  const admitted = await readTextWebhookBody(request);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The text webhook body exceeds 1 MiB." : "Invalid webhook body." }, { status: admitted.status });
+  const payload = await admitted.reader.json().catch(() => null) as { from?: string; subject?: string; text?: string; messageId?: string } | null;
   const from = String(payload?.from ?? "").slice(0, 120);
   const text = String(payload?.text ?? "").trim();
   if (!text) return NextResponse.json({ ok: true, ignored: true });
