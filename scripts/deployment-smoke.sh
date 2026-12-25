@@ -14,29 +14,50 @@ fail() { echo "deployment smoke: $*" >&2; exit 1; }
 [[ ! -e .env && ! -L .env && ! -e .env.local && ! -L .env.local ]] || fail "refusing existing application environment files"
 
 project="arova-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+restore_project="$project-restore"
 # Refuse even an accidental collision; cleanup must only touch resources from this run.
-containers="$(docker ps -aq --filter "label=com.docker.compose.project=$project")" || fail "could not check existing containers"
-volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" || fail "could not check existing volumes"
-networks="$(docker network ls -q --filter "label=com.docker.compose.project=$project")" || fail "could not check existing networks"
-[[ -z "$containers" && -z "$volumes" && -z "$networks" ]] || fail "project already has resources"
+assert_project_empty() {
+  local name=$1 containers volumes networks
+  containers="$(docker ps -aq --filter "label=com.docker.compose.project=$name")" || fail "could not check existing containers"
+  volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$name")" || fail "could not check existing volumes"
+  networks="$(docker network ls -q --filter "label=com.docker.compose.project=$name")" || fail "could not check existing networks"
+  [[ -z "$containers" && -z "$volumes" && -z "$networks" ]] || fail "project already has resources"
+}
+assert_project_empty "$project"
+assert_project_empty "$restore_project"
 docker compose version
 
 fixture="$(mktemp -d "$RUNNER_TEMP/arova-smoke.XXXXXXXX")"
 export AROVA_ATTACHMENTS_DIR="$fixture/attachments"
-mkdir -m 700 "$AROVA_ATTACHMENTS_DIR"
+restore_dir="$fixture/restored-attachments"
+backup_dir="$fixture/backup"
+mkdir -m 700 "$AROVA_ATTACHMENTS_DIR" "$restore_dir" "$backup_dir"
+mkdir -m 700 "$backup_dir/attachments"
 # Explicit synthetic value overrides any runner-level interpolation; no real credentials passed.
 export POSTGRES_PASSWORD=arova_smoke_fixture
 unset COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE
 export COMPOSE_PARALLEL_LIMIT=1
 base=(docker compose -p "$project" --env-file .env -f deploy/docker-compose.yml)
 stack=("${base[@]}" -f deploy/docker-compose.attachments.yml --profile worker)
+# The recovery rehearsal has an independent DB volume/network and attachment directory.
+restore=(env "AROVA_ATTACHMENTS_DIR=$restore_dir" docker compose -p "$restore_project" --env-file .env
+  -f deploy/docker-compose.yml -f deploy/docker-compose.attachments.yml)
 env_created=0
+restore_created=0
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   set +e
-  local down_rc=0
+  local down_rc=0 restore_down_rc=0
+  if (( restore_created )); then
+    if (( rc != 0 )); then
+      "${restore[@]}" ps -a
+      "${restore[@]}" logs --no-color --tail=80 db
+    fi
+    "${restore[@]}" down --volumes --remove-orphans --timeout 10
+    restore_down_rc=$?
+  fi
   if (( env_created )); then
     if (( rc != 0 )); then
       "${stack[@]}" ps -a
@@ -45,11 +66,12 @@ cleanup() {
     # Only the collision-checked, run-specific Compose project's ephemeral volumes/resources.
     "${stack[@]}" down --volumes --remove-orphans --timeout 10
     down_rc=$?
-    if (( down_rc == 0 )); then rm -f -- .env; fi
+    if (( down_rc == 0 && restore_down_rc == 0 )); then rm -f -- .env; fi
   fi
-  if (( down_rc == 0 )) && [[ "$fixture" == "$RUNNER_TEMP"/arova-smoke.* && -d "$fixture" && ! -L "$fixture" ]]; then
+  if (( down_rc == 0 && restore_down_rc == 0 )) && [[ "$fixture" == "$RUNNER_TEMP"/arova-smoke.* && -d "$fixture" && ! -L "$fixture" ]]; then
     rm -rf -- "$fixture"
   fi
+  if (( rc == 0 && restore_down_rc != 0 )); then rc=$restore_down_rc; fi
   if (( rc == 0 && down_rc != 0 )); then rc=$down_rc; fi
   exit "$rc"
 }
@@ -169,3 +191,79 @@ assert_worker
 assert_fixture
 assert_no_jobs
 echo "PASS missing attachment prevented startup, restoring verified bytes permits recovery"
+
+# A preserved container volume is not a backup. Quiesce every synthetic application writer,
+# capture the DB archive plus the mounted bytes, and validate in separate recovery storage.
+"${stack[@]}" stop app worker
+assert_worker_retired
+assert_no_jobs
+"${stack[@]}" exec -T db pg_dump -U arova -d arova --format=custom > "$backup_dir/database.dump"
+[[ -s "$backup_dir/database.dump" ]] || fail "database backup is empty"
+cp -a "$AROVA_ATTACHMENTS_DIR/." "$backup_dir/attachments/"
+(
+  cd "$backup_dir"
+  sha256sum database.dump "attachments/$workspace/$file_id" > SHA256SUMS
+  sha256sum -c SHA256SUMS
+)
+cp -a "$backup_dir/attachments/." "$restore_dir/"
+restored_file="$restore_dir/$workspace/$file_id"
+cmp -s "$file" "$restored_file" || fail "restored attachment differs from source"
+cmp -s "$backup_dir/attachments/$workspace/$file_id" "$restored_file" || fail "restored attachment differs from backup"
+
+# Run only a second DB and one-off read-only checks, never a restored scheduler/queue worker.
+# Recheck the target before creating anything, then use its own Compose project/volume.
+assert_project_empty "$restore_project"
+restore_created=1
+[[ "$("${restore[@]}" config --services | sort)" == $'app\ndb' ]] || fail "restore worker must remain inactive"
+"${restore[@]}" up -d --no-build --wait --wait-timeout 180 db
+# The target project bootstraps its default database; create a separate, truly empty database
+# for the archive. No --clean, DROP, or overwrite of either initialized database is needed.
+"${restore[@]}" exec -T db createdb -U arova --template=template0 arova_restore_fixture
+restoresql() { "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db psql -X -v ON_ERROR_STOP=1 -U arova -d arova_restore_fixture "$@"; }
+[[ "$(restoresql -Atqc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")" == 0 ]] ||
+  fail "restore database was not empty"
+"${restore[@]}" exec -T db pg_restore -U arova -d arova_restore_fixture --exit-on-error --single-transaction --no-owner --no-privileges < "$backup_dir/database.dump"
+restored="$(restoresql -At -v workspace="$workspace" -v agent="$agent" -v message="$message" -v file_id="$file_id" -v size="$size" <<'SQL'
+SELECT current_database() = 'arova_restore_fixture'
+  AND (SELECT count(*) FROM public.workspaces) = 1
+  AND (SELECT count(*) FROM public.agents) = 1
+  AND (SELECT count(*) FROM public.messages) = 1
+  AND EXISTS (
+    SELECT 1 FROM public.messages m
+    JOIN public.workspaces w ON w.id = m.workspace_id
+    JOIN public.agents a ON a.id = m.agent_id AND a.workspace_id = w.id
+    WHERE w.id = :'workspace'::uuid AND w.name = 'Deployment smoke fixture'
+      AND w.paused_at IS NOT NULL AND a.id = :'agent'::uuid AND a.name = 'Fixture agent'
+      AND m.id = :'message'::uuid AND m.role = 'user' AND m.content = 'Synthetic fixture'
+      AND m.attachments = jsonb_build_array(jsonb_build_object(
+        'id', :'file_id', 'name', 'fixture.txt', 'mime', 'text/plain', 'size', :'size'::int))
+  )
+  AND (SELECT count(*) FROM public.jobs) = 0
+  AND (SELECT count(*) FROM public.worker_heartbeats) = 0;
+SQL
+)"
+[[ "$restored" == t ]] || fail "restored DB records, attachment metadata or inactive queue differ"
+
+# Build is cached from the same checkout; use the restored project's image and bind, a
+# fixed synthetic DSN to its *empty-target* database, and explicit one-off commands.
+"${restore[@]}" build app
+restore_run=("${restore[@]}" run --rm --no-deps --pull never -T
+  -e 'DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_restore_fixture'
+  -e SCHEDULER_WORKER=off --entrypoint node app)
+restore_check="$("${restore_run[@]}" scripts/attachments-check.ts 2>&1)" ||
+  { printf '%s\n' "$restore_check" >&2; fail "restored attachment verification failed"; }
+[[ "$restore_check" == *"rows=1, refs=1, valid=1"* ]] || fail "restore check did not inspect the expected attachment"
+"${restore_run[@]}" --input-type=module -e '
+  import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
+  if (!await checkDatabaseSchema(AbortSignal.timeout(2500))) process.exitCode = 1;
+' || fail "restored schema readiness failed"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "restore started an application writer"
+assert_no_jobs
+[[ "$(dbsql -Atqc "SELECT count(*) FROM public.messages WHERE id = '$message' AND workspace_id = '$workspace'")" == 1 ]] ||
+  fail "source database was changed during restore"
+cmp -s "$backup_dir/attachments/$workspace/$file_id" "$file" || fail "source attachment was changed during restore"
+(
+  cd "$backup_dir"
+  sha256sum -c SHA256SUMS
+)
+echo "PASS database archive and attachment checksum verified after restore to separate storage"
