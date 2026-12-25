@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/pg-proxy";
+import { WORKSPACE_CONTEXT_HEADER } from "./workspace-context.ts";
 
 // Execute the real route handlers and Drizzle's SQL generator with isolated, synthetic fixtures.
 // The proxy driver below simulates rows, not a live PostgreSQL server or real user sessions.
@@ -88,8 +89,8 @@ test("workspace routes share auth, role, CSRF and ownership boundaries", async (
   const priorFetch = globalThis.fetch;
   const endpoint = "https://push.example.invalid/subscription-fixture";
   const pushBody = (keys = "fixture-public-key") => JSON.stringify({ endpoint, keys: { p256dh: keys, auth: "fixture-auth" } });
-  const post = (path: string, body?: BodyInit) => new NextRequest(`http://localhost${path}`, { method: "POST", body, headers: typeof body === "string" ? { "content-type": "application/json" } : {} });
-  const del = (origin = "http://localhost") => new NextRequest("http://localhost/api/push/subscribe", { method: "DELETE", body: JSON.stringify({ endpoint }), headers: { "content-type": "application/json", origin } });
+  const post = (path: string, body?: BodyInit, displayed: string | null = fixture.expectedWorkspace) => new NextRequest(`http://localhost${path}`, { method: "POST", body, headers: { ...(typeof body === "string" ? { "content-type": "application/json" } : {}), ...(displayed ? { [WORKSPACE_CONTEXT_HEADER]: displayed } : {}) } });
+  const del = (origin = "http://localhost", displayed: string | null = fixture.expectedWorkspace) => new NextRequest("http://localhost/api/push/subscribe", { method: "DELETE", body: JSON.stringify({ endpoint }), headers: { "content-type": "application/json", origin, ...(displayed ? { [WORKSPACE_CONTEXT_HEADER]: displayed } : {}) } });
   const getFile = (id = A) => new NextRequest(`http://localhost/api/upload?id=${id}&name=fixture.txt`);
   const getExport = () => new NextRequest("http://localhost/api/export?mode=full");
   let outboundCalls = 0;
@@ -151,7 +152,18 @@ test("workspace routes share auth, role, CSRF and ownership boundaries", async (
 
     fixture.actor = { workspaceId: B, role: "operator" };
     fixture.expectedWorkspace = B;
+    // Old tabs cannot accidentally write to a different newly selected signed-in workspace.
+    for (const displayed of [A, null]) {
+      assert.equal((await uploads.POST(post("/api/upload", undefined, displayed))).status, 409);
+      assert.equal((await transcription.POST(post("/api/transcribe", undefined, displayed))).status, 409);
+      assert.equal((await push.POST(post("/api/push/subscribe", pushBody(), displayed))).status, 409);
+      assert.equal((await push.DELETE(del("http://localhost", displayed))).status, 409);
+    }
+    assert.equal(outboundCalls, 1, "stale workspace cannot call the provider or register a subscription");
+    assert.equal(fixture.subscriptions.size, 0);
+
     assert.equal((await uploads.GET(getFile(id))).status, 404, "another workspace cannot download the fixture attachment");
+    assert.equal((await exports.GET(new NextRequest(`http://localhost/api/export?mode=full&workspace=${A}`))).status, 409, "a stale download link cannot export the newly selected workspace");
     const crossOrigin = new NextRequest("http://localhost/api/push/subscribe", { method: "POST", body: pushBody(), headers: { origin: "https://other.example.invalid", "content-type": "application/json" } });
     const queryCount = fixture.queries.length;
     assert.equal((await push.POST(crossOrigin)).status, 403);
@@ -165,7 +177,7 @@ test("workspace routes share auth, role, CSRF and ownership boundaries", async (
     fixture.cookie = A;
     fixture.expectedWorkspace = A;
     assert.equal((await exports.GET(getExport())).status, 200, "the optional demo can still read its workspace");
-    assert.equal((await push.POST(post("/api/push/subscribe", pushBody()))).status, 200);
+    assert.equal((await push.POST(post("/api/push/subscribe", pushBody(), null))).status, 200);
     assert.equal(fixture.subscriptions.get(endpoint)?.workspaceId, A);
     fixture.cookie = B;
     fixture.expectedWorkspace = B;

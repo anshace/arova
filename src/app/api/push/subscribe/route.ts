@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { pushSubscriptions } from "@/db/schema";
 import { authorizeWorkspace } from "@/lib/workspace-access";
+import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { sameOrigin } from "@/lib/write-guard";
 
 export const dynamic = "force-dynamic";
@@ -14,6 +15,8 @@ export async function POST(request: NextRequest) {
   const access = await authorizeWorkspace("write");
   if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
   const { workspaceId } = access;
+  const expected = checkExpectedWorkspace(request.headers.get(WORKSPACE_CONTEXT_HEADER), workspaceId, process.env.REQUIRE_SIGNIN === "1");
+  if (!expected.ok) return NextResponse.json({ code: expected.code, error: expected.error }, { status: expected.status });
   const input = z.object({
     endpoint: z.string().url().max(1000),
     keys: z.object({ p256dh: z.string().min(1).max(500), auth: z.string().min(1).max(500) }),
@@ -38,6 +41,8 @@ export async function DELETE(request: NextRequest) {
   const access = await authorizeWorkspace("write");
   if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
   const { workspaceId } = access;
+  const expected = checkExpectedWorkspace(request.headers.get(WORKSPACE_CONTEXT_HEADER), workspaceId, process.env.REQUIRE_SIGNIN === "1");
+  if (!expected.ok) return NextResponse.json({ code: expected.code, error: expected.error }, { status: expected.status });
   const input = z.object({ endpoint: z.string().url().max(1000) }).safeParse(await request.json().catch(() => null));
   if (!input.success) return NextResponse.json({ error: "A valid endpoint is required." }, { status: 400 });
   // Missing or unowned endpoints are a no-op; do not reveal another workspace's subscription.

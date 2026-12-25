@@ -5,6 +5,7 @@ import { agents, approvals, attentionItems, channels, delegations, events, exter
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { redactTarget } from "@/lib/channels";
 import { portableMessages } from "@/lib/portable-attachments";
+import { checkExpectedWorkspace } from "@/lib/workspace-context";
 
 export const dynamic = "force-dynamic";
 
@@ -23,10 +24,14 @@ const LIMIT = 5000;
  * preserve omission metadata without exporting usable references. Import creates a NEW workspace.
  */
 export async function GET(request: Request) {
-  const mode = new URL(request.url).searchParams.get("mode");
+  const params = new URL(request.url).searchParams;
+  const mode = params.get("mode");
   const access = await authorizeWorkspace("read");
   if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
   const { workspaceId, workspace } = access;
+  // UI downloads include the displayed workspace; the session, not this optional query, authorizes.
+  const expected = checkExpectedWorkspace(params.get("workspace"), workspaceId, false);
+  if (!expected.ok) return NextResponse.json({ code: expected.code, error: expected.error }, { status: expected.status });
 
   const [agentRows, teamRows, eventRows, runRows, stepRows, approvalRows, delegationRows, memoryRows, channelRows, sandboxRows, effectRows, researchProjectRows, researchSourceRows, researchFindingRows, messageRows, routineRows, goalRows, watchRows, attentionRows, skillRows, skillVersionRows] = await Promise.all([
     db.select().from(agents).where(eq(agents.workspaceId, workspaceId)),
