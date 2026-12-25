@@ -22,6 +22,7 @@ import { approvalRefreshDelay } from "@/lib/approval-state";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
+import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -224,6 +225,24 @@ export default function Workbench() {
   const [authNotice, setAuthNotice] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane | null>("overview");
+  const [channelId, setChannelId] = useState<string | null>(null);
+  // Unsent work belongs to the exact conversation, never to a changing selection on the bench.
+  const [draftSession, setDraftSession] = useState(newDraftSession);
+  const scope = data ? composerScope(data.workspace.id, data.identity.signedIn) : null;
+  if (draftSession.scope !== scope) setDraftSession(resetDraftSession(draftSession, scope));
+  const activeSeatId = data?.agents.find(a => a.id === agentId)?.id ?? data?.agents[0]?.id ?? null;
+  const addressFor = (kind: "agent" | "team", id: string | null) =>
+    draftSession.scope === scope ? composerAddress(draftSession, kind, id) : null;
+  const draftAddress = pane === "channel" && data?.teams.some(t => t.id === channelId)
+    ? addressFor("team", channelId)
+    : !pane ? addressFor("agent", activeSeatId) : null;
+  const activeDraft = readComposerDraft(draftSession, draftAddress);
+  const { text: draft, files: pendingFiles, branching } = activeDraft;
+  const updateDraftAt = (address: DraftAddress | null, update: (current: ComposerDraft) => ComposerDraft) =>
+    setDraftSession(session => updateComposerDraft(session, address, update));
+  const setDraft = (next: string | ((current: string) => string)) =>
+    updateDraftAt(draftAddress, current => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
+  const clearDraftSession = useCallback((origin?: DraftEpoch) => setDraftSession(session => invalidateDraftSession(session, origin)), []);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -269,7 +288,6 @@ export default function Workbench() {
     } catch { setToast("Push was refused by the browser or is unavailable."); }
   };
   const [retentionForm, setRetentionForm] = useState<{ events: string; usage: string }>({ events: "", usage: "" });
-  const [branching, setBranching] = useState<{ id: string; content: string } | null>(null);
   const [dictating, setDictating] = useState(false);
   const dictationRef = useRef<MediaRecorder | null>(null);
   /** Spec 52 — the microphone transcribes into the draft box; a person reviews before sending, always. */
@@ -289,7 +307,7 @@ export default function Workbench() {
         setToast("Transcribing…");
         const r = await fetch("/api/transcribe", { method: "POST", body: form }).catch(() => null);
         const j = r ? await r.json().catch(() => ({})) : {};
-        if (!r?.ok) { setToast(j.error ?? "The transcription failed."); return; }
+        if (!r?.ok) { if (r?.status === 401) clearDraftSession(draftSession); setToast(j.error ?? "The transcription failed."); return; }
         setDraft(d => (d ? d + " " : "") + String(j.text ?? "").trim());
         setToast("Transcribed into the draft — review it, then send.");
       };
@@ -311,23 +329,22 @@ export default function Workbench() {
   const [mcpResult, setMcpResult] = useState<{ toolCall?: string; decision?: string; rule?: string; output?: string } | null>(null);
   const [registryQuery, setRegistryQuery] = useState("");
   const [activity, setActivity] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [pendingFiles, setPendingFiles] = useState<{ id: string; name: string; mime: string; size: number }[]>([]);
   const pickFiles = async (list: FileList | null) => {
-    if (!list?.length) return;
+    const address = draftAddress; // captured before the upload; switching seats cannot move its result
+    if (!list?.length || !address) return;
     const form = new FormData();
     for (const f of Array.from(list).slice(0, 4)) form.append("files", f);
     const r = await fetch("/api/upload", { method: "POST", body: form }).catch(() => null);
     const j = r ? await r.json().catch(() => ({})) : {};
-    if (!r?.ok) { setToast(j.error ?? "The upload failed."); return; }
-    setPendingFiles(prev => [...prev, ...(j.attachments ?? [])].slice(0, 4));
+    if (!r?.ok) { if (r?.status === 401) clearDraftSession(address); setToast(j.error ?? "The upload failed."); return; }
+    const files = Array.isArray(j.attachments) ? j.attachments as ComposerDraft["files"] : [];
+    updateDraftAt(address, current => ({ ...current, files: [...current.files, ...files].slice(0, 4) }));
   };
   const [stream, setStream] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const [consulting, setConsulting] = useState<{ from: string; to: string; question: string } | null>(null);
   const [toolState, setToolState] = useState<{ name: string; status: string; detail?: string } | null>(null);
-  /** The open organisation channel, the posts this brief has already landed, and the run behind them. */
-  const [channelId, setChannelId] = useState<string | null>(null);
+  /** The posts this brief has already landed, and the run behind them. */
   const [livePosts, setLivePosts] = useState<Message[]>([]);
   const [liveRunId, setLiveRunId] = useState<string | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -367,6 +384,7 @@ export default function Workbench() {
     try {
       const r = await fetch("/api/board", { cache: "no-store" });
       if (r.status === 401) {
+        setDraftSession(session => invalidateDraftSession(session));
         const reason = await r.json().catch(() => null);
         // A locked board must not leave its previous workspace visible after session expiry.
         setData(null);
@@ -468,6 +486,7 @@ export default function Workbench() {
       const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...(routineKey ? { "Idempotency-Key": runKeys.current.get(routineKey)! } : {}) }, body: JSON.stringify({ action, ...payload }) });
       // Read the status before parsing: a 500 rendered as HTML must surface the server's sentence, not a JSON error.
       const j = await r.json().catch(() => ({})) as { error?: string; board: Board; [key: string]: any };
+      if (r.status === 401) clearDraftSession(draftSession);
       if (!r.ok) throw new Error(j.error || `The action failed (${r.status})`);
       // Pagination must keep pages already loaded rather than replace them with the latest window.
       if (action !== "loadEarlier") setData(j.board);
@@ -491,6 +510,7 @@ export default function Workbench() {
     for (let i = 0; i < tries; i++) {
       await new Promise(r => setTimeout(r, 300));
       const r = await fetch("/api/board", { cache: "no-store" }).catch(() => null);
+      if (r?.status === 401) { clearDraftSession(draftSession); return null; }
       if (!r?.ok) continue;
       const j = (await r.json()) as Board;
       if (rowsFor(j, subject).length > before) return j;
@@ -515,6 +535,7 @@ export default function Workbench() {
       const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(branching
         ? { action: "resendFromMessage", messageId: branching.id, agentId: agent.id, content, stream: true }
         : { action: "sendMessage", agentId: agent.id, content, stream: true, ...(pendingFiles.length ? { attachments: pendingFiles } : {}) }), signal: controller.signal });
+      if (r.status === 401) clearDraftSession(draftSession);
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Something went wrong");
       if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { setData((await r.json()).board); return true; }
       const reader = r.body!.getReader();
@@ -606,6 +627,7 @@ export default function Workbench() {
     setBusy(true); setPending(content); setStream(""); setLivePosts([]); setLiveRunId(null);
     try {
       const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "briefOrg", teamId: channel.id, content }), signal: controller.signal });
+      if (r.status === 401) clearDraftSession(draftSession);
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "The brief was not accepted");
       if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { setData((await r.json()).board); return true; }
       const reader = r.body!.getReader();
@@ -660,9 +682,11 @@ export default function Workbench() {
   const submitBrief = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || !briefLead) return;
-    setDraft("");
-    if (!(await brief(content))) setDraft(content);
+    if (!content || busy || !briefLead || !draftAddress) return;
+    const address = draftAddress;
+    const submitted = activeDraft;
+    updateDraftAt(address, emptyComposerDraft);
+    if (!(await brief(content))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
   };
 
   const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setLivePosts([]); setLiveRunId(null); setMemoryOpen(false); setProposals([]); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
@@ -843,11 +867,11 @@ export default function Workbench() {
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || agent?.status !== "ACTIVE") return;
-    setBranching(null);
-    setPendingFiles([]);
-    setDraft("");
-    if (!(await send(content))) setDraft(content);
+    if (!content || busy || agent?.status !== "ACTIVE" || !draftAddress) return;
+    const address = draftAddress;
+    const submitted = activeDraft;
+    updateDraftAt(address, emptyComposerDraft);
+    if (!(await send(content))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
   };
 
   /** One printed line of provenance for the last real reply — the evidence margin's job, done inline. */
@@ -1326,7 +1350,7 @@ export default function Workbench() {
               <div style={mine ? undefined : hue} className={`entry ${mine ? "entry-user" : "entry-assistant"} ${fault ? "entry-fault" : ""}`}>
                 <span className="entry-face">{mine ? <User size={15} /> : <FaceIcon agent={agent} />}</span>{mine && (m.metadata?.branchFrom || m === thread.filter(x => x.role === "user" && !x.metadata?.branchFrom).at(-1)) ? null : null}
                 <div className="entry-main">
-                  <div className="entry-head"><strong>{mine ? "You" : String(m.metadata?.authoredByName ?? agent.name)}</strong>{m.metadata?.branchFrom ? <span className="who">branched re-ask · the original stays</span> : null}{m.metadata?.handoffFrom ? <span className="who">via {String(m.metadata.handoffFrom)}</span> : null}<time>{clock(m.createdAt)}</time>{mine && <span className="entry-tools"><button className="icon-btn" type="button" title="Edit and re-ask — opens a branch; the original is never rewritten" disabled={busy} onClick={() => { setBranching({ id: m.id, content: m.content }); setDraft(m.content); document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(); }}><Pencil size={13} /></button></span>}{m.metadata?.scheduled ? <span className="tag" style={{ color: "var(--ink-2)" }}>scheduled</span> : null}{fault ? <span className="tag" style={{ color: "var(--fault)" }}>not answered</span> : m.metadata?.stepLimit ? <span className="tag" style={{ color: "var(--waiting)" }}>tool-step cap</span> : m.metadata?.truncated ? <span className="tag" style={{ color: "var(--waiting)" }}>budget reached</span> : m.metadata?.incomplete ? <span className="tag" style={{ color: m.metadata.stopped ? "var(--ink-2)" : "var(--waiting)" }}>{m.metadata.stopped ? "stopped" : "partial"}</span> : null}<span className="entry-tools">{!mine && !fault && <CopyBtn text={m.content} label="Copy" />}</span></div>
+                  <div className="entry-head"><strong>{mine ? "You" : String(m.metadata?.authoredByName ?? agent.name)}</strong>{m.metadata?.branchFrom ? <span className="who">branched re-ask · the original stays</span> : null}{m.metadata?.handoffFrom ? <span className="who">via {String(m.metadata.handoffFrom)}</span> : null}<time>{clock(m.createdAt)}</time>{mine && <span className="entry-tools"><button className="icon-btn" type="button" title="Edit and re-ask — opens a branch; the original is never rewritten" disabled={busy} onClick={() => { updateDraftAt(draftAddress, current => ({ ...current, branching: { id: m.id, content: m.content }, text: m.content })); document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(); }}><Pencil size={13} /></button></span>}{m.metadata?.scheduled ? <span className="tag" style={{ color: "var(--ink-2)" }}>scheduled</span> : null}{fault ? <span className="tag" style={{ color: "var(--fault)" }}>not answered</span> : m.metadata?.stepLimit ? <span className="tag" style={{ color: "var(--waiting)" }}>tool-step cap</span> : m.metadata?.truncated ? <span className="tag" style={{ color: "var(--waiting)" }}>budget reached</span> : m.metadata?.incomplete ? <span className="tag" style={{ color: m.metadata.stopped ? "var(--ink-2)" : "var(--waiting)" }}>{m.metadata.stopped ? "stopped" : "partial"}</span> : null}<span className="entry-tools">{!mine && !fault && <CopyBtn text={m.content} label="Copy" />}</span></div>
                   {(() => { const r = splitReasoning(m.content); return <> <ReasoningFold text={m.content} model={m.metadata?.model ? String(m.metadata.model) : undefined} truncated={Boolean(m.metadata?.truncated)} />{r.answer || fault ? <div className="entry-text">{fault ? r.answer : <RichText text={r.answer} />}</div> : <div className="entry-text muted">{m.metadata?.truncated ? "The output budget this server gives the agent ran out while it was still reasoning. Raise it in Agent › Capabilities (effort or max tokens), or ask something shorter." : "The model wrote reasoning and stopped before answering. Nothing was invented to fill the gap — the block above is all it produced."}</div>}</>; })()}
                   {fault && <div className="fault-detail mono">provider: {String(m.metadata.provider)}{m.metadata.detail ? ` · ${String(m.metadata.detail).slice(0, 110)}` : ""}{m.metadata.quota ? " · daily budget reached" : ""}</div>}
                   {Array.isArray(m.metadata?.consulted) && (m.metadata.consulted as { name: string; question: string }[]).map(c => {
@@ -1587,7 +1611,7 @@ export default function Workbench() {
         {pane === "org" && <OrgManager tab={orgTab} team={activeTeam} sel={orgSel} agents={data.agents} teams={data.teams} busy={busy} act={act}
           onOpen={openSeat} onNewTeam={() => setDialog("team")} onAskDelete={(id, name) => setAskDelete({ kind: "team", id, name })}
           onChannel={openChannel} posts={channelCountOf}
-          onDraft={() => { const lead = agent ?? data.agents[0]; if (!lead) return; openSeat(lead.id); setDraft("Build me an organisation for "); setTimeout(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(), 80); }} />}
+          onDraft={() => { const lead = agent ?? data.agents[0]; if (!lead) return; openSeat(lead.id); updateDraftAt(addressFor("agent", lead.id), current => ({ ...current, text: "Build me an organisation for ", branching: null })); setTimeout(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(), 80); }} />}
 
         {pane === "tools" && <div className="pane">
           <div className="pane-head"><div>
@@ -1851,7 +1875,7 @@ export default function Workbench() {
                   : <p className="hint">{data.auth.providers.length ? "This browser is on an anonymous cookie session. Sign in to become a person on record." : "Identified by a browser cookie — no sign-in provider is configured on this server, so the cookie is the whole identity."}</p>}
                 {data.auth.providers.map(p => <a key={p.name} className="primary solid" href={`/api/auth/start?provider=${encodeURIComponent(p.name)}`}>Sign in with {p.label}<ArrowRight size={14} /></a>)}
                 {!data.identity.signedIn && data.auth.incomplete.length > 0 && <p className="hint mono">{data.auth.incomplete.map(i => `${i.name}: set ${i.missing.join(", ")}`).join(" · ")}</p>}
-                {data.identity.signedIn && <button className="ghost" type="button" disabled={busy} onClick={async () => { await fetch("/api/auth/signout", { method: "POST" }); void load(); }}>Sign out</button>}
+                {data.identity.signedIn && <button className="ghost" type="button" disabled={busy} onClick={async () => { clearDraftSession(); await fetch("/api/auth/signout", { method: "POST" }); void load(); }}>Sign out</button>}
                 {data.identity.signedIn?.role === "owner" && data.identity.people.length > 0 && <div className="people">
                   <h4>People</h4>
                   {data.identity.people.map(p => <div className="kv" key={p.id}>
@@ -1900,6 +1924,7 @@ export default function Workbench() {
       {!pane && agent && <>
         {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{busy ? "Answering below" : "Latest reply"}</button>}
         <form className="composer" onSubmit={submit} style={hue}>
+          {branching && <div className="composer-files"><span className="chip waiting"><i />Re-asking earlier message</span><button type="button" className="ghost" onClick={() => updateDraftAt(draftAddress, current => ({ ...current, branching: null }))}>Send as new message</button></div>}
           {pendingFiles.length > 0 && <div className="composer-files">{pendingFiles.map(f => <span className="chip waiting" key={f.id} style={{ marginRight: 6 }}><i />{f.name} · {Math.round(f.size / 1024)} KB</span>)}</div>}
           <div className="composer-box">
             <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`}
