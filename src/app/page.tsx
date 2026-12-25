@@ -1211,7 +1211,7 @@ export default function Workbench() {
         </button>)}
         {!data.research.projects.length && <p className="sp-note">A project is a question, the sources behind it, and the findings that cite them.</p>}
         <div className="sp-group">The rule</div>
-        <p className="sp-note">A source is fetched through the same https-only policy as the model's web tool, or pasted with its excerpt. Collecting and citing calls no model.</p>
+        <p className="sp-note">A source is fetched through the same https-only policy as the model&apos;s web tool, or pasted with its excerpt. Collecting and citing calls no model.</p>
       </div>}
 
       {section === "settings" && <div className="sp-scroll">
@@ -1727,7 +1727,7 @@ export default function Workbench() {
               </div>;
             })}</div> : <div className="blank"><h3>No suite history yet</h3><p>Run a suite; every run is a stored point, and `npm run evals` gates CI on the same sequence.</p></div>}
             <p className="hint">History shows scored rates, not historical gate verdicts: the original task count and gate threshold are not recorded. A 1/1 scored result is not proof that all intended tasks ran.</p>
-            <p className="hint">For CI that requires full coverage, use <span className="mono">npm run evals -- --require-complete</span> (optionally <span className="mono">--suite "Name"</span>). The default gate checks scored pass rate against EVAL_GATE_MIN_PASS (default 90%); incomplete execution is not a full pass.</p>
+            <p className="hint">For CI that requires full coverage, use <span className="mono">npm run evals -- --require-complete</span> (optionally <span className="mono">--suite &quot;Name&quot;</span>). The default gate checks scored pass rate against EVAL_GATE_MIN_PASS (default 90%); incomplete execution is not a full pass.</p>
             <h2 className="pane-h2">New task<span className="mono">agent + prompt + expected fragment</span></h2>
             <div className="stack"><div className="block">
               <div className="field"><label htmlFor="ev-name">Task name</label><input id="ev-name" maxLength={80} placeholder="Reports the current time for Berlin" value={evalForm.name} onChange={e => setEvalForm({ ...evalForm, name: e.target.value })} /></div>
@@ -1847,7 +1847,7 @@ export default function Workbench() {
                 <button className="primary" type="button" disabled={busy || !data.agents.length || !sandboxCommand.trim()} onClick={async () => { const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command: sandboxCommand }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>{busy ? "Running" : "Run"}</button>
                 <button className="ghost" type="button" disabled={busy || !data.agents.length} onClick={async () => { const command = "echo arova-sandbox-ok"; setSandboxCommand(command); const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>Check</button>
               </div>
-              {data.sandbox.provider === "local-os" && <p className="hint">On Windows the host is provisioned once with <span className="mono">npx srt windows-install --skip-profile-grant</span> (UAC) and the Secondary Logon service running; workspaces live under <span className="mono">C:\Users\Public\arova\sandboxes</span>, outside your profile, because the sandbox account cannot read it. The runtime also denies the sandbox account remote logon, so it cannot start inside a Remote Desktop session. Skipping the profile grant is deliberate: the sandbox does not need your home directory, and granting it rewrites the profile's ACLs.</p>}
+              {data.sandbox.provider === "local-os" && <p className="hint">On Windows the host is provisioned once with <span className="mono">npx srt windows-install --skip-profile-grant</span> (UAC) and the Secondary Logon service running; workspaces live under <span className="mono">C:\Users\Public\arova\sandboxes</span>, outside your profile, because the sandbox account cannot read it. The runtime also denies the sandbox account remote logon, so it cannot start inside a Remote Desktop session. Skipping the profile grant is deliberate: the sandbox does not need your home directory, and granting it rewrites the profile&apos;s ACLs.</p>}
               {data.sandbox.provider === "wsl" && <p className="hint">WSL + bubblewrap: every command runs in new user, pid and network namespaces with a read-only root, a writable workspace under <span className="mono">/var/tmp/arova-sandboxes</span>, and a private <span className="mono">/tmp</span>. Your Linux home and your Windows profile are hidden. Network is absent rather than allow-listed — this provider has no proxy, no seccomp monitor and no snapshot. Needs WSL2 with <span className="mono">bwrap</span>.</p>}
               {(() => {
                 const seatId = sandboxAgent || agent?.id || "";
@@ -1871,12 +1871,12 @@ export default function Workbench() {
               <div className="field"><label htmlFor="ch-kind">Kind</label><select id="ch-kind" value={channelForm.kind} onChange={e => setChannelForm({ ...channelForm, kind: e.target.value })}><option value="webhook">Webhook · generic JSON</option><option value="slack">Slack · incoming webhook</option><option value="teams">Teams · incoming webhook</option><option value="telegram">Telegram · bot API</option><option value="email">Email · SMTP out, webhook in</option></select></div>
               {channelForm.kind === "telegram"
                 ? <>
-                  <div className="field"><label htmlFor="ch-target">Chat id</label><input id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel's inbound token when you call setWebhook.</span></div>
+                  <div className="field"><label htmlFor="ch-target">Chat id</label><input id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel&apos;s inbound token when you call setWebhook.</span></div>
                   <div className="field"><label htmlFor="ch-cred">Bot token (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">Seal the bot token in the vault first; the row stores only the label.</span></div>
                 </>
                 : channelForm.kind === "email"
                   ? <>
-                    <div className="field"><label htmlFor="ch-target">Recipient</label><input id="ch-target" placeholder="owner@example.com" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">The mailbox reports and the digest go to. Inbound briefs arrive at /api/channels/email-inbound from an inbound-parse provider, signed with this channel's inbound token, from a sender on the credential's allow-list.</span></div>
+                    <div className="field"><label htmlFor="ch-target">Recipient</label><input id="ch-target" placeholder="owner@example.com" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">The mailbox reports and the digest go to. Inbound briefs arrive at /api/channels/email-inbound from an inbound-parse provider, signed with this channel&apos;s inbound token, from a sender on the credential&apos;s allow-list.</span></div>
                     <div className="field"><label htmlFor="ch-cred">SMTP envelope (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">A JSON credential: {"{"} host, port, user, pass, fromAddress, implicitTls?, allowedSenders? {"}"}. Sealed in the vault; the row stores only the label.</span></div>
                   </>
                   : <div className="field"><label htmlFor="ch-target">Target URL</label><input id="ch-target" type="url" placeholder="https://hooks.slack.com/services/…" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">https only, public address, no credentials in the URL. Slack and Teams incoming webhooks work as-is.</span></div>}
@@ -1903,7 +1903,7 @@ export default function Workbench() {
             </div>)}</div> : <div className="blank"><h3>No deliveries recorded</h3><p>Test a channel or finish a run; each attempt becomes a row here.</p></div>}
 
             <h2 className="pane-h2">Native Slack app<span className="mono">spec 35</span></h2>
-            <p className="hint">A Slack app mapped to one organisation: @-mentions brief it through the same durable queue as triggers, and the report is posted back into the mention's thread. The bot token and signing secret are sealed together; the events URL for the app is <code>{origin || "this-server"}/api/channels/slack</code>.</p>
+            <p className="hint">A Slack app mapped to one organisation: @-mentions brief it through the same durable queue as triggers, and the report is posted back into the mention&apos;s thread. The bot token and signing secret are sealed together; the events URL for the app is <code>{origin || "this-server"}/api/channels/slack</code>.</p>
             <div className="stack"><div className="block">
               <div className="field"><label htmlFor="sl-name">Connection name</label><input id="sl-name" maxLength={60} placeholder="Hex Labs slack" value={slackForm.name} onChange={e => setSlackForm({ ...slackForm, name: e.target.value })} /></div>
               <div className="field"><label htmlFor="sl-org">Organisation</label><select id="sl-org" value={slackForm.teamId || data.teams[0]?.id || ""} onChange={e => setSlackForm({ ...slackForm, teamId: e.target.value })}>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
@@ -1944,7 +1944,7 @@ export default function Workbench() {
               return <div className="stack"><div className="block">
                 <div className="field"><label htmlFor="mcp-run-tool">Run a discovered tool</label><select id="mcp-run-tool" value={selected.name} onChange={e => setMcpRunName(e.target.value)}>{tools.map(t => <option key={t.name} value={t.name}>{t.name.replace(/^mcp:[^:]+:/, "")} · {t.risk.toLowerCase()} · {t.server}</option>)}</select></div>
                 <div className="field"><label htmlFor="mcp-run-args">Arguments<span className="mono">JSON</span></label><textarea id="mcp-run-args" rows={3} maxLength={20000} value={mcpRunArgs} onChange={e => setMcpRunArgs(e.target.value)} /></div>
-                <p className="hint">The policy gateway decides every call and writes an audit row either way: a READ executes; a write or external reach returns the rule as the tool's answer — a button cannot approve a write.</p>
+                <p className="hint">The policy gateway decides every call and writes an audit row either way: a READ executes; a write or external reach returns the rule as the tool&apos;s answer — a button cannot approve a write.</p>
                 <button className="primary" disabled={busy} onClick={async () => { let parsed = {}; try { parsed = JSON.parse(mcpRunArgs || "{}"); } catch { setToast("The arguments are not valid JSON."); return; } const r = await act("runMcpTool", { agentId: mcpAgent || data.agents[0]?.id, server: selected.server, tool: selected.name.split(":").slice(2).join(":"), args: parsed }); if (r) setMcpResult(r as typeof mcpResult); }}>Run through the gateway</button>
               </div></div>;
             })()}
@@ -1965,7 +1965,7 @@ export default function Workbench() {
               <span className="row-main"><strong>{c.label}</strong><span>{c.kind} · saved by {c.createdBy}{c.lastUsedAt ? ` · last used ${ago(c.lastUsedAt)} ago` : " · never used"}</span></span>
               <span className="row-side"><span className="chip ran"><i />sealed</span></span>
               <span className="row-actions"><button className="icon-btn" title="Delete credential" disabled={busy} onClick={() => setAskDelete({ kind: "credential", id: c.label, name: c.label })}><Trash2 size={15} /></button></span>
-            </div>)}</div> : <div className="blank"><h3>The vault is empty</h3><p>Save a secret above and point an MCP server's credential field at its label. The value is resolved at call time, server-side only.</p></div>}
+            </div>)}</div> : <div className="blank"><h3>The vault is empty</h3><p>Save a secret above and point an MCP server&apos;s credential field at its label. The value is resolved at call time, server-side only.</p></div>}
           </div>
 
           <div className={toolsTab === "skills" ? "tool-surface" : "is-hidden"}>
@@ -2017,7 +2017,7 @@ export default function Workbench() {
               <div className="field"><label>Retention (spec 47)<span className="mono">days, empty = keep forever</span></label>
                 <input aria-label="Events retention days" type="number" min={0} max={3650} placeholder="events" value={retentionForm.events} onChange={e => setRetentionForm({ events: e.target.value, usage: retentionForm.usage })} />
                 <input aria-label="Usage retention days" type="number" min={0} max={3650} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
-                <span className="hint">The worker's sweep reads these first; env is only the fallback. Deletion is irreversible — events and usage only, never messages, runs or memories.</span></div>
+                <span className="hint">The worker&apos;s sweep reads these first; env is only the fallback. Deletion is irreversible — events and usage only, never messages, runs or memories.</span></div>
               <button className="ghost" type="button" disabled={busy} onClick={() => act("updateRetention", { eventsDays: retentionForm.events ? Number(retentionForm.events) : null, usageDays: retentionForm.usage ? Number(retentionForm.usage) : null }, "Retention saved")}>Save retention</button>
               <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
@@ -2522,7 +2522,7 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
     </div>
     <div className="caps-group">
       <label className="caps-label">Skills</label>
-      <p className="caps-help">A skill is a named block of instructions added to this agent's system prompt. It changes how a reply is written. It cannot grant a tool, and the server drops any name that is not in the registry.</p>
+      <p className="caps-help">A skill is a named block of instructions added to this agent&apos;s system prompt. It changes how a reply is written. It cannot grant a tool, and the server drops any name that is not in the registry.</p>
       {SKILL_REGISTRY.map(s => <label key={s.id} className={`tool-row ${s.available ? "" : "off"}`} title={s.available ? s.description : s.whyUnavailable}>
         <input type="checkbox" disabled={!s.available} checked={caps.skills.includes(s.id)} onChange={() => toggleSkill(s.id)} />
         <span className="tool-row-main"><b>{s.label}</b><em>{s.available ? s.description : s.whyUnavailable}</em></span>
