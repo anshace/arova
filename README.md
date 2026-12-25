@@ -121,13 +121,23 @@ For normalized email, supply the provider's nonempty `messageId` to deduplicate 
 
 ## Local OS sandbox (opt-in)
 
-Set **`AROVA_SANDBOX_PROVIDER=local-os`** and install `@anthropic-ai/sandbox-runtime` (already a dependency) to turn on a shell/files execution tier on the server host. It uses Anthropic's sandbox runtime: macOS Seatbelt, Linux/WSL2 `bubblewrap`, or a dedicated Windows user + WFP filters. There is no Docker, image or VM.
+The default root install and Docker app/worker image do **not** install the optional host-native `@anthropic-ai/sandbox-runtime`. To enable **`AROVA_SANDBOX_PROVIDER=local-os`**, install the pinned, separately locked package from the repository root on the native server host:
+
+```bash
+npm ci --prefix sandbox-host
+# Alternatively, with Bun:
+# bun install --cwd sandbox-host --frozen-lockfile
+```
+
+Then configure the provider and restart. Existing native local-os installations should install this separate package **before their next root `npm ci`**: the old root-local CLI remains a compatibility fallback, but a clean root install no longer includes it. An existing or vendor-supported global installation can instead use `AROVA_SRT_CLI` pointing to the absolute `dist/cli.js` file (not a shell or `.cmd` shim). Arova tries that valid explicit path first, then the pinned host package, then the legacy root path. The WSL provider does not use this package.
+
+This shell/files tier uses native OS isolation: macOS Seatbelt, Linux/WSL2 `bubblewrap`, or a dedicated Windows user + WFP filters. It is not an independent Docker/VM or public multi-tenant boundary. The default image intentionally excludes the native host installation.
 
 - **Integrations → Sandbox** is the console. It shows the provider's capabilities, runs one command at a time as a selected seat, and stores every attempt as a real run + step + audit event. It refuses with the exact reason instead of pretending. Both shell providers retain at most 20,000 decoded UTF-16 units per stdout/stderr stream, drain excess output, and display a combined prefix capped at 20,000 units plus a truncation notice and bounded runner diagnostics (such as timeouts); the workspace state and recent sandbox runs are listed; Reset deletes only the per-agent workspace (runs/audit stay).
 - **Capabilities:** `pty` and a persistent per-agent workspace; **no** graphical desktop, browser stream, snapshot, resume or takeover.
 - **Policy:** filesystem writes only to the agent workspace; `.env`, `.env.local`, `~/.ssh`, cloud credential paths denied; network starts with an empty allowlist (`AROVA_SANDBOX_ALLOWED_DOMAINS`).
-- **Windows:** run `npx srt windows-install` once (UAC; creates a local `srt-sandbox` user and WFP filters). On a shared machine use `--skip-profile-grant`.
-- **Security:** this shares the host kernel. It is not a multi-tenant boundary and the model cannot toggle it. Unset the env var to disable it.
+- **Windows:** if not already provisioned, run `node sandbox-host/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js windows-install` from an elevated native console (UAC; creates a local `srt-sandbox` user and WFP filters). On a shared machine use `--skip-profile-grant`. For an explicit global installation use its configured JS entry instead. Provisioning is never automatic.
+- **Security:** this shares the host kernel. It is not a multi-tenant boundary and the model cannot toggle it. Unset the env var to disable it. Review the separate host lock with `npm --prefix sandbox-host audit --omit=dev` before opting in (or review the actual external runtime). Its unresolved upstream dependency advisory is not fixed by separating it from the default app. Review both host npm/Bun locks together with native runtime compatibility before merging a host package update; do not auto-merge an upstream update.
 - **Configuration limits:** the server-side `AROVA_SANDBOX_ALLOWED_DOMAINS` input is limited to 65,536 characters, up to 128 entries and 512 characters per entry. Existing comma/whitespace separation and entry formats are unchanged. Invalid oversized configuration leaves the local provider unconfigured and refuses commands. Keep the provider disabled unless its runtime and host isolation are appropriate for your deployment; these bounds are defense in depth, not a vendor security patch.
 
 ## Tool loop and search

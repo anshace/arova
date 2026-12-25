@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalOsSandboxProvider, UnconfiguredSandboxProvider, buildSrtSettings, defaultSandboxRoot, parseAllowedDomains, providerFromEnv, type SrtRunner } from "./sandbox.ts";
@@ -161,6 +161,45 @@ test("bounded local output tells the truth about dropped data and preserves the 
         /stdout 81,000 and stderr 50,000 decoded UTF-16 units/i.test(error.message) &&
         /timed out after 120000ms/.test(error.message) && error.message.length < 21_000);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local-os resolves the explicit CLI, pinned host package, then legacy root installation without executing a real runtime", async () => {
+  const root = mkdtempSync(join(tmpdir(), "arova-sandbox-install-"));
+  const priorCwd = process.cwd();
+  const priorCli = process.env.AROVA_SRT_CLI;
+  const explicit = join(root, "global-cli.js");
+  const pinned = join(root, "sandbox-host", "node_modules", "@anthropic-ai", "sandbox-runtime", "dist", "cli.js");
+  const legacy = join(root, "node_modules", "@anthropic-ai", "sandbox-runtime", "dist", "cli.js");
+  try {
+    mkdirSync(join(pinned, ".."), { recursive: true });
+    mkdirSync(join(legacy, ".."), { recursive: true });
+    for (const file of [explicit, pinned, legacy]) writeFileSync(file, "// inert CLI fixture, never executed");
+    process.chdir(root);
+    const resolved: string[] = [];
+    const runner: SrtRunner = async (bin, args) => {
+      assert.equal(bin, process.execPath);
+      resolved.push(args[0]);
+      return { code: 0, stdout: "fixture", stderr: "" };
+    };
+    const provider = new LocalOsSandboxProvider({ root: join(root, "workspaces"), runner });
+    const command = { type: "computer", action: "exec", input: { command: "mock command" } } as const;
+    process.env.AROVA_SRT_CLI = explicit;
+    assert.equal((await provider.execute(AGENT, command)).output, "fixture");
+    delete process.env.AROVA_SRT_CLI;
+    assert.equal((await provider.execute(AGENT, command)).output, "fixture");
+    unlinkSync(pinned);
+    assert.equal((await provider.execute(AGENT, command)).output, "fixture");
+    assert.deepEqual(resolved, [explicit, pinned, legacy]);
+    unlinkSync(legacy);
+    await assert.rejects(() => provider.execute(AGENT, command), /npm ci --prefix sandbox-host/i);
+    assert.equal(resolved.length, 3, "missing opt-in runtime must refuse before runner invocation");
+    assert.equal(providerFromEnv({}).name, "unconfigured");
+  } finally {
+    if (priorCli === undefined) delete process.env.AROVA_SRT_CLI;
+    else process.env.AROVA_SRT_CLI = priorCli;
+    process.chdir(priorCwd);
     rmSync(root, { recursive: true, force: true });
   }
 });

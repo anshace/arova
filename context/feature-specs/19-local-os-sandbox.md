@@ -12,6 +12,8 @@ as `@anthropic-ai/sandbox-runtime` (Apache-2.0, v0.0.81).
 This feature uses it as a **peer provider behind Arova's existing `SandboxProvider` contract**.
 It is an execution tier: shell commands and a persistent workspace. It is not a desktop.
 
+**Current packaging:** the opt-in native host runtime is installed separately from the app with `npm ci --prefix sandbox-host` (or its frozen Bun lock). The default root and Docker installation omit it; a valid `AROVA_SRT_CLI` or the legacy root CLI is still supported. Follow the current README for migration/provisioning; the historical verification notes below predate this packaging change. Separation does not remediate the host package's upstream dependency advisory.
+
 ## Provider contract
 
 `src/lib/sandbox.ts` now has two implementations:
@@ -60,8 +62,9 @@ no GUI".
   console; the model does not call it.
 - A shell is high risk. Credentials are denied by path, network is default-deny, and every command
   is audited. Do not run this as a public multi-tenant service without a stronger provider.
-- Windows requires a one-time `npx srt windows-install` (UAC + a local `srt-sandbox` user and WFP
-  filters). On a shared machine use `--skip-profile-grant`.
+- Windows requires one-time provisioning if not already installed: `node sandbox-host/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js windows-install`
+  from an elevated native console (or use the configured vendor JS entry; UAC + a local
+  `srt-sandbox` user and WFP filters). On a shared machine use `--skip-profile-grant`.
 - The package is pre-1.0 and adds a high `zod` advisory. Pin it; keep the capability opt-in.
 
 ## Out of scope
