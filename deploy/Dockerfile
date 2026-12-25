@@ -1,7 +1,7 @@
 # Arova — one container, one process. The scheduler worker starts with the server (src/instrumentation.ts),
 # so as long as this container is up, routines fire on time. Build from the repo root:
 #   docker build -f deploy/Dockerfile -t arova .
-FROM node:22-alpine
+FROM node:26-alpine
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
