@@ -5,8 +5,8 @@
  * runners' execution paths (`executeRoutine`, `runBrief`) so no business logic is duplicated; the
  * `@/` alias is resolved by scripts/worker-loader.mjs because this process runs outside Next.
  *
- * Nothing here fabricates progress: a job is RUNNING only while a lease is held, and its final
- * state is written from what the run actually recorded.
+ * A RUNNING row with a missing/expired lease is uncertain and must be inspected, never blindly
+ * replayed. A job's final state is written from what the run actually recorded.
  */
 import { config as loadEnv } from "dotenv";
 
@@ -15,7 +15,8 @@ loadEnv({ path: ".env.local", quiet: true });
 loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
-import { db } from "@/db";
+import { db, pool } from "@/db";
+import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { EVAL_GATE_DEFAULT_PASS } from "@/lib/eval-gate-config";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
@@ -63,8 +64,9 @@ const toJob = (r: RawJob): JobRow => ({
 
 /**
  * The claim: one UPDATE, one locked subquery. `SKIP LOCKED` means two workers racing for the same
- * job each lock a different row or walk away empty; the lease is DB-clock, so a worker whose process
- * froze cannot hold the job forever — the next poll after expiry reclaims it. A paused workspace's
+ * job each lock a different row or walk away empty. Only QUEUED and RETRYING rows may be claimed;
+ * an expired RUNNING lease could already have performed an external action, so it is not reclaimed.
+ * A paused workspace's
  * jobs wait: the join on `paused_at IS NULL` is the pause, not a flag check in this loop.
  */
 const claimSql = sql`
@@ -87,13 +89,13 @@ const claimSql = sql`
   RETURNING jobs.*`;
 
 async function heartbeat() {
-  await db.insert(workerHeartbeats).values({ id: workerId, pid: process.pid })
+  await db.insert(workerHeartbeats).values({ id: workerId, pid: process.pid, lastSeenAt: new Date() })
     .onConflictDoUpdate({ target: workerHeartbeats.id, set: { lastSeenAt: new Date(), pid: process.pid } });
 }
 
 /**
  * Close the job from what the run recorded, never from what was hoped. Only the lease holder may
- * finalize (the `status = 'RUNNING'` predicate), so a reclaimed zombie's late write loses. A budget
+ * finalize (the `RUNNING` and worker ID predicates), so another worker cannot overwrite it. A budget
  * stop (WAITING_FOR_TOOL) retries with backoff; every other failure follows the retry policy and
  * dead-letters as FAILED once attempts run out. Returns the job's final status so a caller that
  * delivers outward can speak once, on the outcome — not once per attempt.
@@ -140,8 +142,8 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
 }
 
 /**
- * While a job executes, the lease is renewed on an interval so a long model call cannot outlive it —
- * an expired lease plus the stuck-run reaper would close a live run as interrupted.
+ * While a job executes, renew the recorded lease on an interval. An expired lease is an uncertainty
+ * signal rather than proof that the worker or external action ended.
  */
 function renewLeaseWhileRunning(jobId: string): NodeJS.Timeout {
   const renew = async () => {
@@ -492,7 +494,6 @@ let lastSweepAt = 0;
 
 async function loop() {
   while (running) {
-    await heartbeat();
     let job: JobRow | undefined;
     try {
       const result = await db.execute(claimSql);
@@ -502,11 +503,12 @@ async function loop() {
       console.error(`claim failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (!job) {
+      if (!running) break;
       if (Date.now() - lastSweepAt >= Math.max(60_000, envNum("RETENTION_SWEEP_MS", 3_600_000))) {
         lastSweepAt = Date.now();
         await retentionSweep();
       }
-      await sleep(pollMs);
+      await waitForQueuePoll(pollMs, shutdown.signal);
       continue;
     }
     console.log(`claimed ${job.kind} ${job.id} (attempt ${job.attempts}/${job.maxAttempts})`);
@@ -515,24 +517,42 @@ async function loop() {
 }
 
 let running = true;
-process.on("SIGINT", () => { running = false; });
-process.on("SIGTERM", () => { running = false; });
+const shutdown = new AbortController();
+const heartbeatMonitor = createQueueHeartbeat(heartbeat, async () => {
+  // The row is ephemeral process presence, not a job/run record. Never remove another worker.
+  await db.delete(workerHeartbeats).where(eq(workerHeartbeats.id, workerId));
+});
+function requestStop(graceful: boolean) {
+  if (!running) return;
+  running = false;
+  shutdown.abort();
+  void heartbeatMonitor.stop(graceful);
+}
+process.on("SIGINT", () => requestStop(true));
+process.on("SIGTERM", () => requestStop(true));
 
 /** The vault read for a retry delivery, degraded to undefined when the key or row is absent. */
 function vaultAuthorizationSafe(workspaceId: string, label: string): Promise<string | undefined> {
   return vaultAuthForDelivery(workspaceId, label).then(t => t?.replace(/^Bearer /, "")).catch(() => undefined);
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 console.log(`${workerId} polling every ${pollMs}ms, concurrency ${concurrency}, lease ${leaseMs}ms`);
 try {
-  await heartbeat();
-  await Promise.all(Array.from({ length: concurrency }, () => loop()));
-  console.log(`${workerId} shut down cleanly`);
+  await heartbeatMonitor.start();
+  // A failing consumer retires intake and wakes idle peers; wait for already claimed work to drain.
+  const consumers = Array.from({ length: concurrency }, async () => {
+    try { await loop(); }
+    catch (error) { requestStop(false); throw error; }
+  });
+  const settled = await Promise.allSettled(consumers);
+  const failed = settled.find(result => result.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
+  console.log(`${workerId} consumer loops drained`);
 } catch (error) {
+  requestStop(false);
   console.error(`worker crashed: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 } finally {
-  await heartbeat().catch(() => {});
+  await heartbeatMonitor.stop(false);
+  await pool.end().catch(() => {});
 }

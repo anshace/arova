@@ -1,9 +1,10 @@
-import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { agentInboxes, agents, approvals, attentionItems, channelConnections, channelDeliveries, channels, connections, credentials, delegations, digests, evalResults, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, schedulerHeartbeats, skillVersions, skills, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { redactTarget } from "@/lib/channels";
 import { WORKER_STALE_MS, workerIsStale } from "@/lib/jobs";
+import { stalledJobPredicate, queueStatusCounts } from "@/lib/queue-status-sql";
 import { parseAllowlist } from "@/lib/policy";
 import { buildRegistry, type RegistryStats } from "@/lib/registry";
 import { loadProfiles, modelSelections, type ProviderProfile } from "@/lib/model-gateway";
@@ -37,7 +38,7 @@ export async function board(workspaceId: string) {
   // loadEarlier action. The completed-runs total is counted in SQL over ALL rows, so windowing the
   // payload never changes a number the board claims.
   const MESSAGE_WINDOW = 200, RUN_WINDOW = 60, STEP_WINDOW = 300, APPROVAL_WINDOW = 60;
-  const [agentList, messagePage, routineList, runList, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueBeats, slackConnections, digestList, suiteRunHistory, inboxList] = await Promise.all([
+  const [agentList, messagePage, routineList, runList, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueCounts, queueBeats, slackConnections, digestList, suiteRunHistory, inboxList] = await Promise.all([
     db.select().from(agents).where(and(eq(agents.workspaceId, workspaceId), isNull(agents.deletedAt))).orderBy(agents.createdAt),
     db.select().from(messages).where(eq(messages.workspaceId, workspaceId)).orderBy(desc(messages.createdAt), desc(messages.id)).limit(MESSAGE_WINDOW + 1),
     db.select().from(routines).where(eq(routines.workspaceId, workspaceId)).orderBy(desc(routines.createdAt)),
@@ -93,7 +94,8 @@ export async function board(workspaceId: string) {
     db.select().from(skills).where(eq(skills.workspaceId, workspaceId)).orderBy(desc(skills.createdAt)),
     db.select({ skillId: skillVersions.skillId, count: sql<number>`count(*)::int` }).from(skillVersions)
       .where(sql`${skillVersions.skillId} in (select id from skills where workspace_id = ${workspaceId})`).groupBy(skillVersions.skillId),
-    db.select().from(jobs).where(eq(jobs.workspaceId, workspaceId)).orderBy(desc(jobs.createdAt)).limit(30),
+    db.select({ ...getTableColumns(jobs), stalled: stalledJobPredicate.as("stalled") }).from(jobs).where(eq(jobs.workspaceId, workspaceId)).orderBy(desc(jobs.createdAt)).limit(30),
+    db.select(queueStatusCounts).from(jobs).where(eq(jobs.workspaceId, workspaceId)),
     db.select().from(workerHeartbeats).orderBy(desc(workerHeartbeats.lastSeenAt)).limit(1),
     db.select({ id: channelConnections.id, kind: channelConnections.kind, name: channelConnections.name, externalId: channelConnections.externalId, allowedSenders: channelConnections.allowedSenders, teamId: channelConnections.teamId, enabled: channelConnections.enabled, lastEventAt: channelConnections.lastEventAt, createdAt: channelConnections.createdAt }).from(channelConnections).where(eq(channelConnections.workspaceId, workspaceId)).orderBy(desc(channelConnections.createdAt)),
     db.select().from(digests).where(eq(digests.workspaceId, workspaceId)).orderBy(desc(digests.createdAt)),
@@ -214,7 +216,7 @@ export async function board(workspaceId: string) {
     skills: skillList.map(s => ({ ...s, versions: Number(versionCounts.find(v => v.skillId === s.id)?.count ?? 0), createdAt: s.createdAt.toISOString(), updatedAt: s.updatedAt.toISOString() })),
     // Spec 30 — the durable queue as the browser sees it: the newest jobs, and whether a worker
     // is actually alive right now (same staleness window the tick's fallback decision uses).
-    jobs: jobList.map(j => ({ id: j.id, kind: j.kind, subjectId: j.subjectId, status: j.status, attempts: j.attempts, maxAttempts: j.maxAttempts, runAt: j.runAt.toISOString(), lastError: j.lastError, idempotencyKey: j.idempotencyKey, createdAt: j.createdAt.toISOString(), updatedAt: j.updatedAt.toISOString() })),
+    jobs: jobList.map(j => ({ id: j.id, kind: j.kind, subjectId: j.subjectId, status: j.status, stalled: j.stalled, attempts: j.attempts, maxAttempts: j.maxAttempts, runAt: j.runAt.toISOString(), lastError: j.lastError, idempotencyKey: j.idempotencyKey, createdAt: j.createdAt.toISOString(), updatedAt: j.updatedAt.toISOString() })),
     queue: (() => {
       const beat = queueBeats[0] ?? null;
       const stale = workerIsStale(beat?.lastSeenAt ?? null, new Date());
@@ -224,7 +226,8 @@ export async function board(workspaceId: string) {
         pid: beat?.pid ?? null,
         staleWindowMs: WORKER_STALE_MS,
         paused: Boolean(workspace.pausedAt),
-        pending: jobList.filter(j => j.status === "QUEUED" || j.status === "RETRYING").length,
+        pending: Number(queueCounts[0]?.pending ?? 0),
+        stalled: Number(queueCounts[0]?.stalled ?? 0),
       };
     })(),
     // Spec 35 — native Slack app connections: names and status only, never the sealed envelope.

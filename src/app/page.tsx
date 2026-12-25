@@ -54,7 +54,7 @@ type AttentionItem = { id: string; kind: string; severity: string; title: string
 type VaultCredential = { id: string; label: string; kind: string; createdBy: string; lastUsedAt: string | null; createdAt: string };
 type Skill = { id: string; scope: string; teamId: string | null; agentId: string | null; name: string; slug: string; description: string; status: string; instructions: string; toolGrants: string[]; currentVersion: number; versions: number; uses: number; lastUsedAt: string | null; sourceRunId: string | null; createdBy: string; createdAt: string; updatedAt: string };
 type SlackConnection = { id: string; kind: string; name: string; externalId: string; allowedSenders: string[]; teamId: string | null; enabled: boolean; lastEventAt: string | null; createdAt: string };
-type JobRow = { id: string; kind: string; subjectId: string | null; status: string; attempts: number; maxAttempts: number; runAt: string; lastError: string | null; createdAt: string };
+type JobRow = { id: string; kind: string; subjectId: string | null; status: string; stalled: boolean; attempts: number; maxAttempts: number; runAt: string; lastError: string | null; createdAt: string };
 type DigestRow = { id: string; cadence: string; channelId: string | null; enabled: boolean; lastSentAt: string | null; nextSendAt: string | null };
 type InboxRow = { id: string; agentId: string; slug: string; token: string; enabled: boolean; allowedSenders: string[]; lastInboundAt: string | null; createdAt: string };
 type SuiteRun = { id: string; suiteId: string; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; trigger: string; startedAt: string; finishedAt: string | null };
@@ -91,7 +91,7 @@ type Board = {
   scheduler: SchedulerInfo;
   goals: Goal[]; watches: Watch[]; attention: AttentionItem[]; credentials: VaultCredential[]; skills: Skill[]; slackConnections: SlackConnection[]; digest: DigestRow[]; suiteRuns: SuiteRun[]; inboxes: InboxRow[];
   jobs: JobRow[];
-  queue: { workerLive: boolean; lastSeenAt: string | null; pid: number | null; staleWindowMs: number; paused: boolean; pending: number };
+  queue: { workerLive: boolean; lastSeenAt: string | null; pid: number | null; staleWindowMs: number; paused: boolean; pending: number; stalled: number };
   toolPolicy: { allowedHosts: number; credentialKeyConfigured: boolean };
 };
 type Pane = "overview" | "org" | "scheduler" | "tools" | "settings" | "channel" | "research";
@@ -1445,12 +1445,14 @@ export default function Workbench() {
           <div className="pane-head"><div><p>{data.scheduler.headline === "always-on" ? "Your scheduler is live: due routines fire on time, even with nobody in the app." : "Routines fire only while something is watching the clock. Open the 24/7 tab to make it permanent."}</p></div><div className="push" /><button className="primary" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }}><Plus size={15} />New routine</button></div>
           {/* Spec 30 — the durable queue's public state: what a worker is holding, what is waiting, and the pause switch. */}
           <div className="block" style={{ marginBottom: 14 }}>
-            <div className="kv"><span>Queue worker</span><span className="push"><span className={`chip ${data.queue.workerLive ? "ran" : data.jobs.some(j => j.status === "QUEUED" || j.status === "RETRYING") ? "waiting" : "idle"}`}><i />{data.queue.workerLive ? "live" : data.queue.lastSeenAt ? "stale — jobs wait" : "not running"}</span>{data.queue.lastSeenAt && <time className="mono" style={{ marginLeft: 8 }}>pid {data.queue.pid ?? "—"} · seen {ago(data.queue.lastSeenAt)} ago</time>}</span></div>
+            <div className="kv"><span>Queue worker</span><span className="push"><span className={`chip ${data.queue.workerLive ? "ran" : data.queue.pending > 0 ? "waiting" : "idle"}`}><i />{data.queue.workerLive ? "live" : data.queue.lastSeenAt ? "stale — jobs wait" : "not running"}</span>{data.queue.lastSeenAt && <time className="mono" style={{ marginLeft: 8 }}>pid {data.queue.pid ?? "—"} · seen {ago(data.queue.lastSeenAt)} ago</time>}</span></div>
             <div className="kv"><span>Queued jobs waiting</span><span className="push mono">{data.queue.pending}</span></div>
+            <div className="kv"><span>Running jobs with missing or expired lease</span><span className="push mono">{data.queue.stalled}</span></div>
+            {data.queue.stalled > 0 && <p className="hint">These jobs need inspection, not automatic replay. An external action may already have occurred; review the recorded run and delivery history.</p>}
             <div className="kv"><span>Workspace queue</span><span className="push">{data.queue.paused
               ? <button className="ghost" disabled={busy} onClick={() => act("resumeWork", {}, "Queue resumed — jobs continue where they waited")}><Play size={14} />Resume queue</button>
               : <button className="ghost" disabled={busy} onClick={() => act("pauseWork", {}, "Queue paused — queued jobs wait, nothing new starts")}><Pause size={14} />Pause queue</button>}</span></div>
-            {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
+            {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.stalled ? "running — lease needs inspection" : j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
           </div>
           <div className="pane-tabs"><Tabs value={autoTab} onChange={setAutoTab} items={[{ id: "routines", label: "Routines", count: data.routines.length }, { id: "runs", label: "Runs", count: data.runs.length }, { id: "evals", label: "Evals", count: data.evals.tasks.length }, { id: "goals", label: "Goals", count: data.goals.length }, { id: "always-on", label: "24/7 control room" }]} /></div>
           {autoTab === "goals" && <div>
