@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, createSign } from "node:crypto";
 import { authorizeUrl, createFlowSecrets, exchangeCode, identityFromClaims, pkceChallenge, resolveEndpoints, verifyIdToken, type Endpoints } from "./auth-flow.ts";
 import type { AuthProvider } from "./auth-providers.ts";
+import { verifiedEnrollmentEmail } from "./auth-enrollment.ts";
 
 /* Feature 15's flow, proven with real cryptography: the test generates an RSA pair, mints a real
  * JWS, and the verifier checks it the same way the live callback will. Nothing here trusts a token
@@ -124,3 +125,12 @@ test("identity: email is lower-cased for display, and a non-https picture is dro
 });
 
 type Identity = { subject: string; email: string; name: string; picture: string };
+
+test("enrollment email comes only from a verified boolean claim in the real signed ID token", async () => {
+  const deps = { fetchImpl: fetchWith({ "https://issuer.test/jwks": { keys: [{ kid: KID, kty: "RSA", n: jwk.n, e: jwk.e }] } }) };
+  for (const value of [true, false, undefined, "true"]) {
+    const result = await verifyIdToken(signToken({ ...goodClaims(), email_verified: value }), provider, { jwks: endpoints.jwks }, deps);
+    assert.ok(!("error" in result));
+    assert.equal(verifiedEnrollmentEmail(result.claims), value === true ? "person@example.com" : null);
+  }
+});
