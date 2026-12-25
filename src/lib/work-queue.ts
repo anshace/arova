@@ -22,10 +22,12 @@ export async function queueWorkerIsLive(now = new Date()): Promise<boolean> {
  * One row per scheduled occurrence: a repeated enqueue with the same key returns the job already
  * on record (`deduplicated: true`) instead of a second one. Callers that key off a request (Run
  * now, a trigger webhook) pass their own idempotency key; the tick passes the occurrence instant.
+ * A caller with related durable writes may pass its transaction executor so the claim and
+ * those writes commit or roll back together. Other callers use the normal database executor.
  */
-export async function enqueueJob(input: { workspaceId: string; kind: JobKind; subjectId?: string | null; payload?: Record<string, unknown>; idempotencyKey?: string | null; createdBy?: string | null; runAt?: Date }): Promise<{ id: string; deduplicated: boolean }> {
+export async function enqueueJob(input: { workspaceId: string; kind: JobKind; subjectId?: string | null; payload?: Record<string, unknown>; idempotencyKey?: string | null; createdBy?: string | null; runAt?: Date }, executor: Pick<typeof db, "insert" | "select"> = db): Promise<{ id: string; deduplicated: boolean }> {
   const key = (input.idempotencyKey ?? occurrenceKey(input.kind, input.subjectId ?? input.workspaceId, input.runAt ?? new Date())).slice(0, 200);
-  const [inserted] = await db.insert(jobs).values({
+  const [inserted] = await executor.insert(jobs).values({
     workspaceId: input.workspaceId,
     kind: input.kind,
     subjectId: input.subjectId ?? null,
@@ -35,6 +37,6 @@ export async function enqueueJob(input: { workspaceId: string; kind: JobKind; su
     ...(input.runAt ? { runAt: input.runAt } : {}),
   }).onConflictDoNothing({ target: [jobs.workspaceId, jobs.idempotencyKey] }).returning({ id: jobs.id });
   if (inserted) return { id: inserted.id, deduplicated: false };
-  const [existing] = await db.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.workspaceId, input.workspaceId), eq(jobs.idempotencyKey, key))).limit(1);
+  const [existing] = await executor.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.workspaceId, input.workspaceId), eq(jobs.idempotencyKey, key))).limit(1);
   return { id: existing?.id ?? "", deduplicated: true };
 }
