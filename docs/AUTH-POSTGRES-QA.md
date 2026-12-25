@@ -18,8 +18,15 @@ The cases verify:
   operations where appropriate. Owners see governance data without exposing it to viewers.
 - A late synthetic restore failure rolls back data, membership and workspace. A successful
   restore leaves a separate, paused workspace with dormant routines and no imported jobs.
-- An explicit workspace switch rotates only the selected browser session, retains absolute
-  expiry, and refuses old credentials and stale source context.
+- Competing explicit workspace switches rotate only one token, preserve the selected browser
+  session's absolute expiry and refuse old credentials and stale source context.
+- Authorized synthetic media reads, viewer upload refusal, cross-workspace file refusal, and
+  portable export attachment-omission markers without copying storage IDs or bytes.
+- Overlapping real Slack, Telegram, normalized email and inbox HTTP requests admit one job per
+  identified event and workspace. Invalid/foreign/refused inputs enqueue nothing. Missing IDs
+  remain distinct where allowed; legacy rows stay unchanged. Injected late SQL persistence
+  failures roll back jobs, messages and receipts; a same-ID retry admits only once. All fixture
+  workspaces are paused and no connector delivery or model call runs.
 
 After `npm ci` and `npm run build` as described in [agent acceptance](AGENT-ACCEPTANCE.md),
 this can also run against a **new empty disposable PostgreSQL 17 database**:

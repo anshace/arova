@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, unlink } from "node:fs/promises";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
+import { assertNativeIngress, fixtureCipherKey } from "./native-ingress-smoke.mjs";
 import { hashSessionToken, persistVerifiedSignIn } from "../../src/lib/auth-admission.ts";
 import { loadEnrollmentPolicy } from "../../src/lib/auth-enrollment.ts";
 import { governWorkspaceMembership } from "../../src/lib/auth-member-governance.ts";
@@ -55,6 +56,7 @@ async function startApp(t, databaseUrl) {
     env: {
       PATH: process.env.PATH, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
       REQUIRE_SIGNIN: "1", SCHEDULER_WORKER: "off", DATABASE_URL: databaseUrl.href,
+      CREDENTIAL_ENCRYPTION_KEY: fixtureCipherKey,
     }, stdio: ["ignore", "pipe", "pipe"],
   });
   const exit = once(app, "exit");
@@ -203,6 +205,48 @@ test("post-hardening identity, restore and tenant isolation against independent 
     assert.equal(cross.data.code, "WORKSPACE_CHANGED");
   });
 
+  let mediaPath;
+  await t.test("authorized media reads, viewer upload refusal and portable attachment omissions", async () => {
+    const workspace = owner.actor.workspaceId;
+    const makeForm = () => {
+      const form = new FormData();
+      form.append("files", new Blob(["Synthetic file evidence."], { type: "text/plain" }), "synthetic.txt");
+      return form;
+    };
+    const upload = token => fetch(base + "/api/upload", {
+      method: "POST",
+      signal: AbortSignal.timeout(9000),
+      headers: { origin: base, cookie: `arova_session=${token}`, [workspaceHeader]: workspace },
+      body: makeForm(),
+    });
+    const denied = await upload(viewer.token);
+    assert.equal(denied.status, 403);
+    await denied.json();
+    const response = await upload(owner.token);
+    const result = await response.json();
+    assert.equal(response.status, 200, result.error);
+    assert.equal(result.attachments.length, 1);
+    const [file] = result.attachments;
+    assert.match(file.id, /^[0-9a-f-]{36}$/);
+    assert.match(workspace, /^[0-9a-f-]{36}$/);
+    t.after(() => unlink(`.data/attachments/${workspace}/${file.id}`));
+    mediaPath = `/api/upload?id=${encodeURIComponent(file.id)}&name=${encodeURIComponent(file.name)}`;
+    const media = await fetch(base + mediaPath, { signal: AbortSignal.timeout(9000), headers: { cookie: `arova_session=${viewer.token}` } });
+    assert.equal(media.status, 200);
+    assert.match(media.headers.get("cache-control") ?? "", /private, no-store/);
+    assert.equal(await media.text(), "Synthetic file evidence.");
+    const noSession = await http(mediaPath);
+    assert.equal(noSession.status, 401);
+    await observer.query("insert into messages(workspace_id,agent_id,role,content,attachments) values($1,$2,'user','Portable fixture message',$3)", [workspace, sourceAgent, JSON.stringify([file])]);
+    const exported = await http(`/api/export?mode=full&workspace=${workspace}`, { token: viewer.token });
+    assert.equal(exported.status, 200);
+    assert.deepEqual(exported.data.attachmentCoverage, { bytesIncluded: false, omittedReferences: 1, affectedMessages: 1 });
+    assert.deepEqual(exported.data.messages[0].attachments, []);
+    assert.equal(exported.data.messages[0].metadata.arovaAttachmentOmission.count, 1);
+    const serialized = JSON.stringify(exported.data);
+    assert.ok(!serialized.includes(file.id) && !serialized.includes("Synthetic file evidence."));
+  });
+
   await t.test("concurrent new sign-in and removal leave no usable session for the revoked workspace", async () => {
     const { workspaceId } = owner.actor;
     const [removed] = await overlap(
@@ -244,8 +288,11 @@ test("post-hardening identity, restore and tenant isolation against independent 
     assert.deepEqual(await select("select count(*)::int as jobs from jobs where workspace_id=$1", [target]), [{ jobs: 0 }]);
     assert.deepEqual(await select("select type from events where workspace_id=$1", [target]), [{ type: "workspace.imported" }]);
 
-    const moved = await http("/api/auth/workspace", { method: "POST", token: owner.token, workspace: source.workspaceId, body: { workspaceId: target } });
-    assert.equal(moved.status, 200);
+    const switchOnce = () => http("/api/auth/workspace", { method: "POST", token: owner.token, workspace: source.workspaceId, body: { workspaceId: target } });
+    const competitors = await Promise.all([switchOnce(), switchOnce()]);
+    const [moved] = competitors.filter(response => response.status === 200);
+    assert.equal(competitors.filter(response => response.status === 200).length, 1);
+    assert.ok(competitors.some(response => [401, 403].includes(response.status)));
     const token = moved.cookie?.match(/^arova_session=([^;]+)/)?.[1];
     assert.ok(token && token !== owner.token);
     assert.match(moved.cookie, /HttpOnly/i);
@@ -258,5 +305,8 @@ test("post-hardening identity, restore and tenant isolation against independent 
     assert.equal(scoped.status, 200);
     assert.equal(scoped.data.workspace.id, target);
     assert.ok(scoped.data.agents.every(agent => agent.id !== sourceAgent));
+    assert.equal((await http(mediaPath, { token })).status, 404);
   });
+
+  await assertNativeIngress(t, base, observer);
 });
