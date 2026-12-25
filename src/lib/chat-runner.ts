@@ -17,16 +17,14 @@ import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments, 
 import { argumentsHash, decideToolCall, parseAllowlist, approvalExpiry } from "@/lib/policy";
 import { MODEL_ACTION_APPROVAL_TARGET } from "@/lib/approval-hash-version";
 import { workerEnabled, schedulerIntervalSeconds } from "@/lib/worker-config";
+import { detectRoutineRequest } from "@/lib/routine-intent";
 import { board } from "@/lib/board-payload";
 import { chatMessages, failureReply, maxDelegations, MEMORY_SYSTEM, notifyChannels, peersOf, quotaReply, readAttachments, recentTurns, recallMemories, requestTimeoutMs, requireBudget, savedSkillsBlock, vaultAuthorization, QuotaExceeded, streamTimeoutMs, type ChatAgent, type Peer, type Reply, type Turn } from "@/lib/board-core";
 
-const ROUTINE_INTENT = /every day|every morning|every week|weekday|daily|weekly|each morning|every monday|every friday|schedule|remind me/;
-
 const LOCAL_REPLY: Reply = { content: "I can help organize this workspace, but live AI chat needs a configured model provider on the server. You can create agents and routines here now. I have not accessed any external tools or websites.", kind: "message", metadata: { provider: "local" } };
 
-function routineProposal(content: string): Reply {
-  const name = /inbox|email/.test(content) ? "Inbox briefing" : /news|industry|research/.test(content) ? "Research digest" : /week|priority/.test(content) ? "Weekly check-in" : "New routine";
-  const schedule = /weekday/.test(content) ? "Weekdays at 8:00 AM" : /friday/.test(content) ? "Every Friday at 4:00 PM" : /monday|weekly|every week/.test(content) ? "Every Monday at 9:00 AM" : "Every day at 8:00 AM";
+function routineProposal(content: string, schedule: string): Reply {
+  const name = /inbox|email/i.test(content) ? "Inbox briefing" : /news|industry|research/i.test(content) ? "Research digest" : /week|priority/i.test(content) ? "Weekly check-in" : "New routine";
   // The confirm path already states the worker truth; the proposal must not contradict it.
   const workerNote = workerEnabled()
     ? `The always-on scheduler checks for due routines every ${schedulerIntervalSeconds()} seconds while this server is running.`
@@ -121,7 +119,9 @@ export async function planReply(workspaceId: string, agent: ChatAgent, history: 
     if (roster) return { kind: "reply" as const, reply: teamProposalReply(decollide(roster, takenNames)) };
     return { kind: "reply" as const, reply: { content: "I could not put a roster together for that just now, so nothing was created. Ask me again with the specialities you want, or add teammates yourself from the + button.", kind: "provider_error", metadata: { teamIntent: true } } };
   }
-  if (prompt && ROUTINE_INTENT.test(prompt)) return { kind: "reply" as const, reply: routineProposal(prompt) };
+  const routine = detectRoutineRequest(prompt);
+  if (routine?.kind === "proposal") return { kind: "reply" as const, reply: routineProposal(prompt, routine.schedule) };
+  if (routine?.kind === "clarify") return { kind: "reply" as const, reply: { content: routine.message, kind: "message", metadata: { routineClarification: true } } };
 
   const profile = resolveForAgent(agent.provider, loadProfiles());
   if (profile.name === "local") return { kind: "reply" as const, reply: LOCAL_REPLY };
@@ -496,7 +496,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           if (plan.kind === "reply") {
             await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...plan.reply });
             send({ type: "reply", reply: plan.reply });
-            await maybeProposeMemories(workspaceId, agent, history[history.length - 1]?.content ?? "", plan.reply.content);
+            if (plan.reply.kind !== "routine_proposal" && !("routineClarification" in plan.reply.metadata)) await maybeProposeMemories(workspaceId, agent, history[history.length - 1]?.content ?? "", plan.reply.content);
             return;
           }
 
