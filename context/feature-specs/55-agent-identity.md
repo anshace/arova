@@ -18,7 +18,9 @@ triggers), never a *seat*.
   code units for a UUID inbox); invalid or overlong values return 400 instead of truncation.
   Absent/null IDs accept distinct deliveries and cannot deduplicate retries. New admissions
   persist the message, durable queue claim and inbound timestamp together; the job carries
-  its internal message reference for the separately tracked worker binding.
+  its internal message reference. The worker answers that exact user message with only its
+  preceding thread context; an unavailable or legacy job without a binding refuses without
+  guessing a newer turn. A possibly attempted reply is not automatically replayed.
 - Board actions `createInbox`/`updateInbox`/`deleteInbox`; the seat dialog gains an Inbox panel
   (copyable webhook URL, allow-list editor, pause/delete).
 - The inbox address is the token; the board renders the full URL because the workspace already
