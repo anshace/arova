@@ -78,3 +78,48 @@ test("sources are numbered and carried separately for the UI", () => {
   assert.match(formatted.text, /\[1\] A/);
   assert.deepEqual(formatted.sources, [{ title: "A", url: "https://a.example" }]);
 });
+
+test("malformed provider rows do not hide usable results and the limit applies to valid entries", async () => {
+  const valid = Array.from({ length: 7 }, (_, i) => ({
+    title: i === 0 ? "First\nresult" : "Result " + i,
+    url: "https://result.example/page?" + i + "#section",
+    content: "Readable " + i,
+  }));
+  const body = { results: [
+    null, false, 123, "garbage", [], { title: "Missing URL" },
+    { url: "https://" }, { url: "https://bad host.example/" }, { url: "https://fixture:placeholder@result.example/" },
+    { url: "https://result.example/\nsynthetic" }, { url: "https://result.example/\u2028synthetic" }, { url: "file:///tmp/no" },
+    ...valid,
+  ] };
+  const result = await searchWeb("query", searxng, { fetchImpl: async () => new Response(JSON.stringify(body)) });
+  assert.ok(result.ok);
+  assert.deepEqual(result.results.map(r => r.url), valid.slice(0, 5).map(r => r.url));
+  assert.equal(result.results[0].title, "First result");
+  assert.equal(result.results[4].snippet, "Readable 4");
+});
+
+test("Brave skips a malformed row and retains a valid HTTP result", async () => {
+  const result = await searchWeb("query", brave, {
+    fetchImpl: async () => new Response(JSON.stringify({ web: { results: [null, { url: "http://example.org/ref?q=exact#anchor", description: "A useful source" }] } })),
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.results, [{ title: "http://example.org/ref?q=exact#anchor", url: "http://example.org/ref?q=exact#anchor", snippet: "A useful source" }]);
+});
+
+test("valid JSON with no usable result shape is an empty response, not a transport failure", async () => {
+  for (const [profile, body] of [[searxng, null], [searxng, { results: [null, { url: "https://" }] }], [brave, { web: null }]] as const) {
+    const result = await searchWeb("query", profile, { fetchImpl: async () => new Response(JSON.stringify(body)) });
+    assert.deepEqual(result, { ok: false, error: "The search provider returned no usable results." });
+  }
+});
+
+test("an unreadable response is distinguished from transport failure", async () => {
+  const invalid = await searchWeb("query", searxng, { fetchImpl: async () => new Response("not JSON") });
+  assert.deepEqual(invalid, { ok: false, error: "The search provider returned unreadable JSON." });
+  const offline = await searchWeb("query", searxng, { fetchImpl: async () => { throw new TypeError("private fixture detail"); } });
+  assert.equal(offline.ok, false);
+  if (!offline.ok) {
+    assert.match(offline.error, /could not be reached/);
+    assert.doesNotMatch(offline.error, /private fixture detail/);
+  }
+});
