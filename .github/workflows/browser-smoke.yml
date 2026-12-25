@@ -1,0 +1,45 @@
+name: Synthetic Workbench browser smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/browser-smoke.yml"
+      - "scripts/browser-smoke/**"
+      - "scripts/fixtures/approval-focus-smoke.mjs"
+      - "scripts/fixtures/workbench-access-smoke.mjs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workbench-browser-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      SCHEDULER_WORKER: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.x"
+          package-manager-cache: false
+      - name: Install app and separately locked browser test tooling
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix scripts/browser-smoke ci --ignore-scripts --no-audit --no-fund
+          npm --prefix scripts/browser-smoke run install-chromium -- --with-deps
+      - name: Build fixture Workbench
+        env:
+          DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/browser_fixture_never_connected"
+        run: npm run build
+      - name: Exercise built Workbench with synthetic API responses
+        run: npm --prefix scripts/browser-smoke test
