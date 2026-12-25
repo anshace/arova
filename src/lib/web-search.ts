@@ -6,6 +6,8 @@
  * with the reply. No search provider means the tool is absent, not a fabricated answer.
  */
 
+import { ProviderResponseTooLargeError, readBoundedProviderText } from "./provider-response.ts";
+
 export type SearchProvider = "searxng" | "brave" | "custom" | "none";
 export type SearchResult = { title: string; url: string; snippet: string };
 export type SearchProfile = { provider: SearchProvider; endpoint: string; apiKey: string; allowLocal: boolean; configured: boolean };
@@ -83,9 +85,16 @@ export async function searchWeb(query: string, profile: SearchProfile, deps: Sea
 
   try {
     const response = await (deps.fetchImpl ?? fetch)(built.url.toString(), { headers, signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
-    if (!response.ok) return { ok: false, error: `The search provider answered ${response.status}.` };
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, error: `The search provider answered ${response.status}.` };
+    }
     let body: unknown;
-    try { body = await response.json(); } catch { return { ok: false, error: "The search provider returned unreadable JSON." }; }
+    try { body = JSON.parse(await readBoundedProviderText(response)); } catch (error) {
+      return { ok: false, error: error instanceof ProviderResponseTooLargeError
+        ? "The search provider response exceeded the 1 MiB byte limit."
+        : "The search provider returned unreadable JSON." };
+    }
     const envelope = asRecord(body);
     const raw = profile.provider === "brave" ? asRecord(envelope?.web)?.results : envelope?.results;
     const results: SearchResult[] = [];

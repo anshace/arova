@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { formatSearchResults, loadSearchProfile, searchWeb } from "./web-search.ts";
+import { PROVIDER_RESPONSE_MAX_BYTES } from "./provider-response.ts";
 
 const searxng = loadSearchProfile({ SEARCH_PROVIDER: "searxng", SEARCH_BASE_URL: "https://search.example" });
 const brave = loadSearchProfile({ SEARCH_PROVIDER: "brave", BRAVE_SEARCH_API_KEY: "k" });
@@ -122,4 +123,25 @@ test("an unreadable response is distinguished from transport failure", async () 
     assert.match(offline.error, /could not be reached/);
     assert.doesNotMatch(offline.error, /private fixture detail/);
   }
+});
+
+test("an oversized provider body is refused, even when it starts with usable sources and claims a small length", async () => {
+  const encoder = new TextEncoder();
+  const valid = JSON.stringify({ results: [{ title: "Observed", url: "https://example.org/source#exact", content: "fixture" }] });
+  const prefix = encoder.encode(valid);
+  const chunks = [prefix, encoder.encode(" ".repeat(PROVIDER_RESPONSE_MAX_BYTES)), encoder.encode(" "), encoder.encode(" ")];
+  let cancelled = false;
+  let i = 0;
+  const oversized = await searchWeb("query", searxng, { fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i === chunks.length) controller.close();
+      else controller.enqueue(chunks[i++]);
+    },
+    cancel() { cancelled = true; },
+  }), { headers: { "content-length": String(prefix.byteLength) } }) });
+  assert.deepEqual(oversized, { ok: false, error: "The search provider response exceeded the 1 MiB byte limit." });
+  assert.equal(cancelled, true);
+  const usable = await searchWeb("query", searxng, { fetchImpl: async () => new Response(valid) });
+  assert.ok(usable.ok);
+  assert.equal(usable.results[0].url, "https://example.org/source#exact");
 });

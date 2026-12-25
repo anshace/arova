@@ -5,6 +5,8 @@
  * write (approval required) until its annotations say otherwise.
  */
 
+import { readBoundedProviderText } from "./provider-response.ts";
+
 export type McpTool = { name: string; description: string; risk: "READ" | "WRITE" | "EXTERNAL"; source: string };
 
 let nextId = 1;
@@ -132,14 +134,19 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`MCP server answered HTTP ${res.status}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`MCP server answered HTTP ${res.status}`);
+  }
   const contentType = res.headers.get("content-type") ?? "";
+  const text = await readBoundedProviderText(res);
   if (contentType.includes("text/event-stream")) {
-    const frame = parseMcpSseResponse(await res.text(), payload.id);
+    const frame = parseMcpSseResponse(text, payload.id);
     if (frame === null) throw new Error("MCP stream carried no matching JSON-RPC response");
     return frame;
   }
-  const response: unknown = await res.json();
+  let response: unknown;
+  try { response = JSON.parse(text); } catch { throw new Error("MCP server returned invalid JSON"); }
   if (!isMcpResponse(response, payload.id)) throw new Error("MCP server returned no matching JSON-RPC response");
   return response;
 }
