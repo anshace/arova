@@ -387,6 +387,13 @@ button.org-row:hover:not(:disabled) { background: var(--raised); }
 .jump:hover { border-color: var(--h-ink); color: var(--h-ink); }
 .jump svg { color: var(--h-ink); }
 .composer { display: flex; flex-direction: column; align-items: center; border-top: 1px solid var(--rule); background: var(--card); padding: 12px var(--gutter) 14px; }
+/* Queued references wrap on narrow screens; removal is a separate keyboard/touch target. */
+.composer-files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; max-width: 880px; margin-bottom: 6px; }
+.composer-file-hint { flex: 1 1 180px; min-width: 0; color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 4px 2px 9px; border: 1px solid var(--waiting-line); border-radius: var(--r-sm); background: var(--waiting-wash); color: var(--waiting); font-size: 12px; }
+.attachment-chip > span { min-width: 0; overflow-wrap: anywhere; }
+.attachment-remove { display: inline-grid; place-items: center; width: 28px; min-height: 28px; flex: 0 0 28px; border: 1px solid transparent; border-radius: var(--r-sm); color: var(--waiting); }
+.attachment-remove:hover, .attachment-remove:focus-visible { color: var(--ink); border-color: var(--waiting); }
 .composer-box { display: flex; align-items: flex-end; gap: 10px; width: 100%; max-width: 880px; padding: 9px 10px 9px 13px; border: 1px solid var(--rule-2); border-radius: var(--r-lg); background: var(--sunken); transition: border-color .14s var(--ease), box-shadow .14s var(--ease), background .14s var(--ease); }
 .composer-box:focus-within { border-color: var(--h-ink); background: var(--sheet); box-shadow: 0 0 0 3px var(--h-wash); }
 .composer textarea { flex: 1; border: 0; background: none; resize: none; padding: 3px 0; font-size: 15px; line-height: 1.55; max-height: 168px; }

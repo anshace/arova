@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession } from "./composer-drafts.ts";
+import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, removeComposerAttachment, branchBlocksAttachments } from "./composer-drafts.ts";
 
 const scope = composerScope("workspace", { email: "fixture@example.invalid", role: "owner" });
 
@@ -54,4 +54,37 @@ test("a stale unauthorized response cannot clear a draft from a newer generation
   const withDraft = updateComposerDraft(next, nextAddress, d => ({ ...d, text: "new session" }));
   assert.equal(invalidateDraftSession(withDraft, oldAddress), withDraft);
   assert.deepEqual(invalidateDraftSession(withDraft, next).drafts, {});
+});
+
+test("removing an attachment removes its queued reference only, preserving text, other files and branch context", () => {
+  const a = { id: "first", name: "same-name.txt", mime: "text/plain", size: 12 };
+  const b = { ...a, id: "second" };
+  const branching = { id: "earlier", content: "original" };
+  const original = { text: "keep draft", files: [a, b], branching };
+  const next = removeComposerAttachment(original, a.id);
+  assert.deepEqual(next, { text: original.text, files: [b], branching });
+  assert.deepEqual(original.files, [a, b]);
+  assert.equal(removeComposerAttachment(next, "absent"), next);
+  assert.equal(branchBlocksAttachments(original), true);
+  assert.equal(branchBlocksAttachments(next), true);
+  assert.equal(branchBlocksAttachments(removeComposerAttachment(next, b.id)), false);
+  assert.equal(branchBlocksAttachments({ ...original, branching: null }), false);
+});
+
+test("a late different upload appends to the original conversation without restoring a removed reference", () => {
+  let session = resetDraftSession(newDraftSession(), scope);
+  const a = composerAddress(session, "agent", "first");
+  const b = composerAddress(session, "agent", "second");
+  const removed = { id: "removed", name: "removed.txt", mime: "text/plain", size: 1 };
+  const remaining = { ...removed, id: "remaining" };
+  const late = { ...removed, id: "late" };
+  session = updateComposerDraft(session, a, d => ({ ...d, files: [removed, remaining] }));
+  session = updateComposerDraft(session, b, d => ({ ...d, files: [removed] }));
+  session = updateComposerDraft(session, a, d => removeComposerAttachment(d, removed.id));
+  session = updateComposerDraft(session, a, d => ({ ...d, files: [...d.files, late] }));
+  assert.deepEqual(readComposerDraft(session, a).files, [remaining, late]);
+  assert.deepEqual(readComposerDraft(session, b).files, [removed]);
+  const renewed = resetDraftSession(session, scope);
+  assert.equal(updateComposerDraft(renewed, a, d => removeComposerAttachment(d, remaining.id)), renewed);
+  assert.equal(updateComposerDraft(renewed, a, d => ({ ...d, files: [...d.files, late] })), renewed);
 });
