@@ -31,6 +31,7 @@ on:
       - "src/lib/queue-heartbeat.ts"
       - "src/lib/queue-worker-config.ts"
       - "src/lib/queue-suite-evidence.ts"
+      - "src/lib/inbox-worker-binding.ts"
       - "src/lib/retention-policy.ts"
       - "src/worker/**"
       - "scripts/attachments-check.ts"
