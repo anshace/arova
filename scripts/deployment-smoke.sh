@@ -46,13 +46,13 @@ env_created=0
 restore_created=0
 restore_image_tag="$restore_project-app"
 restore_image_id=""
-retention_worker=""
+fixture_worker=""
 
-# Stop only the run-specific detached synthetic retention worker, if it is still running.
-stop_retention_worker() {
-  if [[ -z "$retention_worker" ]]; then return 0; fi
+# Stop only the run-specific detached synthetic fixture worker, if it is still running.
+stop_fixture_worker() {
+  if [[ -z "$fixture_worker" ]]; then return 0; fi
   local container
-  container="$(docker ps -q --filter "name=^/$retention_worker$" --filter "label=com.docker.compose.project=$restore_project")" || return 1
+  container="$(docker ps -q --filter "name=^/$fixture_worker$" --filter "label=com.docker.compose.project=$restore_project")" || return 1
   if [[ -z "$container" ]]; then return 0; fi
   [[ "$container" =~ ^[0-9a-f]+$ ]] || return 1
   docker stop --time 10 "$container" >/dev/null
@@ -62,10 +62,10 @@ cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   set +e
-  local down_rc=0 restore_down_rc=0 alias_rc=0 retention_rc=0 current_alias_id
-  if [[ -n "$retention_worker" ]]; then
-    if (( rc != 0 )); then docker logs --tail=80 "$retention_worker"; fi
-    stop_retention_worker || retention_rc=$?
+  local down_rc=0 restore_down_rc=0 alias_rc=0 fixture_rc=0 current_alias_id
+  if [[ -n "$fixture_worker" ]]; then
+    if (( rc != 0 )); then docker logs --tail=80 "$fixture_worker"; fi
+    stop_fixture_worker || fixture_rc=$?
   fi
   if (( restore_created )); then
     if (( rc != 0 )); then
@@ -75,7 +75,7 @@ cleanup() {
     "${restore[@]}" down --volumes --remove-orphans --timeout 10
     restore_down_rc=$?
   fi
-  if (( restore_down_rc == 0 && retention_rc != 0 )); then restore_down_rc=$retention_rc; fi
+  if (( restore_down_rc == 0 && fixture_rc != 0 )); then restore_down_rc=$fixture_rc; fi
   # Untag only the unique alias created from the verified source image by this run. Never
   # delete by image ID or remove a tag that now points to a different artifact.
   if (( restore_down_rc == 0 )) && [[ -n "$restore_image_id" ]]; then
@@ -582,28 +582,82 @@ retention_expected() {
 retention_name="$restore_project-retention-check"
 existing_retention="$(docker ps -aq --filter "name=^/$retention_name$")" || fail "could not check retention fixture worker identity"
 [[ -z "$existing_retention" ]] || fail "retention fixture worker name collision"
-retention_worker="$retention_name"
-"${restore[@]}" run --rm --no-deps --pull never -d --name "$retention_worker" \
+fixture_worker="$retention_name"
+"${restore[@]}" run --rm --no-deps --pull never -d --name "$fixture_worker" \
   -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$retention_db" \
   -e SCHEDULER_WORKER=off -e WORKER_CONCURRENCY=1 -e WORKER_POLL_MS=500 \
   -e RETENTION_EVENTS_DAYS=1 -e RETENTION_USAGE_DAYS=1 -e RETENTION_SWEEP_MS=60000 \
   --entrypoint node app --import ./scripts/worker-hooks.mjs src/worker/index.ts
-[[ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{.Image}}' "$retention_worker")" == "$restore_project $restore_image_id" ]] ||
+[[ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{.Image}}' "$fixture_worker")" == "$restore_project $restore_image_id" ]] ||
   fail "retention fixture worker is not the verified recovery artifact"
 swept=0
 for _ in {1..30}; do
   if [[ "$(retention_expected)" == t ]]; then swept=1; break; fi
-  [[ "$(docker inspect --format '{{.State.Running}}' "$retention_worker")" == true ]] ||
+  [[ "$(docker inspect --format '{{.State.Running}}' "$fixture_worker")" == true ]] ||
     fail "retention fixture worker stopped before expected filtering"
   sleep 1
 done
 [[ "$swept" == 1 ]] || fail "retention worker did not preserve zero/positive overrides and delete only inherited old rows"
-stop_retention_worker || fail "could not gracefully stop retention fixture worker"
-[[ -z "$(docker ps -q --filter "name=^/$retention_worker$")" ]] || fail "retention fixture worker remained running"
-retention_worker=""
+stop_fixture_worker || fail "could not gracefully stop retention fixture worker"
+[[ -z "$(docker ps -q --filter "name=^/$fixture_worker$")" ]] || fail "retention fixture worker remained running"
+fixture_worker=""
 [[ "$(retention_expected)" == t && "$(retentionsql -Atqc 'SELECT count(*) FROM public.worker_heartbeats')" == 0 ]] ||
   fail "retention fixture changed after graceful worker stop"
 [[ "$(retention_source_snapshot)" == "$retention_original" ]] ||
   fail "retention fixture modified the original recovery database"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "retention fixture left a long-running writer"
 echo "PASS explicit zero and positive retention overrides preserved old rows; only inherited old fixture rows deleted"
+
+# Exercise the exact worker with synthetic local-only seats in a separate recovery clone. The
+# fixture deliberately rejects an audit insert and a final SUCCEEDED update after aggregate writes.
+# An expired ambiguous RUNNING job must not be replayed; a missing/foreign/conflicting suite fails.
+suite_db=arova_eval_terminal_fixture
+suite_source_snapshot() {
+  restoresql -Atqc "SELECT jsonb_build_object(
+    'jobs',(SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM public.jobs j),
+    'suites',(SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM public.eval_suites s),
+    'history',(SELECT jsonb_agg(to_jsonb(h) ORDER BY h.id) FROM public.suite_runs h),
+    'events',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM public.events e),
+    'usage',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM public.model_usage u))"
+}
+suite_original="$(suite_source_snapshot)"
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture "$suite_db"
+suitesql() { "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db psql -X -v ON_ERROR_STOP=1 -U arova -d "$suite_db" "$@"; }
+suitesql < scripts/fixtures/queued-suite-terminal.sql
+[[ "$(suitesql -Atqc "SELECT count(*) FROM public.jobs WHERE status='QUEUED' AND kind='eval_suite' AND attempts=0")" == 6 ]] ||
+  fail "expected only six queued synthetic suite jobs"
+suite_expected() { suitesql -Atq < scripts/fixtures/queued-suite-terminal-check.sql; }
+suite_name="$restore_project-suite-check"
+existing_suite="$(docker ps -aq --filter "name=^/$suite_name$")" || fail "could not check suite fixture worker identity"
+[[ -z "$existing_suite" ]] || fail "suite fixture worker name collision"
+fixture_worker="$suite_name"
+"${restore[@]}" run --rm --no-deps --pull never -d --name "$fixture_worker" \
+  -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$suite_db" \
+  -e SCHEDULER_WORKER=off -e WORKER_CONCURRENCY=1 -e WORKER_POLL_MS=500 -e WORKER_LEASE_MS=10000 \
+  -e RETENTION_EVENTS_DAYS=0 -e RETENTION_USAGE_DAYS=0 \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs src/worker/index.ts
+[[ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{.Image}}' "$fixture_worker")" == "$restore_project $restore_image_id" ]] ||
+  fail "queued suite fixture worker is not the verified recovery artifact"
+suite_done=0
+for _ in {1..45}; do
+  if [[ "$(suite_expected)" == t ]]; then suite_done=1; break; fi
+  [[ "$(docker inspect --format '{{.State.Running}}' "$fixture_worker")" == true ]] ||
+    fail "queued suite worker stopped before expected evidence"
+  sleep 1
+done
+[[ "$suite_done" == 1 ]] || fail "queued suite evidence or ambiguous lease invariant failed"
+suite_logs="$(docker logs "$fixture_worker" 2>&1)"
+[[ "$(grep -Fc 'Scheduled suite evidence could not be confirmed; inspect the uncertain queue job.' <<< "$suite_logs")" == 2 ]] ||
+  fail "expected two sanitized terminal persistence refusals"
+if grep -Fq 'queued_suite_smoke_' <<< "$suite_logs"; then fail "worker exposed raw synthetic constraint diagnostics"; fi
+# There must be no renewed or retried attempt after the expired lease while this worker still polls.
+sleep 2
+[[ "$(suite_expected)" == t ]] || fail "expired ambiguous suite attempt was changed or replayed"
+stop_fixture_worker || fail "could not gracefully stop suite fixture worker"
+[[ -z "$(docker ps -q --filter "name=^/$fixture_worker$")" ]] || fail "suite fixture worker remained running"
+fixture_worker=""
+[[ "$(suite_expected)" == t && "$(suitesql -Atqc 'SELECT count(*) FROM public.worker_heartbeats')" == 0 ]] ||
+  fail "queued suite fixture changed after graceful stop"
+[[ "$(suite_source_snapshot)" == "$suite_original" ]] || fail "suite fixture modified the original recovery database"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "suite fixture left a long-running writer"
+echo "PASS queued suite completion is atomic; late audit and job update refusals roll back aggregate, expired attempts not replayed, unavailable suites fail; no provider usage"
