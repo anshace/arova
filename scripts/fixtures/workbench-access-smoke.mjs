@@ -35,9 +35,14 @@ export async function assertWorkbenchAccess(page, url, fixture, role) {
     await rail.getByRole("button",{name:section,exact:true}).click();
     assert.equal(await page.getByRole("button",{name:"Create new",exact:true}).isDisabled(),readOnly);
   }
+  const activity = rail.getByRole("button", { name: "Activity record", exact: true });
   const approval = page.locator(".board-body").getByRole("button",{name:"Approve",exact:true});
+  // The real stylesheet hides Activity until opened. A raw React bundle fixture does not.
+  const wasOpen = await activity.getAttribute("aria-pressed") === "true";
+  if (!wasOpen) await activity.click();
   assert.equal(await approval.isDisabled(),readOnly);
   if (readOnly) await approval.evaluate(el=>el.click());
+  if (!wasOpen) await activity.click();
   await rail.getByRole("button",{name:"Integrations",exact:true}).click();
   await page.locator("#section-panel").getByRole("button",{name:/Credential vault/i}).click();
   assert.equal(await page.locator("#cred-label").isDisabled(),ownerOnlyUnavailable);

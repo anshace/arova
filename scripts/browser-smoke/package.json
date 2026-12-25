@@ -1,0 +1,12 @@
+{
+  "name": "arova-browser-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test ./workbench.test.mjs",
+    "install-chromium": "playwright-core install chromium"
+  },
+  "devDependencies": {
+    "playwright-core": "1.57.0"
+  }
+}
