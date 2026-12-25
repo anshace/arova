@@ -142,3 +142,24 @@ test("actual Doctor CLI reports malformed preferred Auto profile without exposin
   assert.match(plain.stdout, /model-auto\s+incomplete/);
   assert.doesNotMatch(plain.stdout, /PRIVATE_PREFERRED_KEY|PRIVATE_MALFORMED_URL|PRIVATE_OTHER_KEY|fixture\.invalid/);
 });
+
+test("actual Doctor CLI reports invalid optional queue configuration in JSON and human output without values", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", SCHEDULER_WORKER: "off", WORKER_CONCURRENCY: "PRIVATE_WORKER_MARKER" };
+  const result = run(env);
+  assert.equal(result.status, 0, "worker startup is optional; this is not a required web configuration blocker");
+  const report = reportOf(result);
+  const row = report.checks.find(c => c.id === "queue-config");
+  assert.equal(row?.state, "incomplete");
+  assert.equal(row?.blocker, false);
+  assert.match(row?.nextCheck ?? "", /WORKER_CONCURRENCY must be a whole number from 1 to 32/);
+  assert.equal(report.checks.find(c => c.id === "queue-worker")?.state, "runtime-only");
+  assert.equal(report.runtimeVerified, false);
+  assert.doesNotMatch(result.stdout, /PRIVATE_WORKER_MARKER|fixture\.invalid/);
+  const plain = run(env, ["--env-only"]);
+  assert.equal(plain.status, 0);
+  assert.match(plain.stdout, /queue-config\s+incomplete/);
+  assert.doesNotMatch(plain.stdout, /PRIVATE_WORKER_MARKER|fixture\.invalid/);
+  const valid = run({ ...env, WORKER_CONCURRENCY: "2" });
+  assert.equal(valid.status, 0);
+  assert.equal(reportOf(valid).checks.find(c => c.id === "queue-config")?.state, "configured-unverified");
+});
