@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installationPreflight } from "./installation-preflight.ts";
 import { loadProfiles, resolveForAgent } from "./model-gateway.ts";
+import { QueueWorkerConfigError, readQueueWorkerConfig } from "./queue-worker-config.ts";
 
 const states = (env: Record<string, string | undefined>) => Object.fromEntries(installationPreflight(env).checks.map(row => [row.id, row.state]));
 
@@ -147,5 +148,37 @@ test("Doctor distinguishes any complete provider from the actual Auto resolver's
     assert.doesNotMatch(JSON.stringify(report), /PRIVATE_MALFORMED_URL|PRIVATE_SECRET|private.invalid|private-custom/i);
     if (auto === "incomplete") assert.match(selected?.nextCheck ?? "", /first configured profile/);
     if (auto === "not-configured") assert.match(selected?.nextCheck ?? "", /local replies/);
+  }
+});
+
+test("Doctor checks optional durable queue settings through the worker's actual numeric parser", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", SCHEDULER_WORKER: "off" };
+  const find = (report: ReturnType<typeof installationPreflight>) => report.checks.find(c => c.id === "queue-config");
+  for (const config of [{}, { WORKER_CONCURRENCY: "32", WORKER_POLL_MS: "1e3", WORKER_LEASE_MS: "10000", RETENTION_EVENTS_DAYS: "0", RETENTION_USAGE_DAYS: "3650", RETENTION_SWEEP_MS: "604800000" }]) {
+    const report = installationPreflight({ ...env, ...config });
+    assert.equal(find(report)?.state, "configured-unverified");
+    assert.equal(find(report)?.blocker, false);
+    assert.equal(report.checks.find(c => c.id === "queue-worker")?.state, "runtime-only");
+    assert.equal(report.runtimeVerified, false);
+  }
+  for (const key of ["WORKER_CONCURRENCY", "WORKER_POLL_MS", "WORKER_LEASE_MS", "RETENTION_EVENTS_DAYS", "RETENTION_USAGE_DAYS", "RETENTION_SWEEP_MS"] as const) {
+    const supplied = { ...env, [key]: "PRIVATE_INVALID_WORKER_SETTING" };
+    let expected = "";
+    assert.throws(() => readQueueWorkerConfig(supplied), (error: unknown) => {
+      assert.ok(error instanceof QueueWorkerConfigError);
+      expected = error.message;
+      return true;
+    });
+    const report = installationPreflight(supplied);
+    const row = find(report);
+    assert.equal(row?.state, "incomplete", key);
+    assert.equal(row?.blocker, false, "the separate worker is optional for an app-only installation");
+    assert.match(row?.nextCheck ?? "", /before starting the optional durable queue worker/i);
+    assert.ok(row?.nextCheck.includes(expected), "use the parser's static setting/range diagnostic");
+    assert.equal(report.blockers, 0);
+    assert.equal(report.runtimeVerified, false);
+    assert.equal(report.checks.find(c => c.id === "routine-clock")?.state, "disabled", "the in-process clock and durable queue worker are separate");
+    assert.equal(report.checks.find(c => c.id === "queue-worker")?.state, "runtime-only");
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_INVALID_WORKER_SETTING|fixture\.invalid/);
   }
 });

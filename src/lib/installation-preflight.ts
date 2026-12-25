@@ -9,6 +9,7 @@ import { hasCredentialKey } from "./credentials.ts";
 import { apiKeyFor, loadProfiles, resolveForAgent, type Env, type ProviderProfile } from "./model-gateway.ts";
 import { loadSearchProfile } from "./web-search.ts";
 import { workerEnabled } from "./worker-config.ts";
+import { QueueWorkerConfigError, readQueueWorkerConfig } from "./queue-worker-config.ts";
 
 export type SetupState = "not-configured" | "incomplete" | "configured-unverified" | "disabled" | "runtime-only";
 export type SetupItem = { id: string; state: SetupState; blocker: boolean; nextCheck: string };
@@ -68,6 +69,24 @@ function enrollmentChecks(env: Env): SetupItem[] {
   ];
 }
 
+/** The Compose worker profile is opt-in. Validate its config without claiming the worker is live. */
+function queueConfigCheck(env: Env): SetupItem {
+  try {
+    readQueueWorkerConfig(env);
+    return {
+      id: "queue-config", state: configured, blocker: false,
+      nextCheck: "The durable queue worker's numeric settings are valid; verify a real worker heartbeat and a terminal queued job separately.",
+    };
+  } catch (error) {
+    if (!(error instanceof QueueWorkerConfigError)) throw error;
+    // This typed diagnostic contains only a static variable name, range and default, not its value.
+    return {
+      id: "queue-config", state: "incomplete", blocker: false,
+      nextCheck: `${error.message} Correct it before starting the optional durable queue worker; worker startup is refused with invalid settings.`,
+    };
+  }
+}
+
 export function installationPreflight(env: Env): DoctorReport {
   const dbState = urlState(env.DATABASE_URL, ["postgres:", "postgresql:"]);
   const profiles = loadProfiles(env);
@@ -110,6 +129,7 @@ export function installationPreflight(env: Env): DoctorReport {
     { id: "vault", state: vaultState, blocker: false, nextCheck: "Use a 32-byte hexadecimal CREDENTIAL_ENCRYPTION_KEY shared by the app and delivery worker; test the intended integration." },
     { id: "routine-clock", state: workerEnabled(env) ? configured : "disabled", blocker: false, nextCheck: "Check for a recent in-process scheduler heartbeat in Automations → 24/7." },
     { id: "outside-clock", state: present(env.CRON_SECRET), blocker: false, nextCheck: "Configure an authenticated cron caller and check for a recent cron heartbeat." },
+    queueConfigCheck(env),
     { id: "queue-worker", state: "runtime-only", blocker: false, nextCheck: "Confirm a live durable worker and a queued job reaching a terminal record." },
     { id: "search", state: searchState, blocker: false, nextCheck: "Configure the search provider and any required key/endpoint; verify actual results and their source ledger." },
     { id: "mcp", state: "runtime-only", blocker: false, nextCheck: "Discover an authorized seat server, then test a harmless read tool." },
