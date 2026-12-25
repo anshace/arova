@@ -425,6 +425,13 @@ export default function Workbench() {
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const [agentForm, setAgentForm] = useState({ name: "", role: "", instructions: "", provider: "auto" });
   const [routineForm, setRoutineForm] = useState({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: "" });
+  const [routineSaveFailed, setRoutineSaveFailed] = useState(false);
+  const routineSaveTicket = useRef(0);
+  const dismissRoutine = () => {
+    routineSaveTicket.current += 1;
+    setRoutineSaveFailed(false);
+    setDialog(null);
+  };
   const endRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -2368,17 +2375,29 @@ export default function Workbench() {
       </form>
     </AccessibleDialog>}
 
-    {dialog && dialog !== "agent" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
-      {dialog === "routine" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createRoutine", routineForm, "Routine saved"); if (r) setDialog(null); }}>
-        <div className="dialog-top"><span className="mark" ><CalendarDays size={14} /></span><h2>New routine</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="rn">Name</label><input id="rn" required placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
+    {dialog === "routine" && <AccessibleDialog labelledBy="create-routine-title" onDismiss={dismissRoutine}>
+      <form aria-busy={busy || undefined} onSubmit={async e => {
+        e.preventDefault();
+        if (busy) return;
+        const ticket = ++routineSaveTicket.current;
+        setRoutineSaveFailed(false);
+        const r = await act("createRoutine", routineForm, "Routine saved");
+        if (ticket !== routineSaveTicket.current) return;
+        if (r) dismissRoutine();
+        else setRoutineSaveFailed(true);
+      }}>
+        <div className="dialog-top"><span className="mark" ><CalendarDays size={14} /></span><h2 id="create-routine-title">New routine</h2><button type="button" className="icon-btn x" onClick={dismissRoutine} aria-label="Close"><X size={15} /></button></div>
+        <div className="field"><label htmlFor="rn">Name</label><input id="rn" required data-dialog-initial-focus placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="ra">Agent</label><select id="ra" value={routineForm.agentId} onChange={e => setRoutineForm({ ...routineForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
         <div className="field"><label htmlFor="rd">What should they do?</label><textarea id="rd" required rows={3} value={routineForm.description} onChange={e => setRoutineForm({ ...routineForm, description: e.target.value })} /></div>
         <div className="field"><label>Schedule</label><ScheduleBuilder value={routineForm.schedule} timezone={data.workspace.timezone} onChange={schedule => setRoutineForm({ ...routineForm, schedule })} />
           <RoutinePreflight seat={data.agents.find(a => a.id === routineForm.agentId)} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={busy}>Save routine</button></div>
-      </form>}
+        {routineSaveFailed && <p className="hint" role="alert">The routine was not saved. Your entries are still here; try again.</p>}
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissRoutine}>Cancel</button><button className="primary" type="submit" disabled={busy}>Save routine</button></div>
+      </form>
+    </AccessibleDialog>}
 
+    {dialog && dialog !== "agent" && dialog !== "routine" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
       {dialog === "research" && <form className="dialog" onSubmit={async e => {
         e.preventDefault();
         const r = await act("createResearchProject", { name: researchForm.name, question: researchForm.question, ...(researchForm.agentId ? { agentId: researchForm.agentId } : {}), ...(researchForm.teamId ? { teamId: researchForm.teamId } : {}) }, "Research project created");
