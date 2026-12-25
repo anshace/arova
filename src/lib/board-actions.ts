@@ -1,3 +1,4 @@
+import { isOwnerBoardAction } from "./board-action-permissions.ts";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -75,7 +76,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
   // Spec 47 — secrets and people are owner verbs. The gate runs before any handler so a new
   // owner-only action only has to join this list.
   const actorRole = actor?.role ?? "member";
-  if (actor && ["removePerson", "setPersonRole", "saveCredential", "deleteCredential", "createChannelConnection", "revokeChannelConnection"].includes(action) && actor.role !== "owner") {
+  if (actor && isOwnerBoardAction(action) && actor.role !== "owner") {
     throw new Error(`${action} is an owner action; ${actor.role === "member" ? "operator" : actor.role} cannot touch secrets or people.`);
   }
 

@@ -54,7 +54,7 @@ const PRESETS: { label: string; hint: string; schedule: string }[] = [
 
 type Guide = "vps" | "vercel" | "github" | "cron";
 
-export function AlwaysOn({ info, origin, routineCount, enabledCount, onPreset, onRefresh }: { info: SchedulerInfo; origin: string; routineCount: number; enabledCount: number; onPreset: (schedule: string) => void; onRefresh: () => void }) {
+export function AlwaysOn({ info, origin, routineCount, enabledCount, canCreateRoutine, onPreset, onRefresh }: { info: SchedulerInfo; origin: string; routineCount: number; enabledCount: number; canCreateRoutine: boolean; onPreset: (schedule: string) => void; onRefresh: () => void }) {
   const [now, setNow] = useState(() => new Date(info.now).getTime());
   const [guide, setGuide] = useState<Guide>("vps");
   // The initial render already has the server timestamp; subsequent ticks come from the client clock.
@@ -112,7 +112,7 @@ export function AlwaysOn({ info, origin, routineCount, enabledCount, onPreset, o
 
     <section className="ao-section">
       <div className="ao-section-head"><Clock3 size={16} /><div><h3>Time triggers</h3><p>Pick a rhythm, then tell an agent what to do on it. Times use your workspace time zone.</p></div></div>
-      <div className="ao-presets">{PRESETS.map(p => <button type="button" key={p.schedule} className="ao-preset" onClick={() => onPreset(p.schedule)}><b>{p.label}</b><span>{p.hint}</span></button>)}</div>
+      <div className="ao-presets">{PRESETS.map(p => <button type="button" key={p.schedule} className="ao-preset" disabled={!canCreateRoutine} onClick={() => onPreset(p.schedule)}><b>{p.label}</b><span>{p.hint}</span></button>)}</div>
     </section>
 
     <section className="ao-section">
