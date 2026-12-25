@@ -3,7 +3,7 @@
 Full and audit JSON exports remain available in Settings and the registry. A full v1 JSON export
 contains supported workspace records, not a disk/database backup. It may contain private message
 text. Attachment bytes, vault credentials, channel connections, trigger tokens, approvals, queued
-jobs, sessions and live integrations are never restored. The audit-only format cannot be restored.
+jobs, sessions and live integrations are never restored. The audit-only format cannot be restored. Exported approval statuses are historical: `approvalEvidence.checkedAt` marks the exported rows' read-only effective/actionable snapshot. No exported approval is reactivated or restored.
 The full export does not contain agent instructions or tool grants from existing seats.
 Neither full nor audit JSON contains structured eval tasks, suites, results or suite-run history
 (including recorded coverage and CI gate policy/verdict). Generic historical run and step text may
