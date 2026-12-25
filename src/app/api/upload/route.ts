@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { authorizeWorkspace } from "@/lib/workspace-access";
+import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
 
 export const dynamic = "force-dynamic";
@@ -24,6 +25,8 @@ export async function POST(request: NextRequest) {
   const access = await authorizeWorkspace("write");
   if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
   const { workspaceId } = access;
+  const expected = checkExpectedWorkspace(request.headers.get(WORKSPACE_CONTEXT_HEADER), workspaceId, process.env.REQUIRE_SIGNIN === "1");
+  if (!expected.ok) return NextResponse.json({ code: expected.code, error: expected.error }, { status: expected.status });
   if (!allowWrite(writeBuckets, workspaceId, { burst: 10, perMinute: 60 }).ok) return NextResponse.json({ error: "That is a lot of uploads at once — try again shortly." }, { status: 429 });
 
   const form = await request.formData().catch(() => null);
