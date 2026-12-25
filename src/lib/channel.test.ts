@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  budgetStopRow, channelSubject, denialBreaker, hermeticPeers, mayFoundOrg, mayStaffOrg, noReportStopRow, requestedOrgName, resolveLead, summarisePost, summonCeiling, type Verdict,
+  briefConsultQuestion, budgetStopRow, channelSubject, denialBreaker, hermeticPeers, mayFoundOrg, mayStaffOrg, noReportStopRow, requestedOrgName, resolveLead, summarisePost, summonCeiling, type Verdict,
 } from "./channel.ts";
 
 /** A refusal must be a refusal before anyone reads its reason. */
@@ -149,4 +149,18 @@ test("the denial breaker trips on a run of refusals or on a hostile window", () 
 test("summon ceiling: a seat configured for zero turns answers alone", () => {
   assert.equal(summonCeiling({ envMax: 2, seatMaxTurns: 0 }), 0, "0 is an instruction, not an absent value");
   assert.equal(summonCeiling({ envMax: 2, seatMaxTurns: 1 }), 0, "one turn leaves no room for a summon");
+});
+
+test("a brief with no successful summons routes the original question again", () => {
+  assert.equal(briefConsultQuestion("Original brief", []), "Original brief");
+});
+
+test("follow-up routing uses genuine gathered answers, not failed or unasked seats", () => {
+  const text = briefConsultQuestion("Original brief", [
+    { peer: { name: "Researcher" }, answer: "First answer" },
+    { peer: { name: "Analyst" }, answer: "x".repeat(605) },
+  ]);
+  assert.match(text, /^Original brief\n\nAlready gathered from Researcher and Analyst: x{600}\n/);
+  assert.doesNotMatch(text, /x{601}|First answer/);
+  assert.match(text, /Consult again only if another seat's judgement is genuinely still missing\.$/);
 });
