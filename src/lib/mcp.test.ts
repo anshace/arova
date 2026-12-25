@@ -62,6 +62,7 @@ test("arguments are redacted for audit: keys that look secret keep only their sh
   const shown = redactArguments({ city: "Oslo", api_key: "sk-live-xyz", password: "hunter2", token: "tok_123", page: 2 });
   assert.deepEqual(shown, { city: "Oslo", api_key: "[redacted]", password: "[redacted]", token: "[redacted]", page: 2 });
 });
+import { PROVIDER_RESPONSE_MAX_BYTES } from "./provider-response.ts";
 import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, parseMcpSseResponse } from "./mcp.ts";
 
 test("the SSE transport selects only a matching response, including multi-line data", () => {
@@ -175,4 +176,67 @@ test("HTTP MCP calls accept only the current reply and refuse application errors
   phase = "malformed";
   await assert.rejects(run(), /malformed result/);
   assert.equal(calls, 5);
+});
+
+test("MCP bounds actual response bytes including streams with missing or inaccurate length", async t => {
+  let phase: "json" | "sse" | "declared" = "json";
+  let cancelled = 0;
+  let calls = 0;
+  const encoder = new TextEncoder();
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(url, fixtureEndpoint.url);
+    calls++;
+    const request = JSON.parse(String(options.body));
+    const valid = JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: "observed" }] } });
+    const isSse = phase === "sse";
+    const prefix = encoder.encode(isSse ? "data: " + valid + "\n\n" : valid);
+    const chunks = [prefix, encoder.encode(" ".repeat(PROVIDER_RESPONSE_MAX_BYTES)), encoder.encode("more"), encoder.encode("tail")];
+    let i = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (i === chunks.length) controller.close();
+        else controller.enqueue(chunks[i++]);
+      },
+      cancel() { cancelled++; },
+    });
+    const headers: Record<string, string> = { "content-type": isSse ? "text/event-stream" : "application/json" };
+    if (phase === "json") headers["content-length"] = String(prefix.byteLength);
+    if (phase === "declared") headers["content-length"] = String(PROVIDER_RESPONSE_MAX_BYTES + 1);
+    return new Response(body, { headers });
+  });
+  const run = () => mcpCallTool(fixtureEndpoint, "fixture", {}, undefined);
+  await assert.rejects(run(), /1 MiB byte limit/);
+  phase = "sse";
+  await assert.rejects(run(), /1 MiB byte limit/);
+  phase = "declared";
+  await assert.rejects(run(), /1 MiB byte limit/);
+  assert.equal(calls, 3);
+  assert.equal(cancelled, 3);
+});
+
+test("MCP accepts a complete body at the byte cap and preserves UTF-8 across chunks", async t => {
+  let phase: "cap" | "unicode" = "cap";
+  const encoder = new TextEncoder();
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(url, fixtureEndpoint.url);
+    const request = JSON.parse(String(options.body));
+    const envelope = (text: string) => JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text }] } });
+    if (phase === "cap") {
+      const exact = envelope("").length;
+      return new Response(envelope("x".repeat(PROVIDER_RESPONSE_MAX_BYTES - exact)), { headers: { "content-type": "application/json", "content-length": String(PROVIDER_RESPONSE_MAX_BYTES) } });
+    }
+    const bytes = encoder.encode(envelope("温度 🌡️"));
+    const chunks = [...bytes].map(byte => Uint8Array.of(byte));
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        chunks.forEach(chunk => controller.enqueue(chunk));
+        controller.close();
+      },
+    }), { headers: { "content-type": "application/json" } });
+  });
+  const run = () => mcpCallTool(fixtureEndpoint, "fixture", {}, undefined);
+  const exact = await run();
+  assert.ok(exact.length > PROVIDER_RESPONSE_MAX_BYTES - 128);
+  phase = "unicode";
+  assert.equal(await run(), "温度 🌡️");
 });
