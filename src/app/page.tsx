@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Bot, CalendarDays, Check, CircleHelp, Compass, Copy,
   Globe2, LayoutDashboard, Menu, Network, Pause, Play, Plus, RotateCcw, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Sun,
@@ -16,6 +16,7 @@ import { describeHistoricalEvalRun, type EvalSummary } from "@/lib/evals";
 import { suiteCallCeilingWarning } from "@/lib/suite";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
 import { ScheduleBuilder } from "./ScheduleBuilder";
+import { ComposerAction } from "./ComposerAction";
 import { RoutinePreflight } from "./RoutinePreflight";
 import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
@@ -255,6 +256,7 @@ export default function Workbench() {
     ? addressFor("team", channelId)
     : !pane ? addressFor("agent", activeSeatId) : null;
   const activeDraft = readComposerDraft(draftSession, draftAddress);
+  const composerActionKey = draftAddress ? `${draftAddress.generation}:${draftAddress.key}` : "unbound";
   const { text: draft, files: pendingFiles, branching } = activeDraft;
   const branchAttachmentsBlocked = branchBlocksAttachments(activeDraft);
   const updateDraftAt = (address: DraftAddress | null, update: (current: ComposerDraft) => ComposerDraft) =>
@@ -781,6 +783,15 @@ export default function Workbench() {
   const stop = () => {
     const request = turnRequest.current;
     if (activeTurn && request?.origin === activeTurn.origin && !request.invalidated) request.controller.abort();
+  };
+  const stopFromEntry = (event: MouseEvent<HTMLButtonElement>) => {
+    const request = turnRequest.current;
+    // A focused inline Stop disappears when the live entry settles. Hand its focus to the
+    // matching composer Stop; the stable action then returns it to the original composer.
+    if (activeTurn && request?.origin === activeTurn.origin && !request.invalidated && event.currentTarget.ownerDocument.activeElement === event.currentTarget) {
+      sheetRef.current?.querySelector<HTMLButtonElement>(".composer .stop-btn")?.focus({ preventScroll: true });
+    }
+    stop();
   };
 
   /** One page of older history, merged into the stored rows by id. The board only claims "there is
@@ -1580,7 +1591,7 @@ export default function Workbench() {
                     <span className="tag">{consulting ? `asking ${consulting.to}` : live.answer || live.reasoning ? "writing the report" : "thinking"}</span>
                     <span className="entry-tools">
                       {run && <button className="ghost" type="button" onClick={() => setDialog(run)}><Gauge size={13} />Run steps</button>}
-                      <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
+                      <button className="stop-btn" type="button" onClick={stopFromEntry} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
                     </span>
                   </div>
                   {consulting && <div className="consult"><div className="consult-head"><ArrowDownLeft size={13} /><span><b>{consulting.from}</b> is asking <b>{consulting.to}</b></span></div><p className="consult-q">{consulting.question}</p></div>}
@@ -1711,7 +1722,7 @@ export default function Workbench() {
             <span className="entry-face"><FaceIcon agent={agent} /></span>
             <div className="entry-main">
               <div className="entry-head"><strong>{agent.name}</strong><time>{toolState ? `using ${toolState.name}` : live.answer ? "answering" : live.reasoning ? "reasoning" : consulting ? "consulting" : "waiting"}</time>
-                <span className="entry-tools"><button className="stop-btn" type="button" onClick={stop} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button></span>
+                <span className="entry-tools"><button className="stop-btn" type="button" onClick={stopFromEntry} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button></span>
               </div>
               <ReasoningFold text={stream} model={answering?.model} streaming />
               {toolState && <div className="consult"><div className="consult-head"><WandSparkles size={13} /><span><b>{toolState.name}</b> · {toolState.status}</span></div>{toolState.detail && <p className="consult-q">{toolState.detail}</p>}</div>}
@@ -2243,14 +2254,13 @@ export default function Workbench() {
             <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`} aria-describedby={branching ? "branch-attachments-hint" : undefined}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
-            {activeTurn
-              ? <button className="stop-btn" type="button" onClick={stop} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button>
-              : <>
+            {!activeTurn && <>
                 <button className="icon-btn" type="button" title={branching ? "Re-asks cannot include attachments. Choose Send as new message." : "Attach files (images for a vision model, text for the prompt)"} disabled={busy || !!branching} onClick={() => document.getElementById("composer-files-input")?.click()}><Plus size={15} /></button>
                 <button className="icon-btn" type="button" title="Dictate — the transcript lands in the draft box for review" disabled={busy} onClick={() => void toggleDictation()}>{dictating ? <Square size={15} fill="currentColor" /> : <Mic size={15} />}</button>
                 <input id="composer-files-input" type="file" multiple hidden disabled={!!branching} accept="image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/csv,application/xml" onChange={e => { void pickFiles(e.target.files); e.target.value = ""; }} />
-                <button className="send" type="submit" disabled={busy || branchAttachmentsBlocked || !draft.trim() || agent.status !== "ACTIVE"} aria-label="Send message"><ArrowRight size={17} /></button>
               </>}
+            <ComposerAction key={composerActionKey} running={!!activeTurn} disabled={busy || branchAttachmentsBlocked || !draft.trim() || agent.status !== "ACTIVE"}
+              sendLabel="Send message" stopLabel="Stop this reply" stopTitle="Stop this reply; what has already arrived is kept" onStop={stop} />
           </div>
           <div className="composer-bar">
             <span className="fact">{answering ? <><b>{answering.label}</b><s>{answering.model}</s></> : <>no model key · local replies</>}</span>
@@ -2273,9 +2283,8 @@ export default function Workbench() {
               aria-label={`Brief ${briefLead.name}`} aria-describedby={briefReadiness.ready ? undefined : "brief-readiness-hint"}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
-            {activeTurn
-              ? <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
-              : <button className="send" type="submit" disabled={!draft.trim() || busy || !briefReadiness.ready} aria-label="Brief the organisation"><ArrowRight size={17} /></button>}
+            <ComposerAction key={composerActionKey} running={!!activeTurn} disabled={!draft.trim() || busy || !briefReadiness.ready}
+              sendLabel="Brief the organisation" stopLabel="Stop the brief" stopTitle="Stop the brief; every post that has already landed is kept" onStop={stop} />
           </div>
           <div className="composer-bar">
             <span className="fact">{briefReadiness.ready ? <><b>{briefReadiness.profile.label}</b><s>{briefReadiness.profile.model}</s></> : <>draft only · brief unavailable</>}</span>
