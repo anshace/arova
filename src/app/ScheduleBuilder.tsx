@@ -1,8 +1,9 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, type KeyboardEvent } from "react";
 import { CalendarClock } from "lucide-react";
 import { describeSchedule, nextRunAt, parseSchedule } from "@/lib/scheduler";
+import { radioNavigationIndex } from "@/lib/radio-navigation";
 
 /**
  * A schedule picker that can only produce labels the scheduler understands. It is fully controlled by the
@@ -50,6 +51,15 @@ const MODES: { id: Mode; label: string }[] = [
 export function ScheduleBuilder({ value, onChange, timezone }: { value: string; onChange: (label: string) => void; timezone: string }) {
   const p = useMemo(() => read(value), [value]);
   const set = (patch: Partial<typeof p>) => onChange(write({ ...p, ...patch }));
+  const selectMode = (mode: Mode) => set(mode === p.mode ? {} : { mode, every: mode === "minutes" ? 30 : mode === "hours" ? 6 : p.every });
+  const onModeKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
+    const next = radioNavigationIndex(event.key, index, MODES.length);
+    if (next === null) return;
+    event.preventDefault();
+    selectMode(MODES[next].id);
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+  };
   const timed = p.mode === "daily" || p.mode === "weekdays" || p.mode === "weekly";
   const upcoming = useMemo(() => {
     const first = nextRunAt(value, timezone, new Date());
@@ -62,7 +72,8 @@ export function ScheduleBuilder({ value, onChange, timezone }: { value: string; 
 
   return <div className="sched-builder">
     <div className="sched-modes" role="radiogroup" aria-label="How often">
-      {MODES.map(m => <button type="button" key={m.id} role="radio" aria-checked={p.mode === m.id} className={p.mode === m.id ? "on" : ""} onClick={() => set({ mode: m.id, every: m.id === "minutes" ? 30 : m.id === "hours" ? 6 : p.every })}>{m.label}</button>)}
+      {MODES.map((m, index) => <button type="button" key={m.id} role="radio" aria-checked={p.mode === m.id} tabIndex={p.mode === m.id ? 0 : -1}
+        className={p.mode === m.id ? "on" : ""} onClick={() => selectMode(m.id)} onKeyDown={event => onModeKey(event, index)}>{m.label}</button>)}
     </div>
     <div className="sched-row">
       {p.mode === "weekly" && <label className="sched-field"><span>On</span>

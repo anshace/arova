@@ -836,8 +836,8 @@ button.row:hover, .row:hover { background: rgb(var(--azure-rgb) / .045); }
 
 /* ── schedule builder ─────────────────────────────────────────────────── */
 .sched-builder { display: grid; gap: 10px; }
-.sched-modes { display: flex; gap: 4px; padding: 4px; border-radius: 8px; background: rgba(5, 6, 10, .6); border: 1px solid var(--rule); }
-.sched-modes button { flex: 1; padding: 6px 4px; border-radius: 9px; font-size: 12px; font-weight: 600; color: var(--ink-2); transition: background var(--dur), color var(--dur); }
+.sched-modes { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: 8px; background: rgba(5, 6, 10, .6); border: 1px solid var(--rule); }
+.sched-modes button { flex: 1 1 64px; min-width: 0; min-height: 36px; overflow-wrap: anywhere; padding: 6px 4px; border-radius: 9px; font-size: 12px; font-weight: 600; color: var(--ink-2); transition: background var(--dur), color var(--dur); }
 .sched-modes button:hover { color: var(--ink); }
 .sched-modes button.on { background: var(--grad); color: var(--on-azure); box-shadow: 0 6px 16px -6px rgb(var(--indigo-rgb) / .8); }
 .sched-row { display: flex; gap: 10px; flex-wrap: wrap; }
