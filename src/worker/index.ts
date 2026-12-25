@@ -18,7 +18,7 @@ import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
-import { EVAL_GATE_DEFAULT_PASS } from "@/lib/eval-gate-config";
+import { collectEvalDigestEvidence, EVAL_DIGEST_HISTORY_LIMIT } from "@/lib/eval-digest";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
 import { slackApiBase } from "@/lib/channels/slack";
@@ -314,25 +314,10 @@ async function execute(job: JobRow) {
       const [{ pendingCount }] = await db.select({ pendingCount: sql<number>`count(*)::int` }).from(jobs)
         .where(and(eq(jobs.workspaceId, job.workspaceId), inArray(jobs.status, ["QUEUED", "RETRYING"])));
       const [beat] = await db.select({ lastSeenAt: workerHeartbeats.lastSeenAt }).from(workerHeartbeats).orderBy(desc(workerHeartbeats.lastSeenAt)).limit(1);
-      // Spec 54 — eval drift: the latest scored run per suite, compared with the one before it.
-      const history = await db.select().from(suiteRuns).where(eq(suiteRuns.workspaceId, job.workspaceId)).orderBy(desc(suiteRuns.startedAt)).limit(60);
-      const bySuite = new Map<string, { passRate: number | null; previous: number | null }>();
-      for (const h of history) {
-        const scored = h.passed + h.failed;
-        const entry = bySuite.get(h.suiteId) ?? { passRate: null, previous: null };
-        const rate = scored ? h.passed / scored : null;
-        if (entry.passRate === null) entry.passRate = rate;
-        else if (entry.previous === null) entry.previous = rate;
-        bySuite.set(h.suiteId, entry);
-      }
+      // Spec 54 — keep the most recent observed suite run, even when it has no scored evidence.
+      const history = await db.select().from(suiteRuns).where(eq(suiteRuns.workspaceId, job.workspaceId)).orderBy(desc(suiteRuns.startedAt)).limit(EVAL_DIGEST_HISTORY_LIMIT);
       const suiteNames = new Map((await db.select({ id: evalSuites.id, name: evalSuites.name }).from(evalSuites).where(eq(evalSuites.workspaceId, job.workspaceId))).map(s => [s.id, s.name]));
-      const gate = Number(process.env.EVAL_GATE_MIN_PASS) || EVAL_GATE_DEFAULT_PASS;
-      const evalDrift = [...bySuite.entries()].flatMap(([suiteId, e]) => {
-        if (e.passRate === null) return [];
-        const dropped = e.previous !== null && e.passRate < e.previous;
-        if (e.passRate >= gate && !dropped) return [];
-        return [{ suite: suiteNames.get(suiteId) ?? suiteId.slice(0, 8), passRate: e.passRate, previous: e.previous }];
-      });
+      const evalEvidence = collectEvalDigestEvidence(history, suiteNames, process.env.EVAL_GATE_MIN_PASS);
       const [approvalCount] = await db.select({ count: sql<number>`count(*)::int` }).from(approvals)
         .where(realActionableApprovalAt(job.workspaceId));
       const facts = {
@@ -344,7 +329,7 @@ async function execute(job: JobRow) {
         ],
         deadLettered: deadLettered.map(j => ({ kind: j.kind, lastError: j.lastError })),
         queue: { workerLive: !workerIsStale(beat?.lastSeenAt ?? null, new Date()), pending: Number(pendingCount) },
-        evalDrift,
+        evalEvidence,
         sinceLabel: digest.lastSentAt ? digest.lastSentAt.toISOString().slice(0, 10) : null,
       };
       const text = renderDigest(ws?.name ?? "workspace", facts, new Date());
