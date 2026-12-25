@@ -11,6 +11,9 @@ on:
       - "scripts/fixtures/legacy-dialog-smoke.mjs"
       - "src/app/*.tsx"
       - "src/app/globals.css"
+      - "package.json"
+      - "package-lock.json"
+      - "bun.lock"
       - "src/lib/composer-*.ts"
       - "src/lib/dialog-focus.ts"
       - "src/lib/approval-state.ts"
@@ -35,18 +38,78 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          fetch-depth: 2
+      - name: Detect browser-relevant changes
+        id: scope
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          root_manifests = {"package.json", "package-lock.json", "bun.lock"}
+          direct = {"next", "react", "react-dom", "react-is", "scheduler", "lucide-react", "tailwindcss", "postcss", "lightningcss", "@types/react", "@types/react-dom"}
+          frontend = lambda name: name in direct or name.startswith(("@tailwindcss/", "@next/", "lightningcss-"))
+          base = os.environ.get("PR_BASE", "")
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True)
+
+          def app_config(doc):
+              return {
+                  (group, name): v
+                  for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides")
+                  for name, v in json.loads(doc).get(group, {}).items() if frontend(name)
+              }
+
+          def npm_entries(doc):
+              return {
+                  path: entry for path, entry in json.loads(doc)["packages"].items()
+                  if path and frontend(path.rsplit("node_modules/", 1)[-1])
+              }
+
+          def bun_entries(doc):
+              found = {}
+              for line in doc.splitlines():
+                  match = re.match(r'^    "([^"]+)": \["((?:@[^/"]+/)?[^@"]+)@[^"]+"', line)
+                  if match and frontend(match[2]):
+                      found[match[1]] = line
+              if "react" not in found:
+                  raise ValueError("Bun lock package entries not recognized")
+              return found
+
+          run = True
+          if re.fullmatch(r"[0-9a-f]{40}", base):
+              try:
+                  changed = set(git("diff", "--name-only", "-z", base, "HEAD").split("\0")) - {""}
+                  if changed and changed <= root_manifests:
+                      checks = {"package.json": app_config, "package-lock.json": npm_entries, "bun.lock": bun_entries}
+                      run = any(checks[p](git("show", f"{base}:{p}")) != checks[p](Path(p).read_text()) for p in changed)
+              except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                  # When the merge base or lock format is unclear, prefer to run the smoke.
+                  run = True
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              print(f"run={str(run).lower()}", file=stream)
+          print("Run browser smoke" if run else "Skip browser smoke: no frontend dependency changes")
+          PY
+      - if: steps.scope.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
           package-manager-cache: false
       - name: Install app and separately locked browser test tooling
+        if: steps.scope.outputs.run == 'true'
         run: |
           npm ci --no-audit --no-fund
           npm --prefix scripts/browser-smoke ci --ignore-scripts --no-audit --no-fund
           npm --prefix scripts/browser-smoke run install-chromium -- --with-deps
       - name: Build fixture Workbench
+        if: steps.scope.outputs.run == 'true'
         env:
           DATABASE_URL: "postgresql://fixture:fixture@127.0.0.1:1/browser_fixture_never_connected"
         run: npm run build
       - name: Exercise built Workbench with synthetic API responses
+        if: steps.scope.outputs.run == 'true'
         run: npm --prefix scripts/browser-smoke test
