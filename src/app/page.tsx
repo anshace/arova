@@ -400,6 +400,7 @@ export default function Workbench() {
   const panelToggleRef = useRef<HTMLButtonElement>(null);
   const panelCloseRef = useRef<HTMLButtonElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
+  const createdAgentFocus = useRef<string | null>(null);
   const previouslyVisibleDrawer = useRef(false);
   const modalOpen = !!(dialog || settingsFor || askDelete);
   const drawerOpener = useRef<HTMLElement | null>(null);
@@ -437,6 +438,12 @@ export default function Workbench() {
       sheetRef.current?.focus({ preventScroll: true });
     }
   }, [activity, drawerVisible, modalOpen, rail]);
+  // Closing a successful creation should focus the newly opened conversation, not a vanished CTA.
+  useEffect(() => {
+    if (!createdAgentFocus.current || dialog || pane !== null || agentId !== createdAgentFocus.current || !data?.agents.some(a => a.id === agentId)) return;
+    createdAgentFocus.current = null;
+    sheetRef.current?.focus({ preventScroll: true });
+  }, [agentId, data, dialog, pane]);
   useEffect(() => {
     if (!searchFocusPending.current || !panelVisible || pane !== null || !searchRef.current) return;
     searchFocusPending.current = false;
@@ -2208,16 +2215,28 @@ export default function Workbench() {
 
     {activity && <div className="scrim-rail only-narrow" onClick={() => setActivity(false)} />}
 
-    {dialog && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
-      {dialog === "agent" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createAgent", agentForm, `${agentForm.name || "Your agent"} is ready`); if (r) { setDialog(null); openSeat(r.agentId); setAgentForm({ name: "", role: "", instructions: "", provider: "auto" }); } }}>
-        <div className="dialog-top"><span className="mark"><Sparkles size={14} /></span><h2>New agent</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="an">Name</label><input id="an" required maxLength={40} placeholder="Nova" value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} /></div>
+    {dialog === "agent" && <AccessibleDialog labelledBy="create-agent-title" onDismiss={() => setDialog(null)}>
+      <form aria-busy={busy || undefined} onSubmit={async e => {
+        e.preventDefault();
+        if (busy) return;
+        const r = await act("createAgent", agentForm, `${agentForm.name || "Your agent"} is ready`);
+        if (r) {
+          createdAgentFocus.current = r.agentId;
+          setDialog(null);
+          openSeat(r.agentId);
+          setAgentForm({ name: "", role: "", instructions: "", provider: "auto" });
+        }
+      }}>
+        <div className="dialog-top"><span className="mark"><Sparkles size={14} /></span><h2 id="create-agent-title">New agent</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
+        <div className="field"><label htmlFor="an">Name</label><input id="an" required data-dialog-initial-focus maxLength={40} placeholder="Nova" value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="ar">What do they do?</label><input id="ar" required maxLength={80} placeholder="Research analyst" value={agentForm.role} onChange={e => setAgentForm({ ...agentForm, role: e.target.value })} /></div>
         <div className="field"><label htmlFor="ai">Instructions</label><textarea id="ai" rows={4} placeholder="How should they help?" value={agentForm.instructions} onChange={e => setAgentForm({ ...agentForm, instructions: e.target.value })} /></div>
         <div className="field"><label htmlFor="ap">Chat model</label><select id="ap" value={agentForm.provider} onChange={e => setAgentForm({ ...agentForm, provider: e.target.value })}><option value="auto">Auto · first configured model</option>{data.profiles.map(p => <option key={p.name} value={p.name}>{p.label}{p.configured ? "" : " · no key"}</option>)}<option value="local">Local · no model</option></select></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={busy}>Create agent</button></div>
-      </form>}
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" type="submit" disabled={busy}>Create agent</button></div>
+      </form>
+    </AccessibleDialog>}
 
+    {dialog && dialog !== "agent" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
       {dialog === "routine" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createRoutine", routineForm, "Routine saved"); if (r) setDialog(null); }}>
         <div className="dialog-top"><span className="mark" ><CalendarDays size={14} /></span><h2>New routine</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="field"><label htmlFor="rn">Name</label><input id="rn" required placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
