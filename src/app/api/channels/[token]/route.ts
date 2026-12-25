@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createHash } from "node:crypto";
+import { CHANNEL_OCCURRENCE_PREFIX, channelOccurrenceKeys, channelReceipt } from "@/lib/channels/channel-occurrence";
 import { and, eq, isNull, lt, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { agents, channelDeliveries, channels, events, messages, runs, teams } from "@/db/schema";
+import { agents, channelDeliveries, channels, events, messages, teams } from "@/db/schema";
 import { resolveLead } from "@/lib/channel";
 import { runBrief } from "@/lib/brief-runner";
 import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
@@ -44,13 +44,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
   // A sender retrying after a timeout gets the run already on record, even once the cooldown has
   // passed. The key is explicit when the sender supplies one; otherwise it is the token and body.
-  const idempotencyKey = (request.headers.get("idempotency-key") ?? `channel:${createHash("sha256").update(token + "\n" + input.data).digest("hex")}`).slice(0, 200);
-  const [existing] = await db.select().from(runs).where(and(eq(runs.workspaceId, channel.workspaceId), eq(runs.idempotencyKey, idempotencyKey))).limit(1);
-  if (existing) {
+  const supplied = request.headers.get("idempotency-key");
+  if (supplied?.startsWith(CHANNEL_OCCURRENCE_PREFIX)) return NextResponse.json({ error: "That occurrence key is reserved." }, { status: 400 });
+  const keys = channelOccurrenceKeys(channel.workspaceId, channel.id, token, input.data, supplied);
+  const idempotencyKey = keys.scoped;
+  const unconfirmed = () => NextResponse.json({ error: "This occurrence cannot be confirmed for this connection. Inspect its history; no brief was replayed." }, { status: 409 });
+  const prior = await channelReceipt(db, channel.workspaceId, channel.id, keys);
+  if (prior.kind === "unconfirmed") return unconfirmed();
+  if (prior.kind === "recorded") {
+    const { status, runId, summary } = prior.receipt;
     return NextResponse.json({
-      ok: existing.status === "COMPLETED", org: null, lead: null, runId: existing.id, status: existing.status,
-      summary: existing.summary, deduplicated: true, channel: "This request already ran; the answer below is the stored outcome.",
-    }, { status: existing.status === "COMPLETED" ? 200 : 502 });
+      ok: status === "COMPLETED", org: null, lead: null, runId, status,
+      summary, deduplicated: true, channel: "This request already ran; the answer below is the stored outcome.",
+    }, { status: status === "COMPLETED" ? 200 : 502 });
   }
 
   // Claim the cooldown atomically: two arrivals that pass the cheap check together cannot both run.
@@ -71,10 +77,11 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   await db.insert(events).values({ workspaceId: channel.workspaceId, agentId: lead.id, type: "channel.received", detail: `${channel.name} → ${team.name}: ${input.data.slice(0, 120)}` });
 
   const outcome = await runBrief(channel.workspaceId, team, lead, input.data, () => {}, () => false, "trigger", undefined, idempotencyKey);
+  if (!outcome.runId) return unconfirmed();
   // Measure the cooldown from the end of the work, not the start: a brief with summons can take a minute.
   await db.update(channels).set({ lastInboundAt: new Date() }).where(eq(channels.id, channel.id));
   await db.insert(channelDeliveries).values({
-    workspaceId: channel.workspaceId, channelId: channel.id, direction: "in", event: "inbound",
+    workspaceId: channel.workspaceId, channelId: channel.id, direction: "in", event: "inbound.v2",
     status: outcome.status, detail: outcome.summary.slice(0, 500), runId: outcome.runId,
   });
 

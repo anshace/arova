@@ -1,20 +1,29 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { getTableName, type Table } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { getTableName, type SQLWrapper, type Table } from "drizzle-orm";
 
 const MAX_BYTES = 1024 * 1024;
 const fixture = { reads: [] as string[], writes: 0, exists: true, outboundOnly: false };
 const db = {
   select() { return { from(table: Table) {
     const name = getTableName(table);
-    return { where() { return { async limit() {
+    return { where(predicate: SQLWrapper) { return { async limit() {
       fixture.reads.push(name);
       if (!fixture.exists) return [];
       if (name === "triggers") return [{ id: "fixture-trigger", enabled: true, workspaceId: "fixture-workspace", teamId: "fixture-team", lastFiredAt: new Date() }];
       if (name === "agent_inboxes") return [{ id: "fixture-inbox", enabled: true, workspaceId: "fixture-workspace", agentId: "fixture-agent", allowedSenders: ["allowed@example.invalid"] }];
       if (name === "channels") return [{ id: "fixture-channel", enabled: true, workspaceId: "fixture-workspace", teamId: fixture.outboundOnly ? null : "fixture-team" }];
-      if (name === "runs") return [{ id: "fixture-run", status: "COMPLETED", summary: "fixture outcome" }];
+      if (name === "runs") {
+        const params = new PgDialect().sqlToQuery(predicate.getSQL()).params;
+        return [{ id: "fixture-run", key: params[1] }];
+      }
+      if (name === "channel_deliveries") {
+        const params = new PgDialect().sqlToQuery(predicate.getSQL()).params;
+        assert.deepEqual(params, ["fixture-workspace", "fixture-channel", "fixture-run", "inbound.v2", "in"]);
+        return [{ status: "COMPLETED", summary: "fixture outcome" }];
+      }
       throw new Error("unexpected fixture read");
     } }; } };
   } }; },
@@ -153,7 +162,7 @@ test("admitted JSON and form text retain existing cooldown, sender, deduplicatio
     const result = await response.json();
     assert.equal(result.runId, "fixture-run");
     assert.equal(result.deduplicated, true);
-    assert.deepEqual(fixture.reads, ["channels", "runs"]);
+    assert.deepEqual(fixture.reads, ["channels", "runs", "channel_deliveries"]);
   }
   fixture.reads.length = 0;
   assert.equal((await channel.POST(json("/api/channels/synthetic-token", { text: "x".repeat(4001) }), params)).status, 400);
