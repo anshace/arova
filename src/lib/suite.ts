@@ -37,3 +37,12 @@ export async function runSuiteTasks<T>(tasks: readonly T[], callCeiling: number,
   }
   return { counts, status: "COMPLETE", ran };
 }
+
+/** A scored task necessarily spends one call. This is only a necessary coverage prerequisite. */
+export function suiteCallCeilingWarning(taskCount: number, callCeiling: number): string | null {
+  const tasks = Math.max(0, Math.floor(taskCount));
+  const ceiling = Math.max(0, Math.floor(callCeiling));
+  if (tasks > 50) return "Choose at most 50 tasks per suite, or split the selection into smaller suites.";
+  if (tasks <= ceiling) return null;
+  return `Full scored coverage cannot fit: ${tasks} tasks and a ${ceiling}-call ceiling. Raise the ceiling to at least ${tasks} or select fewer tasks for strict CI coverage.`;
+}

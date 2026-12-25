@@ -112,3 +112,16 @@ test("actual CLI checks enrollment without printing configured addresses or bloc
     }
   }
 });
+
+test("actual Doctor CLI reports invalid eval threshold without echoing it or running evals", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", EVAL_GATE_MIN_PASS: "PRIVATE_EVAL_SETTING" };
+  const result = run(env);
+  assert.equal(result.status, 0);
+  const row = reportOf(result).checks.find(c => c.id === "eval-gate");
+  assert.equal(row?.state, "incomplete");
+  assert.equal(row?.blocker, false);
+  assert.doesNotMatch(result.stdout, /PRIVATE_EVAL_SETTING|fixture\.invalid/);
+  const valid = run({ ...env, EVAL_GATE_MIN_PASS: "0" });
+  assert.equal(valid.status, 0);
+  assert.equal(reportOf(valid).checks.find(c => c.id === "eval-gate")?.state, "configured-unverified");
+});

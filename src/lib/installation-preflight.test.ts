@@ -102,3 +102,22 @@ test("operator allowlist diagnostics reveal only counts and distinguish delibera
     assert.doesNotMatch(JSON.stringify(report), /private\.invalid|PRIVATE_TOKEN/i);
   }
 });
+
+test("eval gate Doctor check shares threshold validity without attempting an eval or blocking installation", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db" };
+  for (const value of [undefined, " ", "0", "0.9", "1"]) {
+    const row = installationPreflight({ ...env, EVAL_GATE_MIN_PASS: value }).checks.find(c => c.id === "eval-gate");
+    assert.equal(row?.state, "configured-unverified");
+    assert.equal(row?.blocker, false);
+    assert.match(row?.nextCheck ?? "", /cannot verify suite coverage/);
+  }
+  for (const value of ["-1", "1.1", "PRIVATE_BAD_THRESHOLD"]) {
+    const report = installationPreflight({ ...env, EVAL_GATE_MIN_PASS: value });
+    const row = report.checks.find(c => c.id === "eval-gate");
+    assert.equal(row?.state, "incomplete");
+    assert.equal(row?.blocker, false);
+    assert.equal(report.blockers, 0);
+    assert.equal(report.runtimeVerified, false);
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_BAD_THRESHOLD/);
+  }
+});
