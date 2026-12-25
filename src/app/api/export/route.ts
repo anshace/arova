@@ -1,15 +1,12 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { agents, approvals, attentionItems, channels, delegations, events, externalEffects, goals, memories, messages, researchFindings, researchProjects, researchSources, routines, runs, runSteps, sandboxes, skillVersions, skills, teams, watches, workspaces } from "@/db/schema";
-import { readActor } from "@/lib/auth-sessions";
+import { agents, approvals, attentionItems, channels, delegations, events, externalEffects, goals, memories, messages, researchFindings, researchProjects, researchSources, routines, runs, runSteps, sandboxes, skillVersions, skills, teams, watches } from "@/db/schema";
+import { authorizeWorkspace } from "@/lib/workspace-access";
 import { redactTarget } from "@/lib/channels";
 
 export const dynamic = "force-dynamic";
 
-const COOKIE = "arova_workspace";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LIMIT = 5000;
 
 /**
@@ -25,13 +22,9 @@ const LIMIT = 5000;
  */
 export async function GET(request: Request) {
   const mode = new URL(request.url).searchParams.get("mode");
-  const actor = await readActor();
-  const cookie = (await cookies()).get(COOKIE)?.value;
-  const workspaceId = actor?.workspaceId ?? (cookie && UUID.test(cookie) ? cookie : null);
-  if (!workspaceId) return NextResponse.json({ error: "No workspace session." }, { status: 401 });
-
-  const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
-  if (!workspace) return NextResponse.json({ error: "Workspace not found." }, { status: 401 });
+  const access = await authorizeWorkspace("read");
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+  const { workspaceId, workspace } = access;
 
   const [agentRows, teamRows, eventRows, runRows, stepRows, approvalRows, delegationRows, memoryRows, channelRows, sandboxRows, effectRows, researchProjectRows, researchSourceRows, researchFindingRows, messageRows, routineRows, goalRows, watchRows, attentionRows, skillRows, skillVersionRows] = await Promise.all([
     db.select().from(agents).where(eq(agents.workspaceId, workspaceId)),
@@ -102,6 +95,7 @@ export async function GET(request: Request) {
   return new NextResponse(JSON.stringify(payload, null, 2), {
     headers: {
       "content-type": "application/json; charset=utf-8",
+      "cache-control": "private, no-store",
       "content-disposition": `attachment; filename="arova-${mode === "full" ? "full" : "audit"}-${new Date().toISOString().slice(0, 10)}.json"`,
     },
   });

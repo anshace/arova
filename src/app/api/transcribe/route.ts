@@ -1,7 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { cookies } from "next/headers";
-import { readActor } from "@/lib/auth-sessions";
-import { cookieName } from "@/lib/board-core";
+import { authorizeWorkspace } from "@/lib/workspace-access";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
 
 export const dynamic = "force-dynamic";
@@ -19,9 +17,9 @@ const MAX_AUDIO = 15 * 1024 * 1024;
 
 export async function POST(request: NextRequest) {
   if (!sameOrigin(request.headers.get("origin"), request.nextUrl.host)) return NextResponse.json({ error: "Cross-origin transcription is refused." }, { status: 403 });
-  const actor = await readActor();
-  const workspaceId = actor?.workspaceId ?? (await cookies()).get(cookieName)?.value;
-  if (!workspaceId) return NextResponse.json({ error: "Workspace session missing. Refresh the page." }, { status: 401 });
+  const access = await authorizeWorkspace("write");
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+  const { workspaceId } = access;
   if (!allowWrite(writeBuckets, workspaceId, { burst: 6, perMinute: 20 }).ok) return NextResponse.json({ error: "That is a lot of dictation at once — try again shortly." }, { status: 429 });
 
   const base = process.env.TRANSCRIBE_BASE_URL?.replace(/\/$/, "");

@@ -2,12 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { cookies } from "next/headers";
-import { eq } from "drizzle-orm";
-import { db } from "@/db";
-import { workspaces } from "@/db/schema";
-import { readActor } from "@/lib/auth-sessions";
-import { cookieName } from "@/lib/board-core";
+import { authorizeWorkspace } from "@/lib/workspace-access";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
 
 export const dynamic = "force-dynamic";
@@ -26,12 +21,10 @@ const VISIBLE_NAME = /^[\w .()\-]{1,120}$/;
 
 export async function POST(request: NextRequest) {
   if (!sameOrigin(request.headers.get("origin"), request.nextUrl.host)) return NextResponse.json({ error: "Cross-origin uploads are refused." }, { status: 403 });
-  const actor = await readActor();
-  const workspaceId = actor?.workspaceId ?? (await cookies()).get(cookieName)?.value;
-  if (!workspaceId) return NextResponse.json({ error: "Workspace session missing. Refresh the page." }, { status: 401 });
+  const access = await authorizeWorkspace("write");
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+  const { workspaceId } = access;
   if (!allowWrite(writeBuckets, workspaceId, { burst: 10, perMinute: 60 }).ok) return NextResponse.json({ error: "That is a lot of uploads at once — try again shortly." }, { status: 429 });
-  const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
-  if (!workspace) return NextResponse.json({ error: "Workspace not found" }, { status: 401 });
 
   const form = await request.formData().catch(() => null);
   if (!form) return NextResponse.json({ error: "The body must be multipart form data." }, { status: 400 });
@@ -56,9 +49,9 @@ export async function POST(request: NextRequest) {
 
 /** Read one stored file back, only for the workspace that uploaded it. */
 export async function GET(request: NextRequest) {
-  const actor = await readActor();
-  const workspaceId = actor?.workspaceId ?? (await cookies()).get(cookieName)?.value;
-  if (!workspaceId) return NextResponse.json({ error: "Workspace session missing." }, { status: 401 });
+  const access = await authorizeWorkspace("read");
+  if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
+  const { workspaceId } = access;
   const id = request.nextUrl.searchParams.get("id") ?? "";
   if (!/^[0-9a-f-]{36}$/.test(id)) return NextResponse.json({ error: "Bad id." }, { status: 400 });
   const name = request.nextUrl.searchParams.get("name") ?? "";
@@ -68,7 +61,7 @@ export async function GET(request: NextRequest) {
     const bytes = await readFile(path.join(process.cwd(), ".data", "attachments", workspaceId, id));
     const ext = name.split(".").pop()?.toLowerCase() ?? "";
     const mime = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", txt: "text/plain", md: "text/plain", csv: "text/csv", json: "application/json", xml: "application/xml" }[ext] ?? "application/octet-stream";
-    return new NextResponse(new Uint8Array(bytes), { headers: { "content-type": mime, "cache-control": "private, max-age=3600" } });
+    return new NextResponse(new Uint8Array(bytes), { headers: { "content-type": mime, "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
   } catch {
     return NextResponse.json({ error: "That file is not in this workspace's storage." }, { status: 404 });
   }
