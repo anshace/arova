@@ -13,7 +13,11 @@ First visit creates an empty personal workspace. You add the first agent yoursel
 
 ## Installation checklist: configured is not verified
 
-Start with a private development workspace and enable only the integrations you need. A configured flag, a saved connection, or a selected provider means the prerequisites have been entered; it does **not** prove successful authentication, a reachable endpoint, or a completed action. The following checks use the real UI or entry points. Run network/delivery checks only against accounts and test destinations you control.
+Start with a private development workspace and enable only the integrations you need.
+
+Run `npm run doctor` for a read-only local configuration inventory. It reads the process environment, `.env.local` and `.env` (in that precedence), without printing values, connecting to the database, contacting providers or starting workers. Use `npm run doctor -- --env-only` to skip local files, or run `npm run --silent doctor -- --json` for machine-readable output without npm's banner. A missing/malformed required database configuration or an impossible required-sign-in configuration returns exit 1; exit 0 only means there is no such local blocker, not that the app is production-ready.
+
+A configured flag, a saved connection, or a selected provider means the prerequisites have been entered; it does **not** prove successful authentication, a reachable endpoint, or a completed action. The following checks use the real UI or entry points. Run network/delivery checks only against accounts and test destinations you control.
 
 | Capability | Setup prerequisite | Evidence that works |
 |---|---|---|

@@ -1,0 +1,79 @@
+/**
+ * Installation readiness inventory. Pure: consumes only supplied environment values and returns
+ * static labels/check instructions. A configured prerequisite is never evidence of a live provider.
+ */
+import { loadAuthProviders } from "./auth-providers.ts";
+import { hasCredentialKey } from "./credentials.ts";
+import { apiKeyFor, loadProfiles, type Env } from "./model-gateway.ts";
+import { loadSearchProfile } from "./web-search.ts";
+import { workerEnabled } from "./worker-config.ts";
+
+export type SetupState = "not-configured" | "incomplete" | "configured-unverified" | "disabled" | "runtime-only";
+export type SetupItem = { id: string; state: SetupState; blocker: boolean; nextCheck: string };
+export type DoctorReport = {
+  kind: "arova-installation-doctor";
+  version: 1;
+  scope: "configuration-only";
+  runtimeVerified: false;
+  blockers: number;
+  checks: SetupItem[];
+};
+
+const configured = "configured-unverified" as const;
+const absent = "not-configured" as const;
+const present = (value: string | undefined): SetupState => value?.trim() ? configured : absent;
+const paired = (a: string | undefined, b: string | undefined): SetupState => a?.trim() && b?.trim() ? configured : a?.trim() || b?.trim() ? "incomplete" : absent;
+
+/** Inspect scheme only; a syntactically valid URI still does not prove connection or auth. */
+function parseUrl(value: string | undefined, protocols: readonly string[]): URL | null {
+  try {
+    const url = new URL(value ?? "");
+    return protocols.includes(url.protocol) ? url : null;
+  } catch { return null; }
+}
+
+function urlState(value: string | undefined, protocols: readonly string[]): SetupState {
+  if (!value?.trim()) return absent;
+  return parseUrl(value, protocols) ? configured : "incomplete";
+}
+
+export function installationPreflight(env: Env): DoctorReport {
+  const dbState = urlState(env.DATABASE_URL, ["postgres:", "postgresql:"]);
+  const profiles = loadProfiles(env);
+  const usableModelConfig = profiles.some(p => p.configured && apiKeyFor(p.name, env)?.trim() && p.model.trim() && parseUrl(p.base, ["https:", "http:"]));
+  const modelSelected = profiles.some(p => p.configured) || [env.PROVIDERS, env.XAI_API_KEY, env.OPENAI_API_KEY, env.XAI_BASE_URL, env.OPENAI_BASE_URL, env.XAI_MODEL, env.OPENAI_MODEL].some(value => Boolean(value?.trim()));
+  const modelState = usableModelConfig ? configured : modelSelected ? "incomplete" : absent;
+
+  const auth = loadAuthProviders(env);
+  const usableSignInConfig = auth.providers.some(p => p.clientId.trim() && p.clientSecret.trim() && parseUrl(p.issuer, ["https:"]));
+  const requiredSignIn = env.REQUIRE_SIGNIN === "1";
+  const signInState = usableSignInConfig ? configured : auth.providers.length || auth.incomplete.length || requiredSignIn ? "incomplete" : absent;
+
+  const search = loadSearchProfile(env);
+  const searchUrl = parseUrl(search.endpoint, ["https:", "http:"]);
+  const searchLocal = searchUrl ? ["localhost", "127.0.0.1", "::1"].includes(searchUrl.hostname.toLowerCase()) : false;
+  const searchUrlAllowed = Boolean(searchUrl && (!searchLocal || search.allowLocal) && (searchUrl.protocol === "https:" || searchLocal));
+  const searchState = search.configured && searchUrlAllowed ? configured : env.SEARCH_PROVIDER?.trim() || env.SEARCH_BASE_URL?.trim() || env.SEARCH_API_KEY?.trim() ? "incomplete" : absent;
+
+  const vaultState = hasCredentialKey(env.CREDENTIAL_ENCRYPTION_KEY) ? configured : env.CREDENTIAL_ENCRYPTION_KEY ? "incomplete" : absent;
+  const sandbox = (env.AROVA_SANDBOX_PROVIDER ?? "").trim().toLowerCase();
+  let transcribeState = paired(env.TRANSCRIBE_BASE_URL, env.TRANSCRIBE_API_KEY);
+  if (transcribeState === configured && !parseUrl(env.TRANSCRIBE_BASE_URL, ["https:", "http:"])) transcribeState = "incomplete";
+
+  const checks: SetupItem[] = [
+    { id: "database", state: dbState, blocker: dbState !== configured, nextCheck: "Set DATABASE_URL for a dedicated PostgreSQL database; then run db:check and verify its schema separately." },
+    { id: "model", state: modelState, blocker: false, nextCheck: "Configure a built-in or custom Chat Completions profile; verify a harmless provider-backed reply." },
+    { id: "sign-in", state: signInState, blocker: requiredSignIn && !usableSignInConfig, nextCheck: "Configure AUTH_PROVIDERS and the named OIDC client credentials/issuer; verify sign-in, membership and sign-out." },
+    { id: "vault", state: vaultState, blocker: false, nextCheck: "Use a 32-byte hexadecimal CREDENTIAL_ENCRYPTION_KEY shared by the app and delivery worker; test the intended integration." },
+    { id: "routine-clock", state: workerEnabled(env) ? configured : "disabled", blocker: false, nextCheck: "Check for a recent in-process scheduler heartbeat in Automations → 24/7." },
+    { id: "outside-clock", state: present(env.CRON_SECRET), blocker: false, nextCheck: "Configure an authenticated cron caller and check for a recent cron heartbeat." },
+    { id: "queue-worker", state: "runtime-only", blocker: false, nextCheck: "Confirm a live durable worker and a queued job reaching a terminal record." },
+    { id: "search", state: searchState, blocker: false, nextCheck: "Configure the search provider and any required key/endpoint; verify actual results and their source ledger." },
+    { id: "mcp", state: "runtime-only", blocker: false, nextCheck: "Discover an authorized seat server, then test a harmless read tool." },
+    { id: "channels", state: "runtime-only", blocker: false, nextCheck: "Inspect the delivery ledger after an explicit test to a controlled destination." },
+    { id: "sandbox", state: ["local-os", "local", "wsl", "wsl-bwrap"].includes(sandbox) ? configured : sandbox ? "incomplete" : absent, blocker: false, nextCheck: "Configure a supported sandbox and verify it with a harmless operator-run command." },
+    { id: "push", state: paired(env.PUSH_VAPID_PUBLIC_KEY, env.PUSH_VAPID_PRIVATE_KEY), blocker: false, nextCheck: "Configure both VAPID keys, enable a test subscription and observe a delivery." },
+    { id: "transcription", state: transcribeState, blocker: false, nextCheck: "Configure the transcription endpoint and API key; test a short recording." },
+  ];
+  return { kind: "arova-installation-doctor", version: 1, scope: "configuration-only", runtimeVerified: false, blockers: checks.filter(c => c.blocker).length, checks };
+}
