@@ -126,3 +126,7 @@ attachment checksum and separate recovery volume/directory. It verifies represen
 rows and attachment metadata, schema readiness and the strict attachment check without starting
 the restored app or queue worker. This is a CI rehearsal, not a backup of any installation or proof
 that your backups, encryption keys, custom roles, migration path or recovery time are sufficient.
+
+## Upload batches
+
+The upload route validates every part before creating files. Successful responses contain references only after the complete batch has been written and closed. On an ordinary write failure the route unlinks files it exclusively created for that request, including a partially written file, without touching older files. A process crash, filesystem failure, or interruption after persistence but before the client receives the response can still leave unreferenced bytes; this is not a distributed transaction or an automatic garbage collector.

@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
-import { agentInboxes, agents, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
+import { agentInboxes, agents, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { deliverToChannel, isChannelKind, newChannelToken, redactTarget, validateChannelTarget, type ChannelEvent } from "@/lib/channels";
 import { sealWebhookTarget } from "@/lib/channel-target";
@@ -21,8 +21,8 @@ import { runSandboxCommand } from "@/lib/sandbox-run";
 import { webFetch } from "@/lib/web-fetch";
 import { runLocalTool } from "@/lib/local-tools";
 import { executeEvalTask } from "@/lib/eval-runner";
-import { runSuiteTasks, suitePassRate, type SuiteStatus } from "@/lib/suite";
-import { buildSuiteRunHistoryValues } from "@/lib/suite-history";
+import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
+import { persistManualSuiteEvidence } from "@/lib/manual-suite-evidence";
 import { collectResearchSource } from "@/lib/research-store";
 import { splitReasoning } from "@/lib/markdown";
 import type { MemoryKind } from "@/lib/memory";
@@ -395,18 +395,12 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       counts = outcome.counts;
       status = outcome.status;
     }
-    const [updated] = await db.update(evalSuites).set({ ...counts, status, startedAt, finishedAt: new Date() }).where(eq(evalSuites.id, suite.id)).returning();
-    // Spec 45 — every suite run is a history row: the trend, the revision rate and the CI gate read
-    // this sequence, not the suite's latest-counts row.
-    await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, startedAt, finishedAt: new Date(), trigger: "person" }));
-    await audit(workspaceId, agent.id, "suite.ran", `${suite.name}: ${status}, ${counts.modelCalls} call(s)`);
-    result = {
-      suite: {
-        id: updated.id, name: updated.name, status: updated.status, passed: updated.passed, failed: updated.failed,
-        skipped: updated.skipped, errored: updated.errored, modelCalls: updated.modelCalls,
-        passRate: suitePassRate(updated), callCeiling: updated.callCeiling,
-      },
-    };
+    const recorded = await persistManualSuiteEvidence(db, {
+      workspaceId, suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount,
+      startedAt, finishedAt: new Date(), callCeiling: suite.callCeiling,
+    });
+    if (!recorded) throw new Error("The suite or seat is no longer available. Individual attempts may have been recorded.");
+    result = { suite: recorded };
   } else if (action === "deleteSuite") {
     const suiteId = uuid.parse(body.suiteId);
     const [suite] = await db.select().from(evalSuites).where(and(eq(evalSuites.id, suiteId), eq(evalSuites.workspaceId, workspaceId))).limit(1);
