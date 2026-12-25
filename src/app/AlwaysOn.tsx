@@ -57,7 +57,8 @@ type Guide = "vps" | "vercel" | "github" | "cron";
 export function AlwaysOn({ info, origin, routineCount, enabledCount, onPreset, onRefresh }: { info: SchedulerInfo; origin: string; routineCount: number; enabledCount: number; onPreset: (schedule: string) => void; onRefresh: () => void }) {
   const [now, setNow] = useState(() => new Date(info.now).getTime());
   const [guide, setGuide] = useState<Guide>("vps");
-  useEffect(() => { setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  // The initial render already has the server timestamp; subsequent ticks come from the client clock.
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
   const host = origin || "https://your-app.example.com";
   const head = {
     "always-on": { title: "Always on", body: "Something is ticking right now. Due routines fire on time, with nobody in the app.", tone: "ran" },
