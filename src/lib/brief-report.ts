@@ -1,4 +1,4 @@
-import { estimateTokens, readSseText } from "./model-gateway.ts";
+import { receiveCompletionStream, type CompletionStreamInput } from "./model-gateway.ts";
 
 type InterruptedReport = {
   status: "FAILED" | "CANCELLED";
@@ -6,15 +6,9 @@ type InterruptedReport = {
   reply: { content: string; kind: string; metadata: Record<string, unknown> };
 };
 
-type BriefReportInput = {
-  /** Resolves only to a successful completion response; the caller's abort reaches this request. */
-  request: () => Promise<Response>;
-  onText: (text: string) => void;
-  stopped: () => boolean;
-  inputTokens: number;
+type BriefReportInput = CompletionStreamInput & {
   metadata: Record<string, unknown>;
   partialContext: Record<string, unknown>;
-  recordUsage: (input: number, output: number, exact: boolean) => Promise<unknown>;
   persistInterrupted: (report: InterruptedReport) => Promise<unknown>;
 };
 
@@ -25,33 +19,9 @@ type BriefReportInput = {
  * there is no evidence of a started completion: do not charge a fabricated failure notice.
  */
 export async function receiveBriefReport(input: BriefReportInput): Promise<{ text: string; finish: string } | null> {
-  let text = "", finish = "", failed = false, began = false;
-  const counts: { usage: { input: number; output: number } | null } = { usage: null };
-  if (!input.stopped()) {
-    try {
-      const response = await input.request();
-      began = true;
-      const result = await readSseText(response, delta => {
-        text += delta;
-        input.onText(delta);
-      }, input.stopped, usage => { counts.usage = usage; });
-      text = result.text;
-      finish = result.finish;
-      counts.usage = result.usage;
-    } catch {
-      // Provider/network exceptions can contain request or upstream body details. Persist a
-      // bounded, truthful notice rather than the raw exception, keeping any text that did arrive.
-      failed = true;
-    }
-  }
-
-  if (began) {
-    const usage = counts.usage;
-    await input.recordUsage(usage?.input ?? input.inputTokens, usage?.output ?? estimateTokens(text), Boolean(usage));
-  }
-
-  const stopped = input.stopped();
-  if (!stopped && !failed && text.trim()) return { text, finish };
+  const { status, text, finish } = await receiveCompletionStream(input);
+  if (status === "completed") return { text, finish };
+  const stopped = status === "cancelled";
   const partial = text.trim();
   await input.persistInterrupted({
     status: stopped ? "CANCELLED" : "FAILED",

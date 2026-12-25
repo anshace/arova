@@ -323,6 +323,46 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
   return { text: answer, finish, usage };
 }
 
+export type CompletionStreamInput = {
+  /** Resolves only to a successful completion response; the caller's abort reaches this request. */
+  request: () => Promise<Response>;
+  onText: (text: string) => void;
+  stopped: () => boolean;
+  inputTokens: number;
+  recordUsage: (input: number, output: number, exact: boolean) => Promise<unknown>;
+};
+
+/**
+ * Capture the deltas and usage even when the response body fails after it began. A successful
+ * HTTP response earns exactly one usage record; a pre-response rejection or a failure notice
+ * does not. Raw provider exceptions stay out of the returned record.
+ */
+export async function receiveCompletionStream(input: CompletionStreamInput): Promise<{ status: "completed" | "failed" | "cancelled"; text: string; finish: string }> {
+  let text = "", finish = "", failed = false, began = false;
+  const counts: { usage: { input: number; output: number } | null } = { usage: null };
+  if (!input.stopped()) {
+    try {
+      const response = await input.request();
+      began = true;
+      const result = await readSseText(response, delta => {
+        text += delta;
+        input.onText(delta);
+      }, input.stopped, usage => { counts.usage = usage; });
+      text = result.text;
+      finish = result.finish;
+      counts.usage = result.usage;
+    } catch {
+      failed = true;
+    }
+  }
+  if (began) {
+    const usage = counts.usage;
+    await input.recordUsage(usage?.input ?? input.inputTokens, usage?.output ?? estimateTokens(text), Boolean(usage));
+  }
+  const status = input.stopped() ? "cancelled" : failed || !text.trim() ? "failed" : "completed";
+  return { status, text, finish };
+}
+
 /** "length" means the server stopped writing because of the output budget, which is ours,
  * not the model's. Without this the UI cannot tell a cut-off answer from a finished one. */
 export function finishReason(line: string): string {
