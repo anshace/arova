@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { scoreEval, summariseEvalResults } from "./evals.ts";
+import { describeHistoricalEvalRun, scoreEval, summariseEvalResults, summariseEvalTotals } from "./evals.ts";
 
 test("a case-insensitive contiguous fragment passes; whitespace is normalised", () => {
   assert.equal(scoreEval("The answer is   forty-two.", "FORTY-TWO").passed, true);
@@ -31,4 +31,54 @@ test("an empty suite is null, not a fabricated 100 percent", () => {
   const s = summariseEvalResults([]);
   assert.equal(s.passRate, null);
   assert.equal(s.medianMs, null);
+});
+
+test("attempt breakdown accounts for error and unclassified rows without changing scored rate", () => {
+  const records = [
+    { status: "PASS", durationMs: 101 }, { status: "FAIL", durationMs: 200 }, { status: "SKIPPED", durationMs: 0 }, { status: "ERROR", durationMs: 9999 }, { status: "UNKNOWN", durationMs: 9999 },
+  ];
+  const s = summariseEvalResults(records);
+  assert.deepEqual(s, { attempts: 5, passed: 1, failed: 1, skipped: 1, errored: 1, scored: 2, unclassified: 1, passRate: 0.5, medianMs: 151 });
+  assert.deepEqual(summariseEvalTotals({ attempts: 5, passed: 1, failed: 1, skipped: 1, errored: 1, medianMs: 150.5 }), s);
+  assert.equal(summariseEvalResults([{ status: "ERROR", durationMs: 100 }]).passRate, null);
+  assert.equal(summariseEvalResults([{ status: "ERROR", durationMs: 100 }]).medianMs, null);
+});
+
+test("workspace-level aggregate retains attempts outside the visible result window", () => {
+  const s = summariseEvalTotals({ attempts: 1000, passed: 600, failed: 200, skipped: 100, errored: 100, medianMs: 125.5 });
+  assert.equal(s.scored, 800);
+  assert.equal(s.passRate, 0.75);
+  assert.equal(s.attempts, 1000);
+  assert.equal(s.errored, 100);
+  assert.equal(s.unclassified, 0);
+  assert.equal(s.medianMs, 126);
+});
+
+test("historical run with perfect scored rate but errors, skips or stopped ceiling is incomplete", () => {
+  for (const run of [
+    { status: "COMPLETE", passed: 1, failed: 0, skipped: 0, errored: 1 },
+    { status: "COMPLETE", passed: 1, failed: 0, skipped: 1, errored: 0 },
+    { status: "STOPPED_AT_CEILING", passed: 1, failed: 0, skipped: 0, errored: 0 },
+  ]) {
+    const h = describeHistoricalEvalRun(run);
+    assert.equal(h.passRate, 1);
+    assert.equal(h.evidence, "incomplete");
+    assert.match(h.label, /incomplete/);
+    assert.equal(h.tone, "waiting");
+    assert.match(h.detail, /original task count and gate threshold not recorded/);
+  }
+});
+
+test("historical COMPLETE and zero-error row is scored-only, never a stored full gate pass", () => {
+  const h = describeHistoricalEvalRun({ status: "COMPLETE", passed: 5, failed: 0, skipped: 0, errored: 0 });
+  assert.equal(h.label, "5/5 passed");
+  assert.equal(h.evidence, "scored-only");
+  assert.equal(h.tone, "idle");
+  assert.match(h.detail, /recorded attempts only/);
+  assert.match(h.detail, /original task count and gate threshold not recorded/);
+  const none = describeHistoricalEvalRun({ status: "SKIPPED", passed: 0, failed: 0, skipped: 2, errored: 0 });
+  assert.equal(none.evidence, "unscored");
+  assert.equal(none.passRate, null);
+  assert.equal(none.label, "unscored");
+  assert.match(none.detail, /2 skipped/);
 });
