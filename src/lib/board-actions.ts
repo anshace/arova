@@ -51,7 +51,6 @@ export type ActionContext = {
   workspace: typeof workspaces.$inferSelect;
   actor: Actor | null;
   /** Parsed JSON; every field is validated field-by-field with zod, so the loose type mirrors request.json(). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   body: any;
   request: NextRequest;
 };
