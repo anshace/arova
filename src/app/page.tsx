@@ -28,6 +28,7 @@ import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, removeComposerAttachment, branchBlocksAttachments, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
 import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
+import { newTeamMemorySession, readTeamMemoryScratch, updateTeamMemoryScratch, acknowledgeMemoryDraft, acknowledgeMemoryEdit, acknowledgeMemoryProposal, type TeamMemoryScratch, type MemoryKind, type MemoryProposal } from "@/lib/team-memory-scratch";
 import { newLiveTurn, liveTurnInSession, liveTurnForConversation, updateLiveTurn, invalidateTurnRequest, sameEpoch, hasStoredPending, type LiveTurn, type TurnOrigin, type TurnRequest } from "@/lib/live-turn";
 
 const restoreAvailability = authenticatedRestoreAvailability();
@@ -374,9 +375,14 @@ export default function Workbench() {
     updateDraftAt(address, current => ({ ...current, files: [...current.files, ...files].slice(0, 4) }));
   };
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [memoryDraft, setMemoryDraft] = useState({ text: "", kind: "decision" as "note" | "decision" | "glossary" });
-  const [memoryEdit, setMemoryEdit] = useState<{ id: string; text: string } | null>(null);
-  const [proposals, setProposals] = useState<{ kind: "note" | "decision" | "glossary"; text: string }[]>([]);
+  const [memorySession, setMemorySession] = useState(() => newTeamMemorySession(draftSession));
+  if (!sameEpoch(memorySession, draftSession)) setMemorySession(newTeamMemorySession(draftSession));
+  const memoryAddress = pane === "channel" ? draftAddress : null;
+  const { draft: memoryDraft, edit: memoryEdit, proposals } = readTeamMemoryScratch(memorySession, memoryAddress);
+  const updateMemoryAt = (address: DraftAddress | null, update: (scratch: TeamMemoryScratch) => TeamMemoryScratch) =>
+    setMemorySession(session => updateTeamMemoryScratch(session, address, update));
+  const setMemoryDraft = (update: (draft: MemoryProposal) => MemoryProposal) => updateMemoryAt(memoryAddress, current => ({ ...current, draft: update(current.draft) }));
+  const setMemoryEdit = (edit: TeamMemoryScratch["edit"]) => updateMemoryAt(memoryAddress, current => ({ ...current, edit }));
   const [triggerOpen, setTriggerOpen] = useState(false);
   const [triggerLabel, setTriggerLabel] = useState("");
   /** The raw token exists exactly once — at creation (spec 40). Held here so the call line can show it until the panel closes. */
@@ -820,7 +826,7 @@ export default function Workbench() {
     if (!(await brief(content, address))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
   };
 
-  const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setMemoryOpen(false); setProposals([]); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
+  const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setMemoryOpen(false); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
 
   const channel = data?.teams.find(t => t.id === channelId) ?? null;
   const channelSeats = useMemo(() => (data && channel ? data.agents.filter(a => a.teamId === channel.id) : []), [data, channel]);
@@ -1346,20 +1352,35 @@ export default function Workbench() {
             {(memoryOpen || triggerOpen) && <span className="memory-scope mono">scoped to {channel.name}</span>}
           </div>
           {memoryOpen && <div className="memory-panel">
-            <form className="memory-add" onSubmit={async e => { e.preventDefault(); const text = memoryDraft.text.trim(); if (!text || busy) return; if (await act("saveMemory", { teamId: channel.id, text, kind: memoryDraft.kind }, "This organisation will remember it")) setMemoryDraft({ text: "", kind: memoryDraft.kind }); }}>
-              <select aria-label="Kind of memory" value={memoryDraft.kind} onChange={e => setMemoryDraft({ ...memoryDraft, kind: e.target.value as typeof memoryDraft.kind })}>
+            <form className="memory-add" onSubmit={async e => {
+              e.preventDefault();
+              const submitted = memoryDraft, address = memoryAddress;
+              const text = submitted.text.trim();
+              if (!text || busy || !address) return;
+              if (await act("saveMemory", { teamId: channel.id, text, kind: submitted.kind }, "This organisation will remember it")) updateMemoryAt(address, current => acknowledgeMemoryDraft(current, submitted));
+            }}>
+              <select aria-label="Kind of memory" value={memoryDraft.kind} onChange={e => { const kind = e.target.value as MemoryKind; setMemoryDraft(current => ({ ...current, kind })); }}>
                 <option value="decision">decision</option><option value="note">note</option><option value="glossary">glossary</option>
               </select>
-              <input aria-label="What to remember" value={memoryDraft.text} maxLength={240} placeholder="What should this org remember next time?" onChange={e => setMemoryDraft({ ...memoryDraft, text: e.target.value })} />
+              <input aria-label="What to remember" value={memoryDraft.text} maxLength={240} placeholder="What should this org remember next time?" onChange={e => { const text = e.target.value; setMemoryDraft(current => ({ ...current, text })); }} />
               <button className="primary" type="submit" disabled={busy || !memoryDraft.text.trim()}><Plus size={13} />Remember</button>
             </form>
-            <button className="ghost" type="button" disabled={busy} onClick={async () => { const r = await act("distilMemory", { teamId: channel.id }, "Read each proposal before saving it"); setProposals((r as { candidates?: { kind: "note" | "decision" | "glossary"; text: string }[] })?.candidates ?? []); }}><Sparkles size={13} />Distil from the channel<span className="mono">1 call</span></button>
+            <button className="ghost" type="button" disabled={busy} onClick={async () => {
+              const address = memoryAddress;
+              if (!address) return;
+              const r = await act("distilMemory", { teamId: channel.id }, "Read each proposal before saving it");
+              if (r && Array.isArray(r.candidates)) updateMemoryAt(address, current => ({ ...current, proposals: r.candidates as MemoryProposal[] }));
+            }}><Sparkles size={13} />Distil from the channel<span className="mono">1 call</span></button>
             {proposals.length > 0 && <div className="memory-propose">
               <p className="hint">Proposed from the last posts. Nothing is remembered until you save it — a sentence nobody has read is a rumour.</p>
               {proposals.map((p, i) => <div className="memory-row propose" key={`${p.text}-${i}`}>
                 <span className="memory-kind" data-kind={p.kind}>{p.kind}</span>
                 <span className="memory-main"><b>{p.text}</b></span>
-                <button className="ghost" type="button" disabled={busy} onClick={async () => { if (await act("saveMemory", { teamId: channel.id, text: p.text, kind: p.kind }, "Saved to this organisation's memory")) setProposals(list => list.filter((_, j) => j !== i)); }}><Check size={13} />Save</button>
+                <button className="ghost" type="button" disabled={busy} onClick={async () => {
+                  const address = memoryAddress, submitted = proposals;
+                  if (!address) return;
+                  if (await act("saveMemory", { teamId: channel.id, text: p.text, kind: p.kind }, "Saved to this organisation's memory")) updateMemoryAt(address, current => acknowledgeMemoryProposal(current, submitted, i));
+                }}><Check size={13} />Save</button>
               </div>)}
             </div>}
             {!orgMemories.length && <p className="bench-none">Nothing recorded yet. What is saved here is shown only to seats inside {channel.name}, and never to another organisation.</p>}
@@ -1369,7 +1390,11 @@ export default function Workbench() {
                 {memoryEdit?.id === m.id
                   ? <span className="memory-editrow">
                     <input autoFocus aria-label="Rewrite this note" value={memoryEdit.text} maxLength={1200} onChange={e => setMemoryEdit({ id: m.id, text: e.target.value })} onKeyDown={e => { if (e.key === "Escape") setMemoryEdit(null); }} />
-                    <button className="primary" type="button" disabled={busy || memoryEdit.text.trim().length < 3} onClick={async () => { if (await act("updateMemory", { memoryId: m.id, text: memoryEdit.text.trim() }, "Rewritten")) setMemoryEdit(null); }}><Check size={13} />Save</button>
+                    <button className="primary" type="button" disabled={busy || memoryEdit.text.trim().length < 3} onClick={async () => {
+                      const address = memoryAddress, submitted = memoryEdit;
+                      if (!address) return;
+                      if (await act("updateMemory", { memoryId: m.id, text: submitted.text.trim() }, "Rewritten")) updateMemoryAt(address, current => acknowledgeMemoryEdit(current, submitted));
+                    }}><Check size={13} />Save</button>
                     <button className="ghost" type="button" onClick={() => setMemoryEdit(null)}>Cancel</button>
                   </span>
                   : <b>{m.text}</b>}
