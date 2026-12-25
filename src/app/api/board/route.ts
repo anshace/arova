@@ -9,7 +9,7 @@ import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
 import { readActor, type Actor } from "@/lib/auth-sessions";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { signInChoices } from "@/lib/auth-providers";
-import { reapStuckRuns, tickSchedules } from "@/lib/routine-runner";
+import { tickWorkspaceOnLoad } from "@/lib/routine-runner";
 import { board } from "@/lib/board-payload";
 import { cookieName } from "@/lib/board-core";
 import { dispatchAction } from "@/lib/board-actions";
@@ -64,7 +64,7 @@ export async function GET() {
     // after() runs once the response is flushed: the page load is not held hostage by a model call,
     // and the work is not dropped the way a floating promise is when the request ends.
     after(async () => {
-      try { await reapStuckRuns(); await tickSchedules(workspace.id); } catch (error) { console.error("Scheduler tick failed", error instanceof Error ? error.message : "unknown error"); }
+      try { await tickWorkspaceOnLoad(workspace.id); } catch (error) { console.error("Scheduler tick failed", error instanceof Error ? error.message : "unknown error"); }
     });
     const response = NextResponse.json(await board(workspace.id, actorProbe), { headers: { "Cache-Control": "private, no-store" } });
     if (isNew) response.cookies.set(cookieName, workspace.id, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", maxAge: 60 * 60 * 24 * 365, path: "/" });

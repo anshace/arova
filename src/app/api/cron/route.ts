@@ -28,7 +28,8 @@ async function handle(request: NextRequest) {
   if (!bearer || !same(bearer, secret)) return NextResponse.json({ error: "Wrong or missing cron secret. Send Authorization: Bearer <CRON_SECRET>." }, { status: 401 });
   const started = Date.now();
   const result = await tickAllWorkspaces("cron", { wait: true });
-  return NextResponse.json({ ok: true, ...result, tookMs: Date.now() - started, at: new Date().toISOString() });
+  if (!result.ok) return NextResponse.json({ ok: false, error: "Database schema is not ready." }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json({ ...result, tookMs: Date.now() - started, at: new Date().toISOString() });
 }
 
 export const GET = handle;

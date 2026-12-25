@@ -4,7 +4,7 @@ Arova is an agent workspace built with Next.js, PostgreSQL, Drizzle ORM, and Tai
 
 ## Run locally
 
-1. Use Node.js 24 and a dedicated PostgreSQL database. Copy `.env.example` to `.env.local` and set `DATABASE_URL` to that database. On the documented Windows development host, `npm run db:start` starts an already initialized local PostgreSQL 18 instance on port 5544; other hosts need their own provisioned database.
+1. Use Node.js 22 (the version tested in CI and used by Docker) and a dedicated PostgreSQL database. Copy `.env.example` to `.env.local` and set `DATABASE_URL` to that database. On the documented Windows development host, `npm run db:start` starts an already initialized local PostgreSQL 18 instance on port 5544; other hosts need their own provisioned database.
 2. Run `npm ci`, then `npm run db:check`. The check must confirm an empty or Arova-owned database before proceeding.
 3. For a **new, empty development database only**, run `npx drizzle-kit push` without `--force`. For an existing installation, follow the backup-first schema upgrade guidance in [Running Arova 24/7](docs/ALWAYS-ON.md).
 4. Run `npm run dev` and open `http://localhost:3000`.

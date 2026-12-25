@@ -15,10 +15,14 @@ import { splitReasoning } from "@/lib/markdown";
 import { notifyChannels, ownedAgent, peersOf, recentTurns, systemPromptFor } from "@/lib/board-core";
 import { num } from "@/lib/budget";
 import { ensureAgentVersion } from "@/lib/versions-drizzle";
+import { checkDatabaseSchema, createReadinessProbe, READINESS_TIMEOUT_MS } from "@/lib/schema-readiness";
 
 const requestTimeoutMs = () => num(process.env.MODEL_TIMEOUT_MS, 45000);
 
 /** The routine clock and reaper, process-local by design; SQL claims are the cross-process fence. */
+// All three scheduling entry points share one bounded catalog probe. No cached success for intake:
+// unlike a health display, a new pass must check the current schema before writing or claiming.
+const schedulerSchemaReady = createReadinessProbe(checkDatabaseSchema, READINESS_TIMEOUT_MS, 0);
 
 /** Routines currently executing in this process, so one tick cannot start the same run twice. */
 export const inFlight = new Set<string>();
@@ -32,7 +36,7 @@ export const liveRuns = new Set<string>();
  * with leases and retries; when no worker is live, this process executes inline exactly as it
  * always has, so the always-on guarantee never depends on an optional second process.
  */
-export async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
+async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   const now = new Date();
   const started: Promise<unknown>[] = [];
   const [ws] = await db.select({ timezone: workspaces.timezone }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
@@ -128,7 +132,7 @@ export async function tickSchedules(workspaceId: string): Promise<Promise<unknow
 const STUCK_RUN_MS = 15 * 60_000;
 
 /** Close runs that a restart orphaned, so a 24/7 scheduler never shows a routine "running" for days. */
-export async function reapStuckRuns(): Promise<number> {
+async function reapStuckRuns(): Promise<number> {
   const cutoff = new Date(Date.now() - STUCK_RUN_MS);
   const stuck = await db.select().from(runs).where(and(eq(runs.status, "RUNNING"), lte(runs.startedAt, cutoff))).limit(50);
   for (const run of stuck) {
@@ -141,14 +145,30 @@ export async function reapStuckRuns(): Promise<number> {
   return stuck.length;
 }
 
+/** Board-load fallback uses the same preflight as every automatic clock. Do not reap or claim
+ * from an old/partial schema merely because a board request reached its background callback. */
+export async function tickWorkspaceOnLoad(workspaceId: string): Promise<boolean> {
+  if (!await schedulerSchemaReady()) return false;
+  await reapStuckRuns();
+  await tickSchedules(workspaceId);
+  return true;
+}
+
 export type TickSource = "worker" | "cron";
+type TickResult = { ok: false } | { ok: true; workspaces: number; claimed: number; reaped: number };
 
 /**
  * One pass over every workspace. This is what makes the scheduler always-on: the in-process worker
  * (src/instrumentation.ts) calls it on an interval, and /api/cron calls it for an outside clock.
  * `wait` is for serverless callers whose process may be frozen the moment the response is sent.
  */
-export async function tickAllWorkspaces(source: TickSource, options: { wait?: boolean } = {}): Promise<{ workspaces: number; claimed: number; reaped: number }> {
+export async function tickAllWorkspaces(source: TickSource, options: { wait?: boolean; recordWorkerStart?: boolean } = {}): Promise<TickResult> {
+  // Fail before every database write (including start/heartbeat and the historical reaper).
+  // Do not persist a misleading fresh tick or a partial claim when readiness refused intake.
+  if (!await schedulerSchemaReady()) return { ok: false };
+  if (source === "worker" && options.recordWorkerStart) {
+    await markWorkerStarted().catch(() => console.warn("[arova] could not record scheduler start"));
+  }
   let claimed = 0, reaped = 0, failure: string | null = null;
   let workspaceCount = 0;
   try {
@@ -189,11 +209,11 @@ export async function tickAllWorkspaces(source: TickSource, options: { wait?: bo
   await db.insert(schedulerHeartbeats).values({ source, ticks: 1, lastClaimed: claimed, totalClaimed: claimed, lastError: failure })
     .onConflictDoUpdate({ target: schedulerHeartbeats.source, set: { lastTickAt: new Date(), ticks: sql`${schedulerHeartbeats.ticks} + 1`, lastClaimed: claimed, totalClaimed: sql`${schedulerHeartbeats.totalClaimed} + ${claimed}`, lastError: failure } })
     .catch(error => console.error("Heartbeat write failed", error instanceof Error ? error.message : "unknown error"));
-  return { workspaces: workspaceCount, claimed, reaped };
+  return { ok: true, workspaces: workspaceCount, claimed, reaped };
 }
 
-/** Called once when the in-process worker boots so the "since" time on screen is this process's start. */
-export async function markWorkerStarted() {
+/** Called only after the first admitted in-process tick, never while the schema is unavailable. */
+async function markWorkerStarted() {
   await db.insert(schedulerHeartbeats).values({ source: "worker", ticks: 0 })
     .onConflictDoUpdate({ target: schedulerHeartbeats.source, set: { startedAt: new Date(), lastTickAt: new Date(), ticks: 0, lastClaimed: 0, lastError: null } });
 }

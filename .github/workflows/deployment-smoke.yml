@@ -18,33 +18,18 @@ on:
       - "src/app/api/health/**"
       - "src/app/api/ready/**"
       - "src/lib/schema-readiness.ts"
+      - "src/lib/routine-runner.ts"
+      - "src/app/api/cron/**"
+      - "src/app/api/board/**"
+      - "scripts/scheduler-schema-smoke.ts"
       - "src/lib/attachment-integrity.ts"
       - "src/lib/queue-heartbeat.ts"
       - "src/worker/**"
       - "scripts/attachments-check.ts"
       - "scripts/worker-*.mjs"
+  # Every main revision gets a real integrated deployment rehearsal, not only path-matched commits.
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/deployment-smoke.yml"
-      - "scripts/deployment-smoke.sh"
-      - ".dockerignore"
-      - "deploy/**"
-      - "drizzle/**"
-      - "drizzle.config.ts"
-      - "package.json"
-      - "package-lock.json"
-      - "next.config.ts"
-      - "src/instrumentation.ts"
-      - "src/db/**"
-      - "src/app/api/health/**"
-      - "src/app/api/ready/**"
-      - "src/lib/schema-readiness.ts"
-      - "src/lib/attachment-integrity.ts"
-      - "src/lib/queue-heartbeat.ts"
-      - "src/worker/**"
-      - "scripts/attachments-check.ts"
-      - "scripts/worker-*.mjs"
   workflow_dispatch:
 
 permissions:
