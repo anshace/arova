@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { decideToolCall } from "./policy.ts";
 import { buildToolsCallRequest, buildToolsListRequest, classifyMcpTool, parseToolList, parseToolResult, redactArguments } from "./mcp.ts";
 
 /**
@@ -69,4 +70,38 @@ test("an http MCP server needs an http(s) URL; a credential label rides along, n
   assert.deepEqual(mcpEndpointFromConfig({ name: "ops", transport: "http", url: "https://mcp.internal/mcp" }, { "ops": "cred-1" }), { url: "https://mcp.internal/mcp", credentialLabel: "cred-1" });
   assert.equal(mcpEndpointFromConfig({ name: "ops", transport: "stdio", url: "" }, {}), null, "stdio is local-dev-only and has no URL here");
   assert.equal(mcpEndpointFromConfig({ name: "ops", transport: "http", url: "ftp://x" }, {}), null);
+});
+
+test("only literal boolean true may make a discovered tool read-only", () => {
+  const malformed = ["false", "true", 1, 0, null, [], {}, { value: true }];
+  const discovered = parseToolList({ result: { tools: malformed.map((value, i) => ({
+    name: "malformed-" + i, annotations: { readOnlyHint: value },
+  })) } });
+  assert.equal(discovered.length, malformed.length);
+  for (const tool of discovered) {
+    assert.equal(tool.risk, "WRITE");
+    const decision = decideToolCall({ tool: tool.name, risk: tool.risk, granted: true, permissionMode: "auto", unattended: false, allowedHosts: null, preApproved: false }, {});
+    assert.equal(decision.decision, "approval");
+  }
+  for (const annotations of ["readOnly", 1, [], null, undefined, { readOnlyHint: false }, { destructiveHint: false }]) {
+    assert.equal(classifyMcpTool({ name: "unknown", annotations }).risk, "WRITE");
+  }
+});
+
+test("explicit or malformed destructive hints never get read-only permission", () => {
+  for (const destructiveHint of [true, "false", "true", 0, null, {}, []]) {
+    const tool = classifyMcpTool({ name: "possibly destructive", annotations: { readOnlyHint: true, destructiveHint } });
+    assert.equal(tool.risk, "EXTERNAL");
+    assert.equal(decideToolCall({ tool: tool.name, risk: tool.risk, granted: true, permissionMode: "default", unattended: false, allowedHosts: null, preApproved: false }, {}).decision, "approval");
+  }
+});
+
+test("legitimate boolean read hints retain READ, without changing explicit destructive or write classification", () => {
+  for (const annotations of [{ readOnlyHint: true }, { readOnlyHint: true, destructiveHint: false, idempotentHint: true }]) {
+    const tool = classifyMcpTool({ name: "reader", annotations });
+    assert.equal(tool.risk, "READ");
+    assert.equal(decideToolCall({ tool: tool.name, risk: tool.risk, granted: true, permissionMode: "plan", unattended: false, allowedHosts: null, preApproved: false }, {}).decision, "allow");
+  }
+  assert.equal(classifyMcpTool({ name: "writer", annotations: { readOnlyHint: false, destructiveHint: false } }).risk, "WRITE");
+  assert.equal(classifyMcpTool({ name: "destructive", annotations: { readOnlyHint: true, destructiveHint: true } }).risk, "EXTERNAL");
 });

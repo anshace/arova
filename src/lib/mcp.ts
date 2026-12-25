@@ -17,9 +17,16 @@ export function buildToolsCallRequest(name: string, args: Record<string, unknown
   return { jsonrpc: "2.0", id: nextId++, method: "tools/call", params: { name, arguments: args } };
 }
 
-/** An unannotated tool is a write — approval required — following the safe default. */
-export function classifyMcpTool(tool: { name: string; description?: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }): McpTool {
-  const risk = tool.annotations?.destructiveHint ? "EXTERNAL" : tool.annotations?.readOnlyHint ? "READ" : "WRITE";
+/** An unannotated or malformed tool is never granted READ. These are untrusted wire values,
+ * not TypeScript booleans: only a literal true read hint with no destructive/ambiguous hint
+ * can qualify. A malformed destructive hint is conservatively treated as external. */
+export function classifyMcpTool(tool: { name: string; description?: string; annotations?: unknown }): McpTool {
+  const annotations = tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)
+    ? tool.annotations as Record<string, unknown> : null;
+  const hint = (key: string): unknown => annotations && Object.hasOwn(annotations, key) ? annotations[key] : undefined;
+  const destructive = hint("destructiveHint");
+  const readOnly = hint("readOnlyHint");
+  const risk = destructive !== undefined && destructive !== false ? "EXTERNAL" : readOnly === true ? "READ" : "WRITE";
   return { name: tool.name, description: tool.description ?? "", risk, source: "mcp-default" };
 }
 
@@ -27,7 +34,7 @@ export function parseToolList(response: unknown): McpTool[] {
   const tools = (response as { result?: { tools?: unknown } } | null)?.result?.tools;
   if (!Array.isArray(tools)) return [];
   return tools.flatMap((t) => {
-    const tool = t as { name?: unknown; description?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } };
+    const tool = t as { name?: unknown; description?: unknown; annotations?: unknown };
     if (typeof tool?.name !== "string") return [];
     return [classifyMcpTool({ name: tool.name, description: typeof tool.description === "string" ? tool.description : undefined, annotations: tool.annotations })];
   });
