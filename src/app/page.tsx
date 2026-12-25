@@ -13,7 +13,7 @@ import { hueFor, hueVars, sectionColor } from "@/lib/identity";
 import { describeSchedule } from "@/lib/scheduler";
 import { researchBrief } from "@/lib/research";
 import { describeHistoricalEvalRun, type EvalSummary } from "@/lib/evals";
-import { suiteCallCeilingWarning } from "@/lib/suite";
+import { suiteCallCeilingWarning, suiteStopEvidence } from "@/lib/suite";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
 import { ScheduleBuilder } from "./ScheduleBuilder";
 import { RoutinePreflight } from "./RoutinePreflight";
@@ -1823,9 +1823,9 @@ export default function Workbench() {
             {data.evals.suites.length ? <div className="rows">{data.evals.suites.map(s => <div className="row" key={s.id}>
               <span className="row-face"><ListChecks size={15} /></span>
               <span className="row-main"><strong>{s.name}</strong><span>{byId(s.agentId)?.name ?? "removed agent"} · {s.taskIds.length} task(s) · ceiling {s.callCeiling} · {s.modelCalls} call(s) spent{s.cadence ? ` · ${s.cadence}` : " · on demand"}</span><span className="row-when">{s.startedAt ? `${s.passed} passed · ${s.failed} failed · ${s.skipped} skipped · ${s.errored} error · ${s.passRate === null ? "no scored attempts" : `${Math.round(s.passRate * 100)}% of scored`}` : "not run yet"}</span>{suiteCallCeilingWarning(s.taskIds.length, s.callCeiling) && <span className="row-when">{suiteCallCeilingWarning(s.taskIds.length, s.callCeiling)}</span>}</span>
-              <span className="row-side"><span className={`chip ${s.status === "COMPLETE" ? "ran" : s.status === "STOPPED_AT_CEILING" ? "waiting" : "idle"}`}><i />{s.status === "STOPPED_AT_CEILING" ? "ceiling" : s.status.toLowerCase()}</span></span>
+              <span className="row-side"><span className={`chip ${s.status === "COMPLETE" ? "ran" : suiteStopEvidence(s.status) ? "waiting" : "idle"}`} title={suiteStopEvidence(s.status)?.detail}><i />{suiteStopEvidence(s.status)?.label ?? s.status.toLowerCase()}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("runSuite", { suiteId: s.id }); const res = r?.suite as { status?: string; modelCalls?: number } | undefined; if (res?.status) setToast(`Suite ${res.status === "STOPPED_AT_CEILING" ? "stopped at the ceiling" : res.status.toLowerCase()} · ${res.modelCalls ?? 0} call(s)`); }}><Play size={14} />Run</button>
+                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("runSuite", { suiteId: s.id }); const res = r?.suite as { status?: string; modelCalls?: number } | undefined; if (res?.status) setToast(`Suite ${suiteStopEvidence(res.status, "current")?.label ?? res.status.toLowerCase()} · ${res.modelCalls ?? 0} call(s)`); }}><Play size={14} />Run</button>
                 <button className="icon-btn" title="Delete suite" disabled={busy} onClick={() => setAskDelete({ kind: "suite", id: s.id, name: s.name })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : <div className="blank"><h3>No suites yet</h3><p>Name a set of tasks and a call ceiling. Running it stores its own counts; no percentage appears until a task is scored.</p></div>}
@@ -1842,7 +1842,7 @@ export default function Workbench() {
                 <span className="row-side"><span className="mono">{stamp(runs[0].startedAt)}</span></span>
               </div>;
             })}</div> : <div className="blank"><h3>No suite history yet</h3><p>Run a suite; every run is a stored point, and `npm run evals` gates CI on the same sequence.</p></div>}
-            <p className="hint">New history records original task counts and actual CI gate policy/verdict where applicable. Older rows without those fields show only the scored subset; a 1/1 result alone does not prove all intended tasks ran. Manual and queued runs do not record a gate verdict.</p>
+            <p className="hint">New history records original task counts and actual CI gate policy/verdict where applicable. Older rows without those fields show only the scored subset; a 1/1 result alone does not prove all intended tasks ran. Manual and queued runs do not record a gate verdict. Older recorded ceiling stops could also mean other halts; new explicit task halts are marked stopped early.</p>
             <p className="hint">For CI that requires full coverage, use <span className="mono">npm run evals -- --require-complete</span> (optionally <span className="mono">--suite &quot;Name&quot;</span>). The default gate checks scored pass rate against EVAL_GATE_MIN_PASS (default 90%); incomplete execution is not a full pass.</p>
             <h2 className="pane-h2">New task<span className="mono">agent + prompt + expected fragment</span></h2>
             <div className="stack"><div className="block">

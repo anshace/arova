@@ -59,6 +59,7 @@ test("historical run with perfect scored rate but errors, skips or stopped ceili
     { status: "COMPLETE", passed: 1, failed: 0, skipped: 0, errored: 1 },
     { status: "COMPLETE", passed: 1, failed: 0, skipped: 1, errored: 0 },
     { status: "STOPPED_AT_CEILING", passed: 1, failed: 0, skipped: 0, errored: 0 },
+    { status: "STOPPED_EARLY", passed: 1, failed: 0, skipped: 0, errored: 0 },
   ]) {
     const h = describeHistoricalEvalRun(run);
     assert.equal(h.passRate, 1);
@@ -110,4 +111,17 @@ test("new CI history displays persisted gate settings, never manufactures them f
   assert.equal(partial.tone, "fault");
   assert.match(partial.label, /incomplete.*gate FAIL/);
   assert.equal(describeHistoricalEvalRun({ ...actual, trigger: "person" }).gate, null);
+});
+
+test("history displays explicit early halt and preserves ambiguous recorded ceiling status", () => {
+  const base = { passed: 0, failed: 0, skipped: 0, errored: 1, expectedTaskCount: 2, availableTaskCount: 2 };
+  const early = describeHistoricalEvalRun({ ...base, status: "STOPPED_EARLY" });
+  assert.equal(early.evidence, "unscored");
+  assert.match(early.label, /stopped early/);
+  assert.match(early.detail, /attempt halted further work/);
+  assert.doesNotMatch(early.detail, /ceiling stop/);
+  const old = describeHistoricalEvalRun({ ...base, status: "STOPPED_AT_CEILING" });
+  assert.match(old.label, /recorded ceiling stop/);
+  assert.match(old.detail, /older runs.*other halts/);
+  assert.equal(old.coverage?.complete, false);
 });

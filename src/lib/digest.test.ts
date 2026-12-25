@@ -75,7 +75,7 @@ test("partial perfect score, errored count and ceiling are rendered as incomplet
     { suiteId: "suite", status: "STOPPED_AT_CEILING", passed: 1, failed: 0, skipped: 0, errored: 1 },
   ], new Map([["suite", "Partial suite"]]), "0");
   const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
-  assert.match(text, /latest run incomplete \(100% of 1 scored\).*1 errored.*stopped at ceiling/);
+  assert.match(text, /latest run incomplete \(100% of 1 scored\).*1 errored.*recorded ceiling stop.*older runs.*other halts/);
   assert.doesNotMatch(text, /Eval drift:|full pass/i);
 });
 
@@ -96,4 +96,13 @@ test("digest distinguishes historical recorded failed gate from today's lower th
   assert.match(text, /Stored gate fixture: recorded strict CI gate \(threshold 0.9\): FAIL/);
   assert.match(text, /Drift uses the current threshold, not a stored gate verdict/);
   assert.doesNotMatch(text, /Eval drift:|Everything the ladder watches is quiet/);
+});
+
+test("an explicitly halted eval suite is not reported as cost-ceiling exhaustion", () => {
+  const evalEvidence = collectEvalDigestEvidence([
+    { suiteId: "suite", status: "STOPPED_EARLY", passed: 0, failed: 0, skipped: 0, errored: 1, expectedTaskCount: 2, availableTaskCount: 2 },
+  ], new Map([["suite", "Early stop fixture"]]), undefined);
+  const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
+  assert.match(text, /Early stop fixture: latest run unscored.*1 errored.*1 unstarted.*stopped early/);
+  assert.doesNotMatch(text, /ceiling|Everything the ladder watches is quiet|full pass/i);
 });

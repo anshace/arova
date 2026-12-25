@@ -21,7 +21,7 @@ import { runSandboxCommand } from "@/lib/sandbox-run";
 import { webFetch } from "@/lib/web-fetch";
 import { runLocalTool } from "@/lib/local-tools";
 import { executeEvalTask } from "@/lib/eval-runner";
-import { runSuiteTasks, suitePassRate } from "@/lib/suite";
+import { runSuiteTasks, suitePassRate, type SuiteStatus } from "@/lib/suite";
 import { buildSuiteRunHistoryValues } from "@/lib/suite-history";
 import { collectResearchSource } from "@/lib/research-store";
 import { splitReasoning } from "@/lib/markdown";
@@ -383,7 +383,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
     const startedAt = new Date();
     let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
-    let status: "COMPLETE" | "STOPPED_AT_CEILING" | "SKIPPED" = "COMPLETE";
+    let status: SuiteStatus = "COMPLETE";
     if (!tasks.length) {
       status = "SKIPPED";
     } else if (profile.name === "local" || !profile.configured) {

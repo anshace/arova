@@ -77,3 +77,33 @@ test("manual and queued writer values retain snapshot counts from the real bound
     assert.equal(readSuiteGate(values), null);
   }
 });
+
+test("all history writers record STOPPED_EARLY with unchanged incomplete coverage and gate semantics", async () => {
+  const tasks = ["first", "halt", "never"];
+  const started: string[] = [];
+  const outcome = await runSuiteTasks(tasks, 5, async task => {
+    started.push(task);
+    return task === "first" ? { status: "PASS", called: true } : { status: "ERROR", called: false, halt: true };
+  });
+  assert.deepEqual(started, ["first", "halt"]);
+  assert.equal(outcome.status, "STOPPED_EARLY");
+  const input = core(outcome.status, outcome.counts, 3, 3);
+  const coverage = { expected: 3, available: 3, scored: 1, missing: 0, unstarted: 1, complete: false };
+  for (const trigger of ["person", "queue"] as const) {
+    const values = buildSuiteRunHistoryValues({ ...input, trigger });
+    assert.equal(values.status, "STOPPED_EARLY");
+    assert.equal(values.modelCalls, 1);
+    assert.deepEqual(readSuiteCoverage(values), coverage);
+    assert.equal(readSuiteGate(values), null);
+  }
+  for (const strict of [false, true]) {
+    const values = buildSuiteRunHistoryValues({ ...input, trigger: "ci", gateThreshold: 0.9, gateRequireComplete: strict });
+    assert.equal(values.status, "STOPPED_EARLY");
+    assert.deepEqual(readSuiteCoverage(values), coverage);
+    assert.deepEqual(readSuiteGate(values), { threshold: 0.9, requireComplete: strict, verdict: strict ? "FAIL" : "PARTIAL" });
+    assert.equal(readSuiteGate({ ...values, gateVerdict: "PASS" }), null);
+  }
+  const legacy = buildSuiteRunHistoryValues({ ...input, status: "STOPPED_AT_CEILING", trigger: "person" });
+  assert.equal(legacy.status, "STOPPED_AT_CEILING", "historical status is not rewritten");
+  assert.deepEqual(readSuiteCoverage(legacy), coverage);
+});
