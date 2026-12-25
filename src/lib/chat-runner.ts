@@ -183,10 +183,15 @@ export async function planReply(workspaceId: string, agent: ChatAgent, history: 
  * actually granted, so removing a capability in the UI removes the option from the model
  * rather than asking the model politely to ignore a tool it still has.
  */
-export async function routeDecision(question: string, peers: Peer[], profile: ProviderProfile, workspaceId: string, allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }, signal?: AbortSignal, handoffPeers: Peer[] = []): Promise<Routing> {
+export async function routeDecision(question: string, peers: Peer[], profile: ProviderProfile, workspaceId: string, allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }, signal?: AbortSignal, handoffPeers: Peer[] = [], beforeRequest?: () => Promise<void>): Promise<Routing> {
   if (!allowed.consult && !allowed.handoff && !allowed.approval && !allowed.build) return { action: "none" };
+  try { await requireBudget(workspaceId, profile); } catch (error) {
+    console.error("Routing pass failed", error instanceof Error ? error.message : "unknown error");
+    return { action: "none" };
+  }
+  // A caller's durable stop check is not a provider error or a reason to fall through to a reply.
+  await beforeRequest?.();
   try {
-    await requireBudget(workspaceId, profile);
     const response = await requestCompletion({
       profile,
       messages: [{ role: "system", content: "You are a router. Reply with only the JSON object requested. No prose, no explanation." }, { role: "user", content: routingPrompt(question, peers, allowed, handoffPeers) }],
@@ -220,7 +225,7 @@ export async function consultPeer(
   asker: { id: string; name: string },
   peer: Peer,
   question: string,
-  chain: { depth: number; visited: string[]; send: (payload: Record<string, unknown>) => void; signal?: AbortSignal },
+  chain: { depth: number; visited: string[]; send: (payload: Record<string, unknown>) => void; signal?: AbortSignal; beforeRequest?: () => Promise<void> },
 ): Promise<string> {
   const profile = resolveForAgent(peer.provider, loadProfiles());
   if (!profile.configured) throw new Error(`${peer.name} uses ${profile.label}, which has no key on this server`);
@@ -246,6 +251,7 @@ export async function consultPeer(
     }
   }
   await requireBudget(workspaceId, profile);
+  await chain.beforeRequest?.();
   const prompt = buildPeerPrompt({ name: peer.name, role: peer.role, instructions: peer.instructions }, question, asker.name) + gathered;
   const result = await receiveUnaryCompletion({
     request: () => requestCompletion({ profile, messages: [{ role: "system", content: prompt }], maxTokens: 700, stream: false, timeoutMs: requestTimeoutMs(), signal: chain.signal }),
