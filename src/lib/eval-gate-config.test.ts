@@ -8,10 +8,11 @@ const assess = (status: SuiteStatus, c: SuiteCounts, expectedTasks: number, requ
   assessEvalGate({ status, counts: c, expectedTasks, threshold, requireComplete });
 
 test("eval gate arguments reject typos, missing selectors and duplicate switches", () => {
-  assert.deepEqual(parseEvalGateArgs([]), { ok: true, options: { requireComplete: false, help: false } });
-  assert.deepEqual(parseEvalGateArgs(["--require-complete", "--suite", "My suite"]), { ok: true, options: { requireComplete: true, help: false, suiteName: "My suite" } });
-  assert.deepEqual(parseEvalGateArgs(["--help"]), { ok: true, options: { requireComplete: false, help: true } });
-  for (const args of [["--suite"], ["--suite", ""], ["--suite", "--require-complete"], ["--suite", "x", "--suite", "y"], ["--require-complete", "--require-complete"], ["--unknown"]]) assert.equal(parseEvalGateArgs(args).ok, false);
+  assert.deepEqual(parseEvalGateArgs([]), { ok: true, options: { requireComplete: false, json: false, help: false } });
+  assert.deepEqual(parseEvalGateArgs(["--require-complete", "--suite", "My suite"]), { ok: true, options: { requireComplete: true, json: false, help: false, suiteName: "My suite" } });
+  assert.deepEqual(parseEvalGateArgs(["--help"]), { ok: true, options: { requireComplete: false, json: false, help: true } });
+  assert.deepEqual(parseEvalGateArgs(["--json", "--require-complete"]), { ok: true, options: { requireComplete: true, json: true, help: false } });
+  for (const args of [["--json", "--json"], ["--suite"], ["--suite", ""], ["--suite", "--require-complete"], ["--suite", "x", "--suite", "y"], ["--require-complete", "--require-complete"], ["--unknown"]]) assert.equal(parseEvalGateArgs(args).ok, false);
 });
 
 test("eval gate threshold defaults and refuses out of range or malformed settings", () => {
