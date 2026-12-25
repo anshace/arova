@@ -13,7 +13,7 @@ import { sendPush } from "@/lib/push";
 import { audit } from "@/lib/audit";
 import { overQuota, recordUsage } from "@/lib/budget";
 import { toolCalls } from "@/db/schema";
-import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments, type McpTool } from "@/lib/mcp";
+import { bindMcpTools, mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments, type McpTool, type McpToolBinding } from "@/lib/mcp";
 import { argumentsHash, decideToolCall, parseAllowlist, approvalExpiry } from "@/lib/policy";
 import { MODEL_ACTION_APPROVAL_TARGET } from "@/lib/approval-hash-version";
 import { workerEnabled, schedulerIntervalSeconds } from "@/lib/worker-config";
@@ -172,8 +172,8 @@ export async function planReply(workspaceId: string, agent: ChatAgent, history: 
   // gateway and audits it); a write or external reach returns the rule as the tool's output.
   const mcpTools = caps.toolLoop && caps.mcpServers.some(s => s.transport === "http" && s.url)
     ? await discoverMcpReadTools(workspaceId, agent)
-    : [];
-  const tools = toolDefinitions(toolIds, searchProfile.configured, mcpTools);
+    : new Map<string, McpToolBinding>();
+  const tools = toolDefinitions(toolIds, searchProfile.configured, [...mcpTools.values()]);
   return { kind: "model" as const, profile, chat, caps, ceiling, allowed, consultPeers, handoffPeers, memory: memory.provenance, inputTokens: estimateTokens(chat.map(m => m.content ?? "").join("")), toolLoop: caps.toolLoop, toolIds, tools, searchProfile, mcpTools };
 }
 
@@ -310,25 +310,26 @@ export type ModelPlan = Extract<Awaited<ReturnType<typeof planReply>>, { kind: "
  * audited. The final answer is returned to the caller, which streams it as one delta.
  */
 /**
- * Spec 31c — discovery for the loop: the seat's http MCP servers contribute their tools, named
- * mcp:<server>:<tool>. An unreachable server contributes nothing here and says so at execution.
+ * Spec 31c — discover a request-local roster. Wire names may not be valid provider function
+ * names, and duplicate configured server names do not select an endpoint by list order.
  */
-async function discoverMcpReadTools(workspaceId: string, agent: ChatAgent): Promise<{ name: string; description: string }[]> {
+async function discoverMcpReadTools(workspaceId: string, agent: ChatAgent): Promise<Map<string, McpToolBinding>> {
   const caps = normaliseCapabilities(agent.capabilities);
-  const httpServers = caps.mcpServers.filter(s => s.transport === "http" && s.url).slice(0, 3);
-  const all: { name: string; description: string }[] = [];
+  const eligible = caps.mcpServers.filter(s => s.transport === "http" && s.url);
+  const httpServers = eligible.slice(0, 3).filter(s => eligible.filter(other => other.name === s.name).length === 1);
+  const all: { serverName: string; toolName: string; description: string }[] = [];
   for (const server of httpServers) {
     const endpoint = mcpEndpointFromConfig(server, {});
     if (!endpoint) continue;
     try {
       const authorization = await vaultAuthorization(workspaceId, server.credential);
       const tools = await mcpDiscoverTools(endpoint, authorization);
-      all.push(...tools.map(t => ({ name: `mcp:${server.name}:${t.name}`, description: t.description })));
+      all.push(...tools.map(t => ({ serverName: server.name, toolName: t.name, description: t.description })));
     } catch {
       // An unreachable server contributes nothing; the executor names it honestly if called.
     }
   }
-  return all;
+  return bindMcpTools(all);
 }
 
 /**
@@ -338,9 +339,10 @@ async function discoverMcpReadTools(workspaceId: string, agent: ChatAgent): Prom
  * (the model can weigh it; the loop cannot approve it — that is what the Tools surface is for).
  */
 function mcpLoopExecutor(workspaceId: string, agent: ChatAgent, permissionMode: string) {
-  return async (name: string, args: Record<string, unknown>): Promise<ToolExecution> => {
-    const [, serverName, toolName] = name.split(":");
-    const server = normaliseCapabilities(agent.capabilities).mcpServers.find(s => s.name === serverName && s.transport === "http" && s.url);
+  return async (binding: McpToolBinding, args: Record<string, unknown>): Promise<ToolExecution> => {
+    const { displayName: name, serverName, toolName } = binding;
+    const matches = normaliseCapabilities(agent.capabilities).mcpServers.filter(s => s.name === serverName && s.transport === "http" && s.url);
+    const server = matches.length === 1 ? matches[0] : undefined;
     if (!server) return { ok: false, output: `MCP server "${serverName}" is not configured on this seat with an http endpoint.` };
     const endpoint = mcpEndpointFromConfig(server, {});
     if (!endpoint) return { ok: false, output: `MCP server "${serverName}" has no usable http endpoint.` };
@@ -352,8 +354,9 @@ function mcpLoopExecutor(workspaceId: string, agent: ChatAgent, permissionMode: 
     try { tools = await mcpDiscoverTools(endpoint, authorization); } catch (error) {
       return { ok: false, output: `MCP server "${serverName}" is unreachable: ${error instanceof Error ? error.message : "unknown"}` };
     }
-    const tool = tools.find(t => t.name === toolName);
-    if (!tool) return { ok: false, output: `The server exposes no tool named ${toolName}; discovery refused to pretend otherwise.` };
+    const discovered = tools.filter(t => t.name === toolName);
+    const tool = discovered.length === 1 ? discovered[0] : undefined;
+    if (!tool) return { ok: false, output: `The server exposes no unique tool named ${toolName}; discovery refused to guess.` };
     const decision = decideToolCall({ tool: name, risk: tool.risk, granted: true, permissionMode, unattended: false, allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS), preApproved: false }, {});
     const [callRow] = await db.insert(toolCalls).values({ workspaceId, agentId: agent.id, tool: name, risk: tool.risk, decision: decision.decision, rule: decision.rule, argsDigest: argumentsHash(args), args: redactArguments(args) }).returning({ id: toolCalls.id });
     if (decision.decision !== "allow") {
@@ -379,7 +382,7 @@ async function runAgentToolLoop(workspaceId: string, agent: ChatAgent, plan: Mod
     messages,
     tools: plan.tools,
     allowed: plan.toolIds,
-    deps: { searchProfile: plan.searchProfile, mcpExecutor: plan.mcpTools.length ? mcpLoopExecutor(workspaceId, agent, plan.caps.permissionMode) : undefined },
+    deps: { searchProfile: plan.searchProfile, mcpBindings: plan.mcpTools, mcpExecutor: plan.mcpTools.size ? mcpLoopExecutor(workspaceId, agent, plan.caps.permissionMode) : undefined },
     maxSteps: toolLoopTurnLimit(plan.caps.maxTurns),
     shouldStop: control.shouldStop,
     classifyCompletionFailure: error => error instanceof QuotaExceeded ? "budget" : "completion",

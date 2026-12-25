@@ -5,9 +5,45 @@
  * write (approval required) until its annotations say otherwise.
  */
 
+import { createHash } from "node:crypto";
 import { readBoundedProviderText } from "./provider-response.ts";
 
 export type McpTool = { name: string; description: string; risk: "READ" | "WRITE" | "EXTERNAL"; source: string };
+
+/** A provider function name is not a transport identity. Keep the exact pair in the
+ * request-local binding and never interpret a name that arrived from the model. */
+export type McpToolBinding = Readonly<{
+  name: string;
+  serverName: string;
+  toolName: string;
+  displayName: string;
+  description: string;
+}>;
+
+export function bindMcpTools(tools: readonly { serverName: string; toolName: string; description: string }[]): Map<string, McpToolBinding> {
+  const bindings = new Map<string, McpToolBinding>();
+  const ambiguous = new Set<string>();
+  for (const tool of tools) {
+    const { serverName, toolName } = tool;
+    // JSON tuple boundaries distinguish names which contain punctuation, including colons.
+    // 4 + 60 characters fit strict Chat Completions function-name validators.
+    const name = "mcp_" + createHash("sha256").update(JSON.stringify([serverName, toolName])).digest("hex").slice(0, 60);
+    if (ambiguous.has(name)) continue;
+    if (bindings.has(name)) {
+      // Refuse duplicate identities and even a theoretical digest collision, not the first one.
+      bindings.delete(name);
+      ambiguous.add(name);
+      continue;
+    }
+    const labelPart = (value: string) => value.replaceAll("%", "%25").replaceAll(":", "%3A");
+    const displayName = "mcp:" + labelPart(serverName) + ":" + labelPart(toolName);
+    bindings.set(name, {
+      name, serverName, toolName, displayName,
+      description: "MCP server " + JSON.stringify(serverName) + ", tool " + JSON.stringify(toolName) + ". " + tool.description,
+    });
+  }
+  return bindings;
+}
 
 let nextId = 1;
 
