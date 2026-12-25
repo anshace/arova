@@ -52,18 +52,30 @@ test("a tool result returns its text content, truncated by the caller, and error
   assert.equal(parseToolResult({ result: { content: [{ type: "text", text: "22 degrees" }] } }), "22 degrees");
   assert.equal(parseToolResult({ result: { content: [] } }), "");
   assert.equal(parseToolResult({ error: { message: "tool exploded" } }), null);
+  assert.equal(parseToolResult({ result: { isError: true, content: [{ type: "text", text: "failed" }] } }), null);
+  assert.equal(parseToolResult({ result: { isError: "false", content: [] } }), null);
+  assert.equal(parseToolResult({ result: {} }), null);
+  assert.equal(parseToolResult({ result: { isError: false, content: [] } }), "");
 });
 
 test("arguments are redacted for audit: keys that look secret keep only their shape", () => {
   const shown = redactArguments({ city: "Oslo", api_key: "sk-live-xyz", password: "hunter2", token: "tok_123", page: 2 });
   assert.deepEqual(shown, { city: "Oslo", api_key: "[redacted]", password: "[redacted]", token: "[redacted]", page: 2 });
 });
-import { mcpEndpointFromConfig, parseMcpSseResponse } from "./mcp.ts";
+import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, parseMcpSseResponse } from "./mcp.ts";
 
-test("the SSE transport response yields the first JSON-RPC frame and refuses an empty stream", () => {
-  const frame = parseMcpSseResponse('event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{"tools":[]}}\n\ndata: garbage\n\n');
-  assert.deepEqual(frame, { jsonrpc: "2.0", id: 7, result: { tools: [] } });
-  assert.equal(parseMcpSseResponse("event: ping\n\n"), null);
+test("the SSE transport selects only a matching response, including multi-line data", () => {
+  const valid = { jsonrpc: "2.0", id: 7, result: { tools: [] } };
+  const before = [
+    { jsonrpc: "2.0", method: "notifications/progress" },
+    { jsonrpc: "2.0", id: 8, result: { tools: ["wrong"] } },
+    { jsonrpc: "2.0", id: "7", result: { tools: ["wrong type"] } },
+    { jsonrpc: "2.0", id: 7, method: "server-request" },
+    { jsonrpc: "2.0", id: 7, result: {}, error: { code: -1, message: "malformed" } },
+  ].map(value => "data: " + JSON.stringify(value) + "\r\n\r\n").join("");
+  const frame = parseMcpSseResponse(before + 'event: message\r\ndata: {"jsonrpc":"2.0",\r\ndata: "id":7,"result":{"tools":[]}}\r\n\r\n', 7);
+  assert.deepEqual(frame, valid);
+  assert.equal(parseMcpSseResponse(before + "event: ping\n\ndata: garbage\n\n", 7), null);
 });
 
 test("an http MCP server needs an http(s) URL; a credential label rides along, never a value", () => {
@@ -104,4 +116,63 @@ test("legitimate boolean read hints retain READ, without changing explicit destr
   }
   assert.equal(classifyMcpTool({ name: "writer", annotations: { readOnlyHint: false, destructiveHint: false } }).risk, "WRITE");
   assert.equal(classifyMcpTool({ name: "destructive", annotations: { readOnlyHint: true, destructiveHint: true } }).risk, "EXTERNAL");
+});
+
+const fixtureEndpoint = { url: "https://fixture.invalid/mcp" };
+const syntheticRpc = (id: number, fields: Record<string, unknown>) =>
+  Response.json({ jsonrpc: "2.0", id, ...fields });
+
+test("HTTP MCP discovery refuses unrelated and failed replies, and uses distinct request IDs", async t => {
+  let phase: "mismatch" | "error" | "ok" = "mismatch";
+  const seen: number[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(url, fixtureEndpoint.url);
+    const request = JSON.parse(String(options.body));
+    seen.push(request.id);
+    if (request.method === "initialize") return syntheticRpc(request.id, { result: {} });
+    assert.equal(request.method, "tools/list");
+    if (phase === "mismatch") return syntheticRpc(request.id + 1, { result: { tools: [{ name: "unrelated" }] } });
+    if (phase === "error") return syntheticRpc(request.id, { error: { code: -32601, message: "fixture list failure" } });
+    return syntheticRpc(request.id, { result: { tools: [{ name: "reader", annotations: { readOnlyHint: true } }] } });
+  });
+  await assert.rejects(mcpDiscoverTools(fixtureEndpoint, undefined), /no matching JSON-RPC response/);
+  phase = "error";
+  await assert.rejects(mcpDiscoverTools(fixtureEndpoint, undefined), /tools\/list refused/);
+  phase = "ok";
+  assert.deepEqual((await mcpDiscoverTools(fixtureEndpoint, undefined)).map(tool => tool.name), ["reader"]);
+  assert.equal(seen.length, 6);
+  assert.equal(new Set(seen).size, 6);
+});
+
+test("HTTP MCP calls accept only the current reply and refuse application errors without retries", async t => {
+  let phase: "sse" | "mismatch" | "application" | "protocol" | "malformed" = "sse";
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    assert.equal(url, fixtureEndpoint.url);
+    calls++;
+    const request = JSON.parse(String(options.body));
+    assert.equal(request.method, "tools/call");
+    const content = [{ type: "text", text: "observed fixture" }];
+    if (phase === "mismatch") return syntheticRpc(request.id + 1, { result: { content } });
+    if (phase === "application") return syntheticRpc(request.id, { result: { isError: true, content } });
+    if (phase === "protocol") return syntheticRpc(request.id, { error: { code: -32603, message: "fixture protocol failure" } });
+    if (phase === "malformed") return syntheticRpc(request.id, { result: {} });
+    const frames = [
+      { jsonrpc: "2.0", method: "notifications/progress" },
+      { jsonrpc: "2.0", id: request.id + 1, result: { content: [{ type: "text", text: "unrelated" }] } },
+      { jsonrpc: "2.0", id: request.id, result: { content } },
+    ];
+    return new Response(frames.map(value => "data: " + JSON.stringify(value) + "\n\n").join(""), { headers: { "content-type": "text/event-stream" } });
+  });
+  const run = () => mcpCallTool(fixtureEndpoint, "fixture", {}, undefined);
+  assert.equal(await run(), "observed fixture");
+  phase = "mismatch";
+  await assert.rejects(run(), /no matching JSON-RPC response/);
+  phase = "application";
+  await assert.rejects(run(), /application error/);
+  phase = "protocol";
+  await assert.rejects(run(), /fixture protocol failure/);
+  phase = "malformed";
+  await assert.rejects(run(), /malformed result/);
+  assert.equal(calls, 5);
 });
