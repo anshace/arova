@@ -69,7 +69,7 @@ https.createServer({ key, cert }, (req, res) => {
       }
       const { nonce, person, clientId } = flows.get(code);
       flows.delete(code);
-      const id_token = idToken({ iss: ISSUER, aud: clientId, sub: person.sub, email: person.email, name: person.name, nonce, exp: Math.floor(Date.now() / 1000) + 600, iat: Math.floor(Date.now() / 1000) });
+      const id_token = idToken({ iss: ISSUER, aud: clientId, sub: person.sub, email: person.email, email_verified: true, name: person.name, nonce, exp: Math.floor(Date.now() / 1000) + 600, iat: Math.floor(Date.now() / 1000) });
       send(200, JSON.stringify({ access_token: 'mock-access', id_token, token_type: 'Bearer' }), { 'content-type': 'application/json' });
     });
     return;
