@@ -90,6 +90,15 @@ export function toolDefinitions(ids: string[], searchConfigured: boolean, mcpToo
 const MAX_IDENTICAL_TOOL_REQUESTS = 2;
 /** Model turns and individual tool requests are separate limits; a batched call must not bypass the latter. */
 const MAX_TOOL_REQUESTS_PER_RUN = 8;
+const MAX_REPLY_MODEL_TURNS = 4;
+
+/** A seat may narrow the reply loop's hard model-turn cap, never expand it. Legacy zero
+ * still permits one answer turn (it means no teammate summons), subject to existing budget. */
+export function toolLoopTurnLimit(seatMaxTurns: number | null | undefined): number {
+  return typeof seatMaxTurns === "number" && Number.isFinite(seatMaxTurns)
+    ? Math.max(1, Math.min(MAX_REPLY_MODEL_TURNS, Math.trunc(seatMaxTurns)))
+    : MAX_REPLY_MODEL_TURNS;
+}
 function requestKey(call: ToolCall): string {
   const raw = call.function.arguments || "{}";
   let args = raw;
@@ -182,7 +191,7 @@ export async function runToolLoop(input: {
   // Static grants and dynamic MCP risk checks still apply, but neither can widen the exact
   // function roster offered to this model turn. An undiscovered/unadvertised name is not a call.
   const advertised = new Set(input.tools.map(tool => tool.function.name));
-  const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? 4));
+  const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? MAX_REPLY_MODEL_TURNS));
   let lastContent = "", processedRequests = 0;
   // The report runs on the answer, not on reasoning: a number mentioned while thinking is not a claim.
   const finish = (content: string, partial: boolean, stopped = false, stepLimit = false, repetitionLimit = false, completionFailure?: ToolLoopCompletionFailure): ToolLoopResult => ({

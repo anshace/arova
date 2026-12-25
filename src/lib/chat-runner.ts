@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { agents, approvals, delegations, messages } from "@/db/schema";
 import { completionMessage, completionText, estimateTokens, loadProfiles, receiveUnaryCompletion, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
 import { loadSearchProfile } from "@/lib/web-search";
-import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, type ToolExecution } from "@/lib/tool-loop";
+import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, toolLoopTurnLimit, type ToolExecution } from "@/lib/tool-loop";
 import { ORG_SYSTEM, buildPeerPrompt, decollide, extractJsonObject, extractRoster, fallbackRoster, isOrgIntent, isTeamIntent, mentionConsult, parseRouting, parseTurn, resolvePeer, routingPrompt, type Roster, type Routing } from "@/lib/orchestration";
 import { allowsAction, normaliseCapabilities, planBlocks, resolveTools, tokenBudgetFor } from "@/lib/tools";
 import { decollideOrg, normaliseOrg, orgTemplate, type Org } from "@/lib/org";
@@ -380,7 +380,7 @@ async function runAgentToolLoop(workspaceId: string, agent: ChatAgent, plan: Mod
     tools: plan.tools,
     allowed: plan.toolIds,
     deps: { searchProfile: plan.searchProfile, mcpExecutor: plan.mcpTools.length ? mcpLoopExecutor(workspaceId, agent, plan.caps.permissionMode) : undefined },
-    maxSteps: 4,
+    maxSteps: toolLoopTurnLimit(plan.caps.maxTurns),
     shouldStop: control.shouldStop,
     classifyCompletionFailure: error => error instanceof QuotaExceeded ? "budget" : "completion",
     onEvent: event => send({ type: "tool", name: event.name, status: event.status, ...(event.detail ? { detail: event.detail } : {}) }),

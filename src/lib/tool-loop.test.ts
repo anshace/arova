@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { executeToolCall, runToolLoop, toolDefinitions, toolLoopMetadata } from "./tool-loop.ts";
+import { executeToolCall, runToolLoop, toolDefinitions, toolLoopMetadata, toolLoopTurnLimit } from "./tool-loop.ts";
 import { loadSearchProfile } from "./web-search.ts";
 
 const call = (name: string, args: Record<string, unknown>, id = "call-1") => ({ id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
@@ -665,4 +665,34 @@ test("a final model response that arrives after reader stop is not classified as
   assert.equal(result.partial, true);
   assert.equal(result.stepLimit, false);
   assert.equal(result.content, "Answer arrived after stop");
+});
+
+test("seat Max turns narrows but never raises the hard reply model-turn ceiling", () => {
+  assert.equal(toolLoopTurnLimit(1), 1);
+  assert.equal(toolLoopTurnLimit(2), 2);
+  assert.equal(toolLoopTurnLimit(0), 1, "legacy no-summons still permits one model reply turn");
+  assert.equal(toolLoopTurnLimit(null), 4);
+  assert.equal(toolLoopTurnLimit(undefined), 4);
+  assert.equal(toolLoopTurnLimit(8), 4);
+  assert.equal(toolLoopTurnLimit(25), 4);
+  assert.equal(toolLoopTurnLimit(NaN), 4);
+});
+
+test("a lower seat turn allowance bounds actual model completions independently of the tool-attempt ceiling", async () => {
+  const name = "mcp:docs:search";
+  for (const [seatLimit, expected] of [[1, 1], [2, 2], [0, 1], [null, 4], [25, 4]] as const) {
+    let completions = 0, processed = 0;
+    const result = await runToolLoop({
+      messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+      maxSteps: toolLoopTurnLimit(seatLimit),
+      deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
+      complete: async () => ({ content: "", toolCalls: [call(name, { turn: ++completions }, String(completions))] }),
+    });
+    assert.equal(completions, expected);
+    assert.equal(processed, expected);
+    assert.equal(result.partial, true);
+    assert.equal(result.stepLimit, true);
+    assert.equal(result.toolRequestLimit, undefined);
+    assert.match(result.content, /model turns/);
+  }
 });
