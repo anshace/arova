@@ -67,3 +67,5 @@ Example of a successful **synthetic** strict run:
 Treat the file as workspace data: it includes user-defined suite names and internal suite/history IDs. It contains no prompt/answer text, private provider configuration or credentials. The report measures only the configured expected-fragment tests, not broad model or application readiness.
 
 Audit/full workspace JSON export does not include structured eval tasks, suites, results or suite-run history. The evidence report is a CI artifact, not a database backup or restore input. Preserve an operational database backup to retain historical evidence; see [workspace restore](WORKSPACE-RESTORE.md) and [suite history migration](EVAL-HISTORY-MIGRATION.md).
+
+Version 1 also includes additive nullable `benchmarkCaseId` and `benchmarkContextId` fields. They identify recorded inputs, not a rate or a gate verdict. See [benchmark comparison and migration](EVAL-BENCHMARK.md).

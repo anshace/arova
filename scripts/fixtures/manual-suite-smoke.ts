@@ -74,5 +74,7 @@ try {
   await assert.rejects(persistManualSuiteEvidence(lostAck,later),{ message:diagnostic });
   assert.equal(calls,1);
   assert.deepEqual(await evidence(),{status:"COMPLETE",passed:1,started_at:day(4),h:4,e:4});
+  const { checkBenchmarkWriters } = await import("./eval-benchmark-smoke.ts");
+  await checkBenchmarkWriters();
   console.log("PASS manual evaluation completion: board entry, scoped atomic writes, stale summary protection, rollback and uncertain commit");
 } finally { await pool.end(); }

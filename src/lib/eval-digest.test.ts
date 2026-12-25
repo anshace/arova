@@ -21,8 +21,10 @@ test("perfect scored subset still has explicit coverage gap for errors, skips or
   }
 });
 
-test("latest scored rate compares with previous scored evidence across unscored rows", () => {
-  const evidence = collectEvalDigestEvidence([row({ failed: 1 }), row({ status: "SKIPPED", passed: 0, skipped: 1 }), row()], names, "0");
+test("matched complete benchmarks compare across unscored rows, legacy comparisons stay unknown", () => {
+  const match={benchmarkCaseId:"a".repeat(64),benchmarkContextId:"b".repeat(64),expectedTaskCount:2,availableTaskCount:2};
+  assert.equal(collectEvalDigestEvidence([row({failed:1}),row()],names,"0").drift.length,0);
+  const evidence = collectEvalDigestEvidence([row({ ...match, failed: 1 }), row({ status: "SKIPPED", passed: 0, skipped: 1 }), row({...match,passed:2})], names, "0");
   assert.deepEqual(evidence.drift, [{ suite: "Daily baseline", passRate: 0.5, scored: 2, previous: 1 }]);
   assert.equal(evidence.gaps.length, 0, "older skip does not imply newest run known incomplete");
 });
@@ -33,7 +35,7 @@ test("explicit zero gate is respected and malformed threshold is visible without
   assert.equal(collectEvalDigestEvidence([latest], names, "0.9").drift.length, 1);
   const invalid = collectEvalDigestEvidence([latest, row()], names, "BAD_PRIVATE_CONFIG");
   assert.equal(invalid.gateInvalid, true);
-  assert.equal(invalid.drift[0].previous, 1, "previous scored comparison still works");
+  assert.equal(invalid.drift.length, 0, "no threshold and no matching benchmark identity");
   assert.doesNotMatch(JSON.stringify(invalid), /BAD_PRIVATE_CONFIG/);
   assert.equal(collectEvalDigestEvidence([latest], names, "1.1").drift.length, 0, "invalid threshold not treated as a numerical target");
 });

@@ -6,6 +6,7 @@ import { buildSuiteRunHistoryValues } from "./suite-history.ts";
 import { suitePassRate, type SuiteCounts, type SuiteStatus } from "./suite.ts";
 
 type ManualRun = {
+  benchmarkCaseId?: string | null; benchmarkContextId?: string | null;
   workspaceId: string; suiteId: string; agentId: string; status: SuiteStatus; counts: SuiteCounts;
   expectedTaskCount: number; availableTaskCount: number; startedAt: Date; finishedAt: Date; callCeiling: number;
 };

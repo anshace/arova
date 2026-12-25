@@ -28,13 +28,13 @@ type AttemptEvidence = { status: EvalEvidenceStatus; summary: string; detail: st
  * seat's current instructions. Provider execution is outside the terminal evidence transaction;
  * a cancelled/otherwise finished run gets no new verdict, and a persistence error propagates.
  */
-export async function executeEvalTask(input: { workspaceId: string; task: TaskRow; agent: AgentRow; profile: ProviderProfile; system: string }): Promise<EvalAttempt> {
+export async function executeEvalTask(input: { workspaceId: string; task: TaskRow; agent: AgentRow; profile: ProviderProfile; system: string; pinnedVersionId?: string }): Promise<EvalAttempt> {
   const { workspaceId, task, agent, profile, system } = input;
   const startedAt = new Date();
   let runId: string;
   try {
     const [evalRun] = await db.insert(runs).values({
-      workspaceId, agentId: agent.id, agentVersionId: await ensureAgentVersion(agent),
+      workspaceId, agentId: agent.id, agentVersionId: input.pinnedVersionId ?? await ensureAgentVersion(agent),
       title: `Eval · ${task.name}`, status: "RUNNING", summary: task.prompt.slice(0, 240), initiator: "person", startedAt,
     }).returning({ id: runs.id });
     if (!evalRun?.id) throw new Error("Eval run insert was not acknowledged.");

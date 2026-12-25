@@ -45,14 +45,14 @@ export function digestSections(facts: DigestFacts): DigestSection[] {
     if (evals.gaps.length > 5) lines.push(`${evals.gaps.length - 5} additional coverage gap(s) in the sample.`);
     lines.push(...evals.storedGateFailures.slice(0, 5).map(e => `${e.suite}: ${recordedGateLabel(e.gate)} — review the failed CI run.`));
     if (evals.storedGateFailures.length > 5) lines.push(`${evals.storedGateFailures.length - 5} additional recorded gate failure(s) in the sample.`);
-    if (evals.gateInvalid) lines.push("EVAL_GATE_MIN_PASS is invalid; threshold comparison omitted until corrected. Drops from a prior scored rate may still be reported.");
+    if (evals.gateInvalid) lines.push("EVAL_GATE_MIN_PASS is invalid; threshold comparison omitted until corrected. Drops between fully scored runs on the same recorded benchmark may still be reported.");
     if (evals.unrepresentedSuites) lines.push(`${evals.unrepresentedSuites} configured suite(s) not represented in the recent history sample; no conclusion about them.`);
-    lines.push(`Based on ${evals.sampledRuns} newest stored suite run(s), up to ${EVAL_DIGEST_HISTORY_LIMIT}. Legacy history may lack original task totals; scored rates alone do not prove full coverage. Drift uses the current threshold, not a stored gate verdict.`);
+    lines.push(`Based on ${evals.sampledRuns} newest stored suite run(s), up to ${EVAL_DIGEST_HISTORY_LIMIT}. Legacy history may lack original task totals; scored rates alone do not prove full coverage. Drift uses the current threshold, not a stored gate verdict. Historical drops require matching recorded benchmark inputs and complete coverage; missing or different inputs are not comparable.`);
     sections.push({ heading: "Eval evidence", lines, empty: "" });
   }
   if (evals.drift.length) sections.push({
-    heading: "Eval drift",
-    lines: evals.drift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}% of ${e.scored} scored${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}% of scored)` : ""}${e.recordedGate ? ` · ${recordedGateLabel(e.recordedGate)}` : ""} — run the suite and read the failures before trusting this seat`),
+    heading: "Eval scores to review",
+    lines: evals.drift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}% of ${e.scored} scored${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}% of scored on the same benchmark)` : " (below the current threshold; no matched historical rate)"}${e.recordedGate ? ` · ${recordedGateLabel(e.recordedGate)}` : ""} — run the suite and read the failures before trusting this seat`),
     empty: "",
   });
   sections.push({

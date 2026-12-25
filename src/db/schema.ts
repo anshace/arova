@@ -231,11 +231,15 @@ export const suiteRuns = pgTable("suite_runs", {
   // NULL on legacy/rollback-written rows: never reconstruct historical coverage from current tasks.
   expectedTaskCount: integer("expected_task_count"),
   availableTaskCount: integer("available_task_count"),
+  // Run-start snapshots; never reconstruct historical identities from current tasks or settings.
+  benchmarkCaseId: text("benchmark_case_id"),
+  benchmarkContextId: text("benchmark_context_id"),
   // Only CI runs actually evaluate a gate policy; person/queue history leaves these NULL.
   gateThreshold: doublePrecision("gate_threshold"),
   gateRequireComplete: boolean("gate_require_complete"),
   gateVerdict: text("gate_verdict").$type<"PASS" | "PARTIAL" | "NO_EVIDENCE" | "FAIL">(),
 }, t => [
+  check("suite_runs_benchmark_ids_check", sql`(${t.benchmarkCaseId} IS NULL OR ${t.benchmarkCaseId} ~ '^[0-9a-f]{64}$') AND (${t.benchmarkContextId} IS NULL OR (${t.benchmarkCaseId} IS NOT NULL AND ${t.benchmarkContextId} ~ '^[0-9a-f]{64}$'))`),
   index("suite_runs_suite_index").on(t.suiteId, t.startedAt),
   check("suite_runs_coverage_counts_check", sql`
     (${t.expectedTaskCount} is null and ${t.availableTaskCount} is null)
