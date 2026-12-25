@@ -59,6 +59,12 @@ unreachable or slow database, with a short probe deadline and generic boolean re
 `/api/health` connectivity check remains available. Readiness is not a migration tool, full constraint
 or type audit, attachment integrity check, or proof that a model provider or worker is functioning.
 
+The queue worker also runs the same bounded schema readiness probe **before** advertising a
+heartbeat, claiming jobs or applying retention policies. It exits with a generic diagnostic if the
+database is unreachable or the current application's required columns are missing; it does not apply
+migrations or attempt pending work. Finish and verify the applicable migration before restarting the
+worker. This startup check is not a continuous schema audit; quiesce all writers during upgrades.
+
 The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
 in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
 SIGTERM. The consumer refreshes its heartbeat independently of job duration; during graceful

@@ -22,7 +22,8 @@ import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
-import { authenticatedRestoreAvailability } from "@/lib/restore-availability";
+import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
+import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/workspace-context";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
@@ -30,7 +31,7 @@ import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, 
 import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
 import { newLiveTurn, liveTurnInSession, liveTurnForConversation, updateLiveTurn, invalidateTurnRequest, sameEpoch, hasStoredPending, type LiveTurn, type TurnOrigin, type TurnRequest } from "@/lib/live-turn";
 
-const restoreAvailability = authenticatedRestoreAvailability();
+type ScopedTurnRequest = TurnRequest & { workspaceId: string };
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -88,8 +89,8 @@ type Board = {
   sandboxProvider: string; modelConfigured: boolean; profiles: Profile[]; modelSelections: ModelSelection[]; toolNotes: Record<string, string>;
   sandbox: { provider: string; capabilities: { graphical: boolean; pty: boolean; snapshots: boolean; takeover: boolean; persistentHome: boolean; multiScreen: boolean } };
   sandboxes: { id: string; agentId: string; provider: string; status: string; minutesUsed: number; createdAt: string }[];
-  auth: { providers: { name: string; label: string }[]; incomplete: { name: string; missing: string[] }[] };
-  identity: { signedIn: { name: string; email: string; role: string } | null; people: { id: string; name: string; email: string; role: string; addedAt: string; lastSeenAt: string | null; sessions: number }[] };
+  auth: { providers: { name: string; label: string }[]; incomplete: { name: string; missing: string[] }[]; requireSignin: boolean };
+  identity: { signedIn: { name: string; email: string; role: string } | null; workspaces: { id: string; name: string; role: string; paused: boolean }[]; people: { id: string; name: string; email: string; role: string; addedAt: string; lastSeenAt: string | null; sessions: number }[] };
   teams: Team[]; delegations: Delegation[]; memories: Memory[]; triggers: Trigger[];
   channels: Channel[]; channelDeliveries: ChannelDelivery[];
   evals: { tasks: EvalTask[]; results: EvalResultRow[]; suites: EvalSuite[]; summary: EvalSummary };
@@ -228,6 +229,11 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
 
 export default function Workbench() {
   const [data, setData] = useState<Board | null>(null);
+  const displayedWorkspace = useRef<string | null>(null);
+  const restoreAvailability = authenticatedRestoreAvailability(!!data?.auth.requireSignin, data?.identity.signedIn?.role ?? null);
+  const [workspaceChoice, setWorkspaceChoice] = useState("");
+  const [restoreNotice, setRestoreNotice] = useState("");
+  const selectedWorkspace = data?.identity.workspaces?.some(w => w.id === workspaceChoice) ? workspaceChoice : data?.workspace.id ?? "";
   const [loading, setLoading] = useState(true);
   const [signInProviders, setSignInProviders] = useState<Board["auth"]["providers"] | null>(null);
   const [authNotice, setAuthNotice] = useState("");
@@ -251,7 +257,7 @@ export default function Workbench() {
     setDraftSession(session => updateComposerDraft(session, address, update));
   const setDraft = (next: string | ((current: string) => string)) =>
     updateDraftAt(draftAddress, current => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
-  const turnRequest = useRef<TurnRequest | null>(null);
+  const turnRequest = useRef<ScopedTurnRequest | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveTurn<Message> | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   // Keep the existing single-turn lock even when the reader is in another conversation.
@@ -315,7 +321,7 @@ export default function Workbench() {
       const reg = await navigator.serviceWorker.register("/sw.js");
       await navigator.serviceWorker.ready;
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushState.publicKey });
-      const r = await fetch("/api/push/subscribe", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(sub.toJSON()) });
+      const r = await fetch("/api/push/subscribe", { method: "POST", headers: { "content-type": "application/json", ...expectedWorkspaceHeaders(data?.workspace.id) }, body: JSON.stringify(sub.toJSON()) });
       if (r.ok) setToast("Push enabled — approvals and urgent attention will reach this browser.");
       else setToast((await r.json().catch(() => ({}))).error ?? "Push could not be enabled.");
     } catch { setToast("Push was refused by the browser or is unavailable."); }
@@ -338,7 +344,7 @@ export default function Workbench() {
         const form = new FormData();
         form.append("audio", blob, "dictation.webm");
         setToast("Transcribing…");
-        const r = await fetch("/api/transcribe", { method: "POST", body: form }).catch(() => null);
+        const r = await fetch("/api/transcribe", { method: "POST", headers: expectedWorkspaceHeaders(data?.workspace.id), body: form }).catch(() => null);
         const j = r ? await r.json().catch(() => ({})) : {};
         if (!r?.ok) { if (r?.status === 401) clearDraftSession(draftSession); setToast(j.error ?? "The transcription failed."); return; }
         setDraft(d => (d ? d + " " : "") + String(j.text ?? "").trim());
@@ -367,7 +373,7 @@ export default function Workbench() {
     if (!list?.length || !address) return;
     const form = new FormData();
     for (const f of Array.from(list).slice(0, 4)) form.append("files", f);
-    const r = await fetch("/api/upload", { method: "POST", body: form }).catch(() => null);
+    const r = await fetch("/api/upload", { method: "POST", headers: expectedWorkspaceHeaders(data?.workspace.id), body: form }).catch(() => null);
     const j = r ? await r.json().catch(() => ({})) : {};
     if (!r?.ok) { if (r?.status === 401) clearDraftSession(address); setToast(j.error ?? "The upload failed."); return; }
     const files = Array.isArray(j.attachments) ? j.attachments as ComposerDraft["files"] : [];
@@ -465,6 +471,7 @@ export default function Workbench() {
         const reason = await r.json().catch(() => null);
         // A locked board must not leave its previous workspace visible after session expiry.
         setData(null);
+        displayedWorkspace.current = null;
         if (reason?.code === "SIGN_IN_REQUIRED") {
           const providers: unknown[] = Array.isArray(reason.providers) ? reason.providers : [];
           setSignInProviders(providers.filter((p): p is { name: string; label: string } =>
@@ -476,6 +483,13 @@ export default function Workbench() {
       const j = await r.json();
       // Don't overwrite a stream or an older page loaded while this request was in flight.
       if (turnRequest.current || historyGeneration !== earlierRequest.current.generation) return;
+      // A different tab may have changed this session's workspace. Keep unsent work
+      // in this tab's old context; do not install another tenant's board into its form state.
+      if (displayedWorkspace.current && displayedWorkspace.current !== j.workspace.id) {
+        setToast(WORKSPACE_CHANGED_MESSAGE);
+        return;
+      }
+      displayedWorkspace.current = j.workspace.id;
       setSignInProviders(null);
       setAuthNotice("");
       setData(j);
@@ -486,11 +500,11 @@ export default function Workbench() {
   useEffect(() => { load(); }, [load]);
   /** New workspaces default to New York. Adopt the browser's zone once so "8:00 AM" means the reader's 8:00 AM. */
   useEffect(() => {
-    if (!data || data.routines.length || localStorage.getItem("arova_tz_synced")) return;
+    if (!data || data.queue.paused || data.routines.length || localStorage.getItem("arova_tz_synced")) return;
     localStorage.setItem("arova_tz_synced", "1");
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (local && local !== data.workspace.timezone && data.workspace.timezone === "America/New_York") {
-      void fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "updateWorkspace", timezone: local }) }).then(() => load());
+      void fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(data.workspace.id) }, body: JSON.stringify({ action: "updateWorkspace", timezone: local }) }).then(() => load());
     }
   }, [data, load]);
   /** A scheduled run finishes after the page loaded, so keep looking while anything is RUNNING. */
@@ -572,7 +586,7 @@ export default function Workbench() {
     const routineKey = action === "runRoutine" ? String(payload.routineId ?? "") : "";
     if (routineKey && !runKeys.current.has(routineKey)) runKeys.current.set(routineKey, crypto.randomUUID());
     try {
-      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...(routineKey ? { "Idempotency-Key": runKeys.current.get(routineKey)! } : {}) }, body: JSON.stringify({ action, ...payload }) });
+      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(data?.workspace.id), ...(routineKey ? { "Idempotency-Key": runKeys.current.get(routineKey)! } : {}) }, body: JSON.stringify({ action, ...payload }) });
       // Read the status before parsing: a 500 rendered as HTML must surface the server's sentence, not a JSON error.
       const j = await r.json().catch(() => ({})) as { error?: string; board: Board; [key: string]: any };
       if (r.status === 401) clearDraftSession(draftSession);
@@ -589,13 +603,46 @@ export default function Workbench() {
     finally { setActionBusy(false); if (routineKey) runKeys.current.delete(routineKey); }
   }
 
+  async function restoreWorkspaceFile(file: File) {
+    if (!data || !restoreAvailability.available || busy) return;
+    if (file.size > MAX_RESTORE_BYTES) { setToast("That export exceeds the 32 MiB restore limit."); return; }
+    const sourceId = data.workspace.id;
+    setActionBusy(true);
+    setRestoreNotice("");
+    try {
+      // Send original JSON bytes; the server validates size and every supported record.
+      const r = await fetch("/api/import", { method: "POST", headers: { "content-type": "application/json", ...expectedWorkspaceHeaders(sourceId) }, body: file });
+      const result = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(result.error ?? "The restore failed.");
+      setRestoreNotice(result.note ?? "A separate paused workspace was restored.");
+      if (typeof result.workspaceId === "string") setWorkspaceChoice(result.workspaceId);
+      setToast("Restored. Select the new paused workspace in Account below to review it.");
+      await load();
+    } catch (error) { setToast(error instanceof Error ? error.message : "The restore failed."); }
+    finally { setActionBusy(false); }
+  }
+
+  async function switchWorkspace(target: string) {
+    if (!data || !target || target === data.workspace.id || busy) return;
+    setActionBusy(true);
+    try {
+      const r = await fetch("/api/auth/workspace", { method: "POST", headers: { "content-type": "application/json", ...expectedWorkspaceHeaders(data.workspace.id) }, body: JSON.stringify({ workspaceId: target }) });
+      const u = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(u.error ?? "Workspace selection failed.");
+      // Reset all pane/form/draft state rather than carrying it into another authenticated tenant.
+      clearDraftSession();
+      window.location.reload();
+    } catch (error) { setToast(error instanceof Error ? error.message : "Workspace selection failed."); }
+    finally { setActionBusy(false); }
+  }
+
   /** Assistant rows in the subject the reader was watching: one seat's thread, or one channel. */
   const rowsFor = (board: Board, subject: { agentId?: string; teamId?: string }) =>
     board.messages.filter(m => m.role === "assistant" && (subject.agentId ? m.agentId === subject.agentId : m.teamId === subject.teamId));
 
   /** The server writes the partial when it sees the reader go away, which is a moment after we
    * abort — so poll for the row instead of showing a reply that is not stored yet. */
-  async function awaitAssistantRow(request: TurnRequest, subject: { agentId?: string; teamId?: string }, before: number, tries = 10): Promise<Board | null> {
+  async function awaitAssistantRow(request: ScopedTurnRequest, subject: { agentId?: string; teamId?: string }, before: number, tries = 10): Promise<Board | null> {
     for (let i = 0; i < tries; i++) {
       await new Promise(r => setTimeout(r, 300));
       if (request.invalidated) return null;
@@ -605,6 +652,7 @@ export default function Workbench() {
       if (!r?.ok) continue;
       const j = (await r.json()) as Board;
       if (request.invalidated) return null;
+      if (j.workspace.id !== request.workspaceId) { setToast(WORKSPACE_CHANGED_MESSAGE); return null; }
       if (rowsFor(j, subject).length > before) return j;
     }
     return null;
@@ -615,9 +663,9 @@ export default function Workbench() {
     return last ? splitReasoning(last.content).answer.length : 0;
   };
 
-  function beginTurn(origin: TurnOrigin, content: string, previous: readonly Message[]): TurnRequest | null {
-    if (turnRequest.current) return null;
-    const request: TurnRequest = { origin, controller: new AbortController(), invalidated: false };
+  function beginTurn(origin: TurnOrigin, content: string, previous: readonly Message[]): ScopedTurnRequest | null {
+    if (turnRequest.current || !data) return null;
+    const request: ScopedTurnRequest = { origin, workspaceId: data.workspace.id, controller: new AbortController(), invalidated: false };
     turnRequest.current = request;
     setLiveTurn(newLiveTurn<Message>(origin, content, previous.filter(m => m.role === "user").map(m => m.id)));
     return request;
@@ -643,7 +691,7 @@ export default function Workbench() {
     // Tracked outside the try so the abort message can say whether anything ever streamed.
     let streamed = "";
     try {
-      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(branching
+      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(request.workspaceId) }, body: JSON.stringify(branching
         ? { action: "resendFromMessage", messageId: branching.id, agentId: agent.id, content, stream: true }
         : { action: "sendMessage", agentId: agent.id, content, stream: true, ...(pendingFiles.length ? { attachments: pendingFiles } : {}) }), signal: controller.signal });
       if (request.invalidated) return false;
@@ -749,7 +797,7 @@ export default function Workbench() {
     // Tracked outside the try so the abort message can say whether a report ever streamed.
     let streamed = "";
     try {
-      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "briefOrg", teamId: channel.id, content }), signal: controller.signal });
+      const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(request.workspaceId) }, body: JSON.stringify({ action: "briefOrg", teamId: channel.id, content }), signal: controller.signal });
       if (request.invalidated) return false;
       if (r.status === 401) { clearDraftSession(address); return false; }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "The brief was not accepted");
@@ -2021,17 +2069,10 @@ export default function Workbench() {
               <button className="ghost" type="button" disabled={busy} onClick={() => act("updateRetention", { eventsDays: retentionForm.events ? Number(retentionForm.events) : null, usageDays: retentionForm.usage ? Number(retentionForm.usage) : null }, "Retention saved")}>Save retention</button>
               <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
-                <input type="file" accept="application/json" aria-label="Import file" aria-describedby="restore-availability-hint" disabled={busy || !restoreAvailability.available} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; void (async () => {
-                  try {
-                    const data = JSON.parse(await f.text());
-                    const r = await fetch("/api/import", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
-                    const j = await r.json().catch(() => ({}));
-                    if (!r.ok) throw new Error(j.error ?? "The import failed.");
-                    setToast(j.note ?? "Imported as a new workspace.");
-                    await load();
-                  } catch (err) { setToast(err instanceof Error ? err.message : "The import failed."); }
-                })(); }} />
-                <span className="hint" id="restore-availability-hint">{restoreAvailability.available ? "An owner-only restore into a NEW workspace; existing workspace data is not overwritten." : restoreAvailability.reason} JSON does not contain attachment bytes: file references are marked omitted, and files must be re-uploaded to use them. Channels, triggers, the vault and sessions are not imported. Audit-only files are refused.</span></div>
+                <a className="ghost" href={`/api/export?mode=full&workspace=${encodeURIComponent(data.workspace.id)}`} download>Export full JSON</a>
+                <input type="file" accept="application/json" aria-label="Import file" aria-describedby="restore-availability-hint" disabled={busy || !restoreAvailability.available} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void restoreWorkspaceFile(f); }} />
+                <span className="hint" id="restore-availability-hint">{restoreAvailability.reason} JSON exports contain supported records, not a full backup; message text may be private. No attachment bytes, channels, triggers, vault credentials or sessions are restored. Files must be re-uploaded. Audit-only files are refused. Restore limit: 32 MiB.</span>
+                {restoreNotice && <p className="hint" role="status">{restoreNotice}</p>}</div>
               <div className="field"><label htmlFor="creator">Creator seat</label><select id="creator" value={data.workspace.creatorAgentId ?? ""} disabled={busy} onChange={e => act("assignCreator", { agentId: e.target.value || null }, e.target.value ? `${byId(e.target.value)?.name} may now found organisations` : "Creator designation cleared")}>
                 <option value="">None designated · any seat may propose an organisation</option>
                 {data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}
@@ -2041,9 +2082,17 @@ export default function Workbench() {
                 {data.identity.signedIn
                   ? <div className="kv"><span>{data.identity.signedIn.name}{data.identity.signedIn.email ? ` · ${data.identity.signedIn.email}` : ""}</span><span className="push"><span className={`chip ${data.identity.signedIn.role === "owner" ? "ran" : "idle"}`}><i />{data.identity.signedIn.role}</span></span></div>
                   : <p className="hint">{data.auth.providers.length ? "This browser is on an anonymous cookie session. Sign in to become a person on record." : "Identified by a browser cookie — no sign-in provider is configured on this server, so the cookie is the whole identity."}</p>}
+                {data.auth.requireSignin && data.identity.signedIn && (data.identity.workspaces?.length ?? 0) > 1 && <div className="field">
+                  <label htmlFor="active-workspace">Active workspace</label>
+                  <select id="active-workspace" value={selectedWorkspace} disabled={busy} onChange={e => setWorkspaceChoice(e.target.value)}>
+                    {data.identity.workspaces.map(w => <option key={w.id} value={w.id}>{w.name} · {w.role}{w.paused ? " · paused" : ""}{w.id === data.workspace.id ? " · current" : ""}</option>)}
+                  </select>
+                  <button type="button" className="ghost" disabled={busy || !selectedWorkspace || selectedWorkspace === data.workspace.id} onClick={() => void switchWorkspace(selectedWorkspace)}>Open selected workspace</button>
+                  <span className="hint">Switching reloads this tab; unsent drafts are not carried into the other workspace. Existing work and other browser sessions are not moved. If another tab changed the selection, refresh before taking an action.</span>
+                </div>}
                 {data.auth.providers.map(p => <a key={p.name} className="primary solid" href={`/api/auth/start?provider=${encodeURIComponent(p.name)}`}>Sign in with {p.label}<ArrowRight size={14} /></a>)}
                 {!data.identity.signedIn && data.auth.incomplete.length > 0 && <p className="hint mono">{data.auth.incomplete.map(i => `${i.name}: set ${i.missing.join(", ")}`).join(" · ")}</p>}
-                {data.identity.signedIn && <button className="ghost" type="button" disabled={busy} onClick={async () => { clearDraftSession(); await fetch("/api/auth/signout", { method: "POST" }); void load(); }}>Sign out</button>}
+                {data.identity.signedIn && <button className="ghost" type="button" disabled={busy} onClick={async () => { clearDraftSession(); await fetch("/api/auth/signout", { method: "POST" }); window.location.reload(); }}>Sign out</button>}
                 {data.identity.signedIn?.role === "owner" && data.identity.people.length > 0 && <div className="people">
                   <h4>People</h4>
                   {data.identity.people.map(p => <div className="kv" key={p.id}>
@@ -2071,7 +2120,7 @@ export default function Workbench() {
             <div className={`block ${settingsTab !== "registry" ? "is-hidden" : ""}`}>
               <h2>Agent registry</h2><p>Every seat the server has, with exact counts from SQL — not the board’s 60-row window. A pending approval is a human decision, not a failure.</p>
               <div className="field"><label htmlFor="registry-filter">Filter</label><input id="registry-filter" placeholder="name, role, team, status, provider" value={registryQuery} onChange={e => setRegistryQuery(e.target.value)} /><span className="hint">{registryRows.length} of {data.registry.length} seats.</span></div>
-              <p><a className="ghost" href="/api/export" download>Export audit JSON</a> <span className="hint">Runs, steps, events, approvals, delegations, memory and channel status. Message bodies, channel targets/tokens, keys and agent instructions are excluded.</span></p>
+              <p><a className="ghost" href={`/api/export?workspace=${encodeURIComponent(data.workspace.id)}`} download>Export audit JSON</a> <span className="hint">Runs, steps, events, approvals, delegations, memory and channel status. Message bodies, channel targets/tokens, keys and agent instructions are excluded.</span></p>
               {registryRows.length ? <div className="rows">{registryRows.map(r => <div className="row" key={r.id}>
                 <span className="row-face"><ShieldCheck size={15} /></span>
                 <span className="row-main"><strong>{r.name}<span className="mono">{r.permissionMode}</span></strong><span>{r.role} · {r.teamName ?? "bench"}{r.managerName ? ` · reports to ${r.managerName}` : ""} · {r.provider} · {r.tools} tool{r.tools === 1 ? "" : "s"}</span><span className="row-when">{r.lastRunAt ? `last run ${stamp(r.lastRunAt)} · ${r.lastRunStatus}` : "no run recorded"} · {r.runCount} run{r.runCount === 1 ? "" : "s"} · {r.routineCount} routine{r.routineCount === 1 ? "" : "s"}</span></span>

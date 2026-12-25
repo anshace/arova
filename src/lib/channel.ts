@@ -134,6 +134,15 @@ export function summonCeiling(facts: { envMax: number; seatMaxTurns: number | nu
   return Math.min(env, Math.max(0, Math.trunc(facts.seatMaxTurns) - 1));
 }
 
+/** A failed summons adds no answer to the routing context. With nothing gathered, the next
+ * eligible teammate is still routed against the original brief, not a nonexistent last reply. */
+export function briefConsultQuestion(asked: string, gathered: readonly { peer: { name: string }; answer: string }[]): string {
+  if (!gathered.length) return asked;
+  const NL = String.fromCharCode(10);
+  return [asked, "", "Already gathered from " + gathered.map(s => s.peer.name).join(" and ") + ": " + gathered[gathered.length - 1].answer.slice(0, 600),
+    "Consult again only if another seat's judgement is genuinely still missing."].join(NL);
+}
+
 export type ApprovalOutcome = "APPROVED" | "REJECTED";
 
 /**
