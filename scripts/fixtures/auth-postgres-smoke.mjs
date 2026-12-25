@@ -260,4 +260,3 @@ test("post-hardening identity, restore and tenant isolation against independent 
     assert.ok(scoped.data.agents.every(agent => agent.id !== sourceAgent));
   });
 });
-
