@@ -44,7 +44,7 @@ await board(B);
 const in2 = await signIn(B, "2");
 check("second person signs in", [302, 307].includes(in2.status), JSON.stringify(in2));
 const bB = await board(B);
-check("second person is a member, not an owner", bB.identity?.signedIn?.role === "member", JSON.stringify(bB.identity?.signedIn));
+check("second person is an operator, not an owner", bB.identity?.signedIn?.role === "operator", JSON.stringify(bB.identity?.signedIn));
 const bA2 = await board(A);
 check("owner sees both people", bA2.identity?.people?.length === 2, `people=${bA2.identity?.people?.length}`);
 const second = (bA2.identity.people ?? []).find(p => p.name === "Mock Second");
@@ -54,10 +54,25 @@ const rem = await B.get(`${BASE}/api/board`, { method: "POST", headers: { "conte
 const remJson = await rem.json();
 check("a member cannot promote themselves", remJson.error ? /owner/.test(remJson.error) : false, String(remJson.error).slice(0, 60));
 
+const viewer = await A.get(`${BASE}/api/board`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "setPersonRole", userId: second.id, role: "viewer" }) });
+check("owner sets the second person to viewer", viewer.status === 200, `status=${viewer.status}`);
+const outB = await B.get(`${BASE}/api/auth/signout`, { method: "POST" });
+B.absorb(outB);
+const viewerIn = await signIn(B, "2");
+const viewerBoard = await board(B);
+check("a viewer signing in again keeps their role", [302, 307].includes(viewerIn.status) && viewerBoard.identity?.signedIn?.role === "viewer", JSON.stringify(viewerBoard.identity?.signedIn));
+
 const rm = await A.get(`${BASE}/api/board`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "removePerson", userId: second.id }) });
 check("owner removes the member", rm.status === 200, `status=${rm.status}`);
 const bB2 = await board(B);
 check("the removed person's session is dead on next read", !bB2.identity?.signedIn, JSON.stringify(bB2.identity?.signedIn));
+
+const freshB = jar();
+const repeatIn = await signIn(freshB, "2");
+check("a fresh sign-in cannot revive removed membership", [302, 307].includes(repeatIn.status) && /access.*removed/i.test(decodeURIComponent(repeatIn.location ?? "")), decodeURIComponent(repeatIn.location ?? ""));
+check("removed identity gets no session cookie", !freshB.headers().cookie?.includes("arova_session="));
+const bA3AfterRemoval = await board(A);
+check("removed person stays out of the owner's people list", bA3AfterRemoval.identity?.people?.length === 1 && !bA3AfterRemoval.identity.people.some(p => p.id === second.id));
 
 const C = jar();
 const cStart = await C.get(`${BASE}/api/auth/start?provider=mock`);

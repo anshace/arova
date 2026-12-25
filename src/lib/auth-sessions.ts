@@ -4,7 +4,7 @@
  * The browser holds a random token in an httpOnly cookie; the database holds only its SHA-256
  * hash, so a leaked table cannot mint a session. A person is one (issuer, subject) pair; the
  * workspace is claimed by whoever signs in first and every later sign-in is a member unless the
- * owner promotes them. Removing a person ends their live sessions at the row level, which is why
+ * owner promotes them. Removing a person ends their live sessions and blocks rejoining by sign-in;
  * reads re-check membership instead of trusting the session row that already exists.
  */
 
@@ -15,13 +15,14 @@ import { db } from "@/db";
 import { events, memberships, sessions, users, workspaces } from "@/db/schema";
 import { exchangeCode, identityFromClaims, resolveEndpoints, verifyIdToken, type FlowDeps } from "./auth-flow.ts";
 import { loadAuthProviders, type AuthProvider } from "./auth-providers.ts";
+import { decideSignInMembership, type MemberRole } from "./auth-membership.ts";
 
 export const sessionCookie = "arova_session";
 export const flowCookie = "arova_oauth";
 export const SESSION_DAYS = 30;
 const SLIDING_TOUCH_MS = 60 * 60_000;
 
-export type MemberRole = "owner" | "operator" | "viewer" | "member";
+export type { MemberRole } from "./auth-membership.ts";
 export type Actor = { userId: string; workspaceId: string; role: MemberRole; name: string; email: string; picture: string };
 /** Spec 47 — what a role may do. "member" is the pre-47 name and acts as an operator. */
 export function canAct(role: string): boolean {
@@ -100,25 +101,22 @@ export async function completeSignIn(opts: {
 
   const [existingMembership] = await db.select().from(memberships).where(and(eq(memberships.workspaceId, workspaceId), eq(memberships.userId, user.id))).limit(1);
   const [{ count: ownerCount }] = await db.select({ count: sql<number>`count(*)::int` }).from(memberships).where(and(eq(memberships.workspaceId, workspaceId), eq(memberships.role, "owner"), isNull(memberships.removedAt)));
-  const becomesOwner = ownerCount === 0;
-  let role: "owner" | "operator" | "viewer" | "member";
-  if (existingMembership) {
-    role = existingMembership.role === "owner" ? "owner" : "member";
-    await db.update(memberships).set({ removedAt: null }).where(eq(memberships.id, existingMembership.id));
-  } else {
-    role = becomesOwner ? "owner" : "member";
+  const admission = decideSignInMembership(existingMembership, ownerCount);
+  if (!admission.ok) return admission;
+  const { role } = admission;
+  if (admission.write === "insert") {
     await db.insert(memberships).values({ workspaceId, userId: user.id, role });
-  }
-  if (becomesOwner && existingMembership) {
-    role = "owner";
-    await db.update(memberships).set({ role: "owner" }).where(eq(memberships.id, existingMembership.id));
+  } else if (admission.write === "promote" && existingMembership) {
+    // A concurrent owner removal must not be undone by an in-flight sign-in.
+    const [promoted] = await db.update(memberships).set({ role: "owner" }).where(and(eq(memberships.id, existingMembership.id), isNull(memberships.removedAt))).returning({ id: memberships.id });
+    if (!promoted) return { ok: false, error: "Your access to this workspace was removed. Contact its owner." };
   }
 
   const token = newToken();
   await db.insert(sessions).values({ userId: user.id, workspaceId, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + SESSION_DAYS * 86_400_000) });
   await db.insert(events).values({ workspaceId, agentId: null, type: "person.signed_in", detail: `${user.name}${role === "owner" ? " became the owner" : ""}` });
 
-  return { ok: true, token, actor: { userId: user.id, workspaceId, role, name: user.name, email: user.email, picture: user.picture } };
+  return { ok: true, token, actor: { userId: user.id, workspaceId, role: role === "member" ? "operator" : role, name: user.name, email: user.email, picture: user.picture } };
 }
 
 /** Who is this request, if anyone? A stale, revoked or expired session reads as anonymous. */
