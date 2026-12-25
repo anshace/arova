@@ -291,7 +291,8 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
  * leaving it open reads tokens nobody will see — while the text already received is kept, because
  * that is what the reader was shown.
  */
-export async function readSseText(response: Response, onText: (chunk: string) => void, shouldStop?: () => boolean): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null }> {
+export async function readSseText(response: Response, onText: (chunk: string) => void, shouldStop?: () => boolean,
+  onUsage?: (usage: { input: number; output: number }) => void): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null }> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Provider returned an empty stream");
   const decoder = new TextDecoder();
@@ -307,7 +308,7 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
       const reason = finishReason(line);
       if (reason) finish = reason;
       const counted = usageFromSseLine(line);
-      if (counted) usage = counted;
+      if (counted) { usage = counted; onUsage?.(counted); }
       const delta = sseDelta(line);
       if (!delta) continue;
       answer += delta;
@@ -318,8 +319,48 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
       break;
     }
   }
-  if (raw) { const tail = sseDelta(raw); if (tail) { answer += tail; onText(tail); } const t = finishReason(raw); if (t) finish = t; const u = usageFromSseLine(raw); if (u) usage = u; }
+  if (raw) { const tail = sseDelta(raw); if (tail) { answer += tail; onText(tail); } const t = finishReason(raw); if (t) finish = t; const u = usageFromSseLine(raw); if (u) { usage = u; onUsage?.(u); } }
   return { text: answer, finish, usage };
+}
+
+export type CompletionStreamInput = {
+  /** Resolves only to a successful completion response; the caller's abort reaches this request. */
+  request: () => Promise<Response>;
+  onText: (text: string) => void;
+  stopped: () => boolean;
+  inputTokens: number;
+  recordUsage: (input: number, output: number, exact: boolean) => Promise<unknown>;
+};
+
+/**
+ * Capture the deltas and usage even when the response body fails after it began. A successful
+ * HTTP response earns exactly one usage record; a pre-response rejection or a failure notice
+ * does not. Raw provider exceptions stay out of the returned record.
+ */
+export async function receiveCompletionStream(input: CompletionStreamInput): Promise<{ status: "completed" | "failed" | "cancelled"; text: string; finish: string }> {
+  let text = "", finish = "", failed = false, began = false;
+  const counts: { usage: { input: number; output: number } | null } = { usage: null };
+  if (!input.stopped()) {
+    try {
+      const response = await input.request();
+      began = true;
+      const result = await readSseText(response, delta => {
+        text += delta;
+        input.onText(delta);
+      }, input.stopped, usage => { counts.usage = usage; });
+      text = result.text;
+      finish = result.finish;
+      counts.usage = result.usage;
+    } catch {
+      failed = true;
+    }
+  }
+  if (began) {
+    const usage = counts.usage;
+    await input.recordUsage(usage?.input ?? input.inputTokens, usage?.output ?? estimateTokens(text), Boolean(usage));
+  }
+  const status = input.stopped() ? "cancelled" : failed || !text.trim() ? "failed" : "completed";
+  return { status, text, finish };
 }
 
 /** "length" means the server stopped writing because of the output budget, which is ours,
