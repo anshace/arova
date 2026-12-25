@@ -12,6 +12,7 @@ import { parseMarkdown, splitReasoning, type Block, type Inline as MdInline } fr
 import { hueFor, hueVars, sectionColor } from "@/lib/identity";
 import { describeSchedule } from "@/lib/scheduler";
 import { researchBrief } from "@/lib/research";
+import { compareSuiteBenchmarks } from "@/lib/suite-history";
 import { describeHistoricalEvalRun, type EvalSummary } from "@/lib/evals";
 import { suiteCallCeilingWarning, suiteStopEvidence } from "@/lib/suite";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
@@ -74,7 +75,7 @@ type SlackConnection = { id: string; kind: string; name: string; externalId: str
 type JobRow = { id: string; kind: string; subjectId: string | null; status: string; stalled: boolean; attempts: number; maxAttempts: number; runAt: string; lastError: string | null; createdAt: string };
 type DigestRow = { id: string; cadence: string; channelId: string | null; enabled: boolean; lastSentAt: string | null; nextSendAt: string | null };
 type InboxRow = { id: string; agentId: string; slug: string; token: string | null; enabled: boolean; allowedSenders: string[]; lastInboundAt: string | null; createdAt: string };
-type SuiteRun = { id: string; suiteId: string; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; trigger: string; startedAt: string; finishedAt: string | null; expectedTaskCount?: number | null; availableTaskCount?: number | null; gateThreshold?: number | null; gateRequireComplete?: boolean | null; gateVerdict?: string | null };
+type SuiteRun = { benchmarkCaseId?: string | null; benchmarkContextId?: string | null; id: string; suiteId: string; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; trigger: string; startedAt: string; finishedAt: string | null; expectedTaskCount?: number | null; availableTaskCount?: number | null; gateThreshold?: number | null; gateRequireComplete?: boolean | null; gateVerdict?: string | null };
 type Seat = { name: string; role: string; instructions: string; reportsTo: string | null };
 type Delegation = { id: string; messageId: string | null; fromAgentId: string; toAgentId: string; question: string; answer: string; model: string; inputTokens: number; outputTokens: number; createdAt: string };
 type BoardEvent = { id: string; agentId: string | null; type: string; detail: string; createdAt: string };
@@ -1917,9 +1918,10 @@ export default function Workbench() {
               if (!runs.length) return null;
               const history = runs.map(run => ({ run, evidence: describeHistoricalEvalRun(run) }));
               const latest = history[0].evidence;
+              const comparison = runs[1] ? compareSuiteBenchmarks(runs[0], runs[1]) : null;
               return <div className="row" key={s.id}>
                 <span className="row-face"><Gauge size={15} /></span>
-                <span className="row-main"><strong>{s.name}</strong><span>{history.map(({ run, evidence }) => <span key={run.id} className={`chip ${evidence.tone}`} title={evidence.detail} aria-label={`${evidence.label}; ${evidence.detail}`} style={{ marginRight: 4 }}><i />{evidence.label}</span>)}<span className="mono">{runs[0].trigger}</span></span><span className="row-when">{latest.passRate === null ? "latest run: no scored attempts" : `latest run: ${Math.round(latest.passRate * 100)}% of scored${latest.evidence === "incomplete" ? " · incomplete" : ""}`}{latest.coverage ? ` · ${latest.coverage.scored}/${latest.coverage.expected} intended scored · ${latest.coverage.missing} missing · ${latest.coverage.unstarted} unstarted` : " · original task total unknown"} · {runs[0].skipped} skipped · {runs[0].errored} errored{latest.gate ? ` · ${latest.gate.requireComplete ? "strict" : "default"} CI gate ≥ ${Math.round(latest.gate.threshold * 100)}%: ${latest.gate.verdict}` : ""} · {revisions} re-run(s) after a failure</span></span>
+                <span className="row-main"><strong>{s.name}</strong><span>{history.map(({ run, evidence }) => <span key={run.id} className={`chip ${evidence.tone}`} title={evidence.detail} aria-label={`${evidence.label}; ${evidence.detail}`} style={{ marginRight: 4 }}><i />{evidence.label}</span>)}<span className="mono">{runs[0].trigger}</span></span><span className="row-when">{latest.passRate === null ? "latest run: no scored attempts" : `latest run: ${Math.round(latest.passRate * 100)}% of scored${latest.evidence === "incomplete" ? " · incomplete" : ""}`}{latest.coverage ? ` · ${latest.coverage.scored}/${latest.coverage.expected} intended scored · ${latest.coverage.missing} missing · ${latest.coverage.unstarted} unstarted` : " · original task total unknown"} · {runs[0].skipped} skipped · {runs[0].errored} errored{latest.gate ? ` · ${latest.gate.requireComplete ? "strict" : "default"} CI gate ≥ ${Math.round(latest.gate.threshold * 100)}%: ${latest.gate.verdict}` : ""}{comparison ? ({ comparable:" · same fully scored benchmark as previous run", different:" · benchmark inputs changed", unknown:" · benchmark comparability unknown", incomplete:" · matching inputs, incomplete scored coverage" })[comparison] : ""} · {revisions} historical re-run(s) after a failure</span></span>
                 <span className="row-side"><span className="mono">{stamp(runs[0].startedAt)}</span></span>
               </div>;
             })}</div> : <div className="blank"><h3>No suite history yet</h3><p>Run a suite; every run is a stored point, and `npm run evals` gates CI on the same sequence.</p></div>}

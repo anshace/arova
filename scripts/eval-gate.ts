@@ -34,6 +34,8 @@ async function runGate(options: EvalGateOptions, threshold: number): Promise<Eva
     const { db } = await import("@/db");
     const { agents, evalTasks, evalSuites, suiteRuns } = await import("@/db/schema");
     const { runSuiteTasks } = await import("@/lib/suite");
+    const { benchmarkCaseId: caseIdentity } = await import("@/lib/eval-benchmark");
+    const { captureSuiteContext } = await import("@/lib/suite-context");
     const { executeEvalTask } = await import("@/lib/eval-runner");
     const { systemPromptFor } = await import("@/lib/board-core");
     const { resolveForAgent, loadProfiles } = await import("@/lib/model-gateway");
@@ -50,11 +52,13 @@ async function runGate(options: EvalGateOptions, threshold: number): Promise<Eva
       return finish("no-suites");
     }
     for (const suite of suites) {
-      const [agent] = await db.select().from(agents).where(eq(agents.id, suite.agentId)).limit(1);
+      const [agent] = await db.select().from(agents).where(and(eq(agents.id, suite.agentId), eq(agents.workspaceId, suite.workspaceId))).limit(1);
       const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, suite.workspaceId), eq(evalTasks.agentId, suite.agentId))))
         .filter(t => suite.taskIds.includes(t.id))
         .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
       const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
+      const benchmarkCaseId = caseIdentity({workspaceId:suite.workspaceId,suiteId:suite.id,taskIds:suite.taskIds,callCeiling:suite.callCeiling,tasks});
+      let benchmarkContextId: string | null = null;
       const startedAt = new Date();
       let counts: SuiteCounts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
       let status: SuiteStatus = "COMPLETE";
@@ -67,21 +71,23 @@ async function runGate(options: EvalGateOptions, threshold: number): Promise<Eva
         if (!options.json) console.log(`eval-gate: "${suite.name}" SKIPPED (${skipLabels[skipReason]}) — no model was called.`);
       } else {
         const system = await systemPromptFor(suite.workspaceId, agent, []);
-        const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId: suite.workspaceId, task, agent, profile, system }).then(a => a.outcome));
+        const context = await captureSuiteContext(agent, profile, system);
+        benchmarkContextId = context.benchmarkContextId;
+        const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId: suite.workspaceId, task, agent, profile, system, pinnedVersionId:context.agentVersionId }).then(a => a.outcome));
         counts = outcome.counts;
         status = outcome.status;
       }
       const result = assessEvalGate({ status, counts, expectedTasks: expectedTaskCount, threshold, requireComplete: options.requireComplete });
       const finishedAt = new Date();
-      const [history] = await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId: suite.workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, trigger: "ci", gateThreshold: threshold, gateRequireComplete: options.requireComplete, startedAt, finishedAt })).returning({ id: suiteRuns.id });
+      const [history] = await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId: suite.workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, trigger: "ci", benchmarkCaseId, benchmarkContextId, gateThreshold: threshold, gateRequireComplete: options.requireComplete, startedAt, finishedAt })).returning({ id: suiteRuns.id });
       if (!history?.id) throw new Error("Suite history insert was not acknowledged.");
       // Only acknowledge report rows after their durable history insert returns an ID.
-      const row = evalGateSuiteReport({ suiteId: suite.id, suiteName: suite.name, historyId: history.id, status, counts, availableTasks: availableTaskCount, assessment: result, skipReason, startedAt, finishedAt });
+      const row = evalGateSuiteReport({ suiteId: suite.id, suiteName: suite.name, historyId: history.id, status, counts, availableTasks: availableTaskCount, benchmarkCaseId, benchmarkContextId:benchmarkCaseId ? benchmarkContextId : null, assessment: result, skipReason, startedAt, finishedAt });
       recorded.push(row);
       if (!options.json) {
         const rate = row.passRate === null ? "unscored" : `${Math.round(row.passRate * 100)}%`;
         const gate = row.thresholdMet === null ? "not measured" : row.thresholdMet ? "met" : "below threshold";
-        console.log(`eval-gate: "${suite.name}" ${status} · ${counts.passed}/${row.scored} passed (${rate}) · coverage ${row.scored}/${row.expectedTasks} scored · ${counts.skipped} skipped · ${counts.errored} errored · ${row.missingTasks} missing · ${row.unstartedTasks} unstarted · ${counts.modelCalls} call(s) · gate ≥ ${Math.round(threshold * 100)}% ${gate} · evidence ${row.evidence} → ${row.verdict}`);
+        console.log(`eval-gate: "${suite.name}" ${status} · ${counts.passed}/${row.scored} passed (${rate}) · coverage ${row.scored}/${row.expectedTasks} scored · ${counts.skipped} skipped · ${counts.errored} errored · ${row.missingTasks} missing · ${row.unstartedTasks} unstarted · ${counts.modelCalls} call(s) · gate ≥ ${Math.round(threshold * 100)}% ${gate} · benchmark inputs ${row.benchmarkCaseId && row.benchmarkContextId ? "recorded" : "not fully identified"} · evidence ${row.evidence} → ${row.verdict}`);
       }
     }
     const report = finish("completed");

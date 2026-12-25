@@ -2,12 +2,15 @@
 import { summariseEvalGate, type EvalGateAssessment } from "./eval-gate-config.ts";
 import type { SuiteCounts, SuiteStatus } from "./suite.ts";
 
+import { validBenchmarkId } from "./suite-history.ts";
+
 export type EvalGatePolicy = { minimumPassRate: number; requireComplete: boolean };
 export type EvalGateOutcome = "completed" | "no-suites" | "unmatched-suite" | "invalid-options" | "invalid-configuration" | "runtime-error";
 export type EvalGateSkipReason = "agent-gone" | "no-surviving-tasks" | "local-model" | "unconfigured-model";
 
 /** IDs identify the acknowledged suite history row; names are user-defined workspace data. */
 export type EvalGateSuiteReport = EvalGateAssessment & {
+  benchmarkCaseId: string | null; benchmarkContextId: string | null;
   suiteId: string;
   suiteName: string;
   historyId: string;
@@ -22,6 +25,7 @@ export type EvalGateSuiteReport = EvalGateAssessment & {
 };
 
 export function evalGateSuiteReport(input: {
+  benchmarkCaseId?: string | null; benchmarkContextId?: string | null;
   suiteId: string; suiteName: string; historyId: string; status: SuiteStatus;
   counts: SuiteCounts; availableTasks: number; assessment: EvalGateAssessment;
   skipReason: EvalGateSkipReason | null; startedAt: Date; finishedAt: Date;
@@ -31,6 +35,8 @@ export function evalGateSuiteReport(input: {
   const { evidence, passRate, scored, expectedTasks, thresholdMet, verdict } = assessment;
   return {
     suiteId, suiteName, historyId, status,
+    benchmarkCaseId:validBenchmarkId(input.benchmarkCaseId) ? input.benchmarkCaseId : null,
+    benchmarkContextId:validBenchmarkId(input.benchmarkCaseId) && validBenchmarkId(input.benchmarkContextId) ? input.benchmarkContextId : null,
     expectedTasks, availableTasks, missingTasks: expectedTasks - availableTasks,
     unstartedTasks: Math.max(0, availableTasks - scored - skipped - errored),
     counts: { passed, failed, skipped, errored, modelCalls },

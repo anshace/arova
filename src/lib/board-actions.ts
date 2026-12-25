@@ -21,6 +21,8 @@ import { runSandboxCommand } from "@/lib/sandbox-run";
 import { webFetch } from "@/lib/web-fetch";
 import { runLocalTool } from "@/lib/local-tools";
 import { executeEvalTask } from "@/lib/eval-runner";
+import { benchmarkCaseId as caseIdentity } from "@/lib/eval-benchmark";
+import { captureSuiteContext } from "@/lib/suite-context";
 import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
 import { persistManualSuiteEvidence } from "@/lib/manual-suite-evidence";
 import { collectResearchSource } from "@/lib/research-store";
@@ -381,6 +383,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const order = new Map(suite.taskIds.map((id, index) => [id, index]));
     const tasks = rows.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
+    const benchmarkCaseId = caseIdentity({workspaceId:workspaceId,suiteId:suite.id,taskIds:suite.taskIds,callCeiling:suite.callCeiling,tasks});
+    let benchmarkContextId: string | null = null;
     const startedAt = new Date();
     let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
     let status: SuiteStatus = "COMPLETE";
@@ -391,12 +395,14 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       counts = { ...counts, skipped: tasks.length };
     } else {
       const system = await systemPromptFor(workspaceId, agent, []);
-      const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId, task, agent, profile, system }).then(a => a.outcome));
+      const context = await captureSuiteContext(agent, profile, system);
+      benchmarkContextId = context.benchmarkContextId;
+      const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId, task, agent, profile, system, pinnedVersionId:context.agentVersionId }).then(a => a.outcome));
       counts = outcome.counts;
       status = outcome.status;
     }
     const recorded = await persistManualSuiteEvidence(db, {
-      workspaceId, suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount,
+      workspaceId, suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount, benchmarkCaseId, benchmarkContextId,
       startedAt, finishedAt: new Date(), callCeiling: suite.callCeiling,
     });
     if (!recorded) throw new Error("The suite or seat is no longer available. Individual attempts may have been recorded.");

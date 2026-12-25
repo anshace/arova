@@ -55,3 +55,5 @@ This additive change is designed to permit the previous application and worker t
 If the previous release cannot run against the additive schema, restore the verified pre-upgrade archive to a separate volume/database and validate it before switching. Retain the upgraded database for recovery, and account for any work recorded after the backup. Never overwrite or delete an existing volume as a migration workaround. JSON workspace export is not a substitute for the operational database backup. Both audit and full JSON omit structured eval tasks, suites, results and suite-run evidence; a portable workspace restore does not recreate this history.
 
 The disposable deployment smoke exercises the fresh schema, an independently restored 0009 fixture, the one-way migration, current readiness and old-writer compatibility without contacting providers or existing deployments.
+
+Newer application versions also require [0011 benchmark identity](EVAL-BENCHMARK.md). Apply it after 0010 before expecting current readiness.

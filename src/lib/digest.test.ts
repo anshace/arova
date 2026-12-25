@@ -47,12 +47,13 @@ test("a live worker states the same queue honestly", () => {
 });
 
 test("eval drift names measured score, previous score, and bounded sample", () => {
+  const match={benchmarkCaseId:"a".repeat(64),benchmarkContextId:"b".repeat(64),expectedTaskCount:10,availableTaskCount:10};
   const evalEvidence = collectEvalDigestEvidence([
-    { suiteId: "suite", status: "COMPLETE", passed: 1, failed: 1, skipped: 0, errored: 0 },
-    { suiteId: "suite", status: "COMPLETE", passed: 9, failed: 1, skipped: 0, errored: 0 },
+    { ...match, suiteId: "suite", status: "COMPLETE", passed: 5, failed: 5, skipped: 0, errored: 0 },
+    { ...match, suiteId: "suite", status: "COMPLETE", passed: 9, failed: 1, skipped: 0, errored: 0 },
   ], new Map([["suite", "Weekly baseline"]]), undefined);
   const sections = digestSections(facts({ evalEvidence }));
-  assert.match(sections.find(s => s.heading === "Eval drift")?.lines[0] ?? "", /Weekly baseline: 50% of 2 scored \(was 90% of scored\)/);
+  assert.match(sections.find(s => s.heading === "Eval scores to review")?.lines[0] ?? "", /Weekly baseline: 50% of 10 scored \(was 90% of scored on the same benchmark\)/);
   assert.match(sections.find(s => s.heading === "Eval evidence")?.lines.join(" ") ?? "", /up to 60.*do not prove full coverage/);
 });
 
@@ -67,7 +68,7 @@ test("newer unscored coverage gap is visible with older score labeled prior, not
   assert.match(text, /EVAL_GATE_MIN_PASS is invalid/);
   assert.match(text, /1 configured suite\(s\) not represented/);
   assert.match(text, /2 newest stored suite run\(s\), up to 60/);
-  assert.doesNotMatch(text, /Eval drift:|Everything the ladder watches is quiet|PRIVATE_INVALID/);
+  assert.doesNotMatch(text, /Eval scores to review:|Everything the ladder watches is quiet|PRIVATE_INVALID/);
 });
 
 test("partial perfect score, errored count and ceiling are rendered as incomplete evidence", () => {
@@ -76,7 +77,7 @@ test("partial perfect score, errored count and ceiling are rendered as incomplet
   ], new Map([["suite", "Partial suite"]]), "0");
   const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
   assert.match(text, /latest run incomplete \(100% of 1 scored\).*1 errored.*recorded ceiling stop.*older runs.*other halts/);
-  assert.doesNotMatch(text, /Eval drift:|full pass/i);
+  assert.doesNotMatch(text, /Eval scores to review:|full pass/i);
 });
 
 test("new stored intended count makes otherwise perfect COMPLETE subset visibly missing", () => {
@@ -95,7 +96,7 @@ test("digest distinguishes historical recorded failed gate from today's lower th
   const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
   assert.match(text, /Stored gate fixture: recorded strict CI gate \(threshold 0.9\): FAIL/);
   assert.match(text, /Drift uses the current threshold, not a stored gate verdict/);
-  assert.doesNotMatch(text, /Eval drift:|Everything the ladder watches is quiet/);
+  assert.doesNotMatch(text, /Eval scores to review:|Everything the ladder watches is quiet/);
 });
 
 test("an explicitly halted eval suite is not reported as cost-ceiling exhaustion", () => {

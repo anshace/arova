@@ -48,6 +48,8 @@ const fixtureModules = {
       }};}
     };
   `,
+  "@/lib/eval-benchmark": new URL("./eval-benchmark.ts", import.meta.url).href,
+  "@/lib/suite-context": "export async function captureSuiteContext(){return {benchmarkContextId:null,agentVersionId:undefined}}",
   "@/lib/suite": suiteRunner,
   "@/lib/eval-runner": `
     export async function executeEvalTask({task}) {
@@ -68,7 +70,7 @@ const fixtureModules = {
   "@/lib/board-core": "export async function systemPromptFor(workspaceId){ if(process.env.EVAL_GATE_FIXTURE_MODE==='runtime-error'&&workspaceId==='w2') throw new Error('PRIVATE_FIXTURE_PROVIDER_DETAIL'); return 'fixture instructions'; }",
   "@/lib/model-gateway": "export function loadProfiles(){return []} export function resolveForAgent(){return {name:'fixture',configured:process.env.EVAL_GATE_FIXTURE_MODE!=='skipped'};}",
 };
-const mapping = Object.fromEntries(Object.entries(fixtureModules).map(([name, value]) => [name, name === "@/lib/suite" ? value : moduleUrl(value)]));
+const mapping = Object.fromEntries(Object.entries(fixtureModules).map(([name, value]) => [name, name === "@/lib/suite" || name === "@/lib/eval-benchmark" ? value : moduleUrl(value)]));
 const loader = moduleUrl(`const mapping=${JSON.stringify(mapping)}; export function resolve(specifier,context,next){return Object.hasOwn(mapping,specifier)?{url:mapping[specifier],shortCircuit:true}:next(specifier,context);}`);
 const preload = moduleUrl(`import {register} from 'node:module'; register(${JSON.stringify(loader)});`);
 

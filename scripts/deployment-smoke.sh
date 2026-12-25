@@ -439,8 +439,11 @@ assert_worker_schema_refused "$legacy_eval_db"
 "${restore[@]}" exec -T db pg_restore -U arova -d "$upgrade_eval_db" --exit-on-error --single-transaction --no-owner --no-privileges < "$backup_dir/eval-legacy.dump"
 evalschema "$upgrade_eval_db" false || fail "restored legacy eval clone unexpectedly ready"
 evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0010_eval_run_evidence.sql
+evalschema "$upgrade_eval_db" false || fail "current readiness accepted 0010 without benchmark fields"
+evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0011_eval_benchmark_identity.sql
 evalschema "$upgrade_eval_db" true || fail "migrated eval schema not ready"
 evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-upgraded.sql
+evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-benchmark-upgraded.sql
 legacy_unchanged="$(evalsql "$legacy_eval_db" -Atqc "SELECT
   (SELECT count(*) FROM public.suite_runs)=1
   AND EXISTS (SELECT 1 FROM public.suite_runs WHERE passed=1 AND failed=1 AND skipped=1 AND errored=0 AND model_calls=2)
