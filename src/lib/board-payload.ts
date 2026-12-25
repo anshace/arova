@@ -6,6 +6,7 @@ import { sandboxProvider } from "@/lib/sandbox";
 import { redactTarget } from "@/lib/channels";
 import { WORKER_STALE_MS, workerIsStale } from "@/lib/jobs";
 import { stalledJobPredicate, queueStatusCounts } from "@/lib/queue-status-sql";
+import { countLongRunningRuns, longRunningRunPredicateAt } from "@/lib/run-age-observation";
 import { parseAllowlist } from "@/lib/policy";
 import { buildRegistry, type RegistryStats } from "@/lib/registry";
 import { loadProfiles, modelSelections, type ProviderProfile } from "@/lib/model-gateway";
@@ -45,16 +46,18 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
   const profiles = loadProfiles();
   // All approval displays and aggregates use one database-clock snapshot. Expiry is a view state, not a write.
   const approvalNow = new Date(record.approvalClockMs);
+  const longRunningPredicate = longRunningRunPredicateAt(approvalNow);
   const pendingApprovalFilter = realActionableApprovalAt(workspaceId, approvalNow);
   // The message window is the newest rows; older history stays in Postgres and opens through the
   // loadEarlier action. The completed-runs total is counted in SQL over ALL rows, so windowing the
   // payload never changes a number the board claims.
   const MESSAGE_WINDOW = 200, RUN_WINDOW = 60, STEP_WINDOW = 300, APPROVAL_WINDOW = 60;
-  const [agentList, messagePage, routineList, runList, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueCounts, queueBeats, slackConnections, digestList, suiteRunHistory, inboxList] = await Promise.all([
+  const [agentList, messagePage, routineList, runList, longRunningRuns, stepList, approvalList, connectionList, sandboxList, eventList, usage, teamList, memoryList, triggerList, beats, channelList, deliveryList, evalTaskList, evalResultList, evalTotals, suiteList, researchProjectList, researchSourceList, researchFindingList, runStats, pendingStats, routineStats, totalsRows, goalList, watchList, attentionList, credentialList, skillList, versionCounts, jobList, queueCounts, queueBeats, slackConnections, digestList, suiteRunHistory, inboxList] = await Promise.all([
     db.select().from(agents).where(and(eq(agents.workspaceId, workspaceId), isNull(agents.deletedAt))).orderBy(agents.createdAt),
     db.select().from(messages).where(eq(messages.workspaceId, workspaceId)).orderBy(desc(messages.createdAt), desc(messages.id)).limit(MESSAGE_WINDOW + 1),
     db.select().from(routines).where(eq(routines.workspaceId, workspaceId)).orderBy(desc(routines.createdAt)),
-    db.select().from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(RUN_WINDOW),
+    db.select({ ...getTableColumns(runs), longRunning: longRunningPredicate.as("long_running") }).from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(RUN_WINDOW),
+    countLongRunningRuns(db, workspaceId, approvalNow),
     db.select().from(runSteps).where(eq(runSteps.workspaceId, workspaceId)).orderBy(desc(runSteps.createdAt)).limit(STEP_WINDOW),
     db.select().from(approvals).where(eq(approvals.workspaceId, workspaceId))
       .orderBy(desc(sql`case when ${pendingApprovalFilter} then 1 else 0 end`), desc(approvals.createdAt), desc(approvals.id)).limit(APPROVAL_WINDOW),
@@ -231,6 +234,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
         paused: Boolean(workspace.pausedAt),
         pending: Number(queueCounts[0]?.pending ?? 0),
         stalled: Number(queueCounts[0]?.stalled ?? 0),
+        longRunningRuns,
       };
     })(),
     // Spec 35 — native Slack app connections: names and status only, never the sealed envelope.

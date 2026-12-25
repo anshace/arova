@@ -11,7 +11,6 @@ import { finishRun } from "@/lib/run-contract";
 import { drizzleRunStore } from "@/lib/run-contract-drizzle";
 import { dailyCallLimit, overQuota, recordUsage } from "@/lib/budget";
 import { ensureAgentVersion } from "@/lib/versions-drizzle";
-import { liveRuns } from "@/lib/routine-runner";
 import { board } from "@/lib/board-payload";
 import { callsToday, channelTurns, chatMessages, maxDelegations, notifyChannels, peersOf, postToChannel, quotaReply, recallMemories, savedSkillsBlock, streamTimeoutMs, type ChatAgent, type Peer, type Reply } from "@/lib/board-core";
 import { consultPeer, integrateMessages, routeDecision } from "@/lib/chat-runner";
@@ -54,7 +53,6 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
       .where(and(eq(runs.workspaceId, workspaceId), eq(runs.idempotencyKey, idempotencyKey ?? ""))).limit(1);
     return { runId: existing?.id ?? "", status: existing?.status ?? "UNKNOWN", summary: existing?.summary ?? "" };
   }
-  liveRuns.add(run.id);
   const step = (title: string, detail = "") => db.insert(runSteps).values({ workspaceId, runId: run.id, title, detail });
   // What the caller is told when it is not a browser: a trigger needs an outcome to answer with.
   const outcome = { runId: run.id, status: "RUNNING" as string, summary: "" };
@@ -63,7 +61,6 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
   const setOutcome = (status: string, summary: string, notify = false) => {
     outcome.status = status;
     outcome.summary = summary;
-    liveRuns.delete(run.id);
     if (notify) void notifyChannels(workspaceId, team.id, { kind: "run", title: "Brief · " + team.name, status, summary, agentName: lead.name, teamName: team.name, runId: run.id });
   };
   const finishRunForBrief = async (status: string, summary: string) => {

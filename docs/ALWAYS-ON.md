@@ -91,6 +91,15 @@ panel counts all waiting jobs and `RUNNING` jobs with missing or expired leases 
 workspace. Treat such jobs as needing inspection: they are not automatically replayed, because an
 external action may already have happened. A fresh heartbeat does not prove that every job succeeded.
 
+A run recorded as `RUNNING` for at least 15 minutes appears as **long-running** in the workspace's
+run list and control room. It is an observation, not a failure, a restart diagnosis or proof
+that an executor is still active. Queue lease status is a separate signal: a current lease does
+not prove an external effect completed, and an expired lease does not prove it did not. Review the
+recorded steps, queue state and delivery/effect history before any explicit operator decision.
+The scheduler does not automatically close, clear or replay these records based on age. An
+uncertain old routine may need inspection before another manual run; do not clear its status
+or repeat a possible side effect simply to unblock it.
+
 Scheduled evaluation jobs become `SUCCEEDED` only in the transaction that records their suite run,
 latest applicable summary and audit event. A missing or unavailable suite or seat fails before
 evaluation; a cancelled or no-longer-owned job cannot add a successful aggregate. If prompt/task
@@ -187,7 +196,7 @@ outside:
    * **cron-job.org / UptimeRobot / crontab**:
      `curl -X POST https://your-host/api/cron -H "Authorization: Bearer $CRON_SECRET"`
 
-A successful call returns `{"ok":true,"workspaces":1,"claimed":1,"reaped":0,"tookMs":...}`.
+A successful call returns `{"ok":true,"workspaces":1,"claimed":1,"reaped":0,"tookMs":...}`. The legacy `reaped` field remains zero for compatibility; age alone is never a terminal run outcome.
 
 ## Putting a time trigger on an agent
 

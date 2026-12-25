@@ -42,7 +42,7 @@ type Agent = { id: string; name: string; role: string; instructions: string; ava
 type Message = { id: string; agentId: string | null; teamId: string | null; role: string; content: string; kind: string; metadata: Record<string, unknown>; attachments?: { id: string; name: string; mime: string; size: number }[] | null; createdAt: string };
 const EMPTY_LIVE_POSTS: Message[] = [];
 type Routine = { id: string; agentId: string; name: string; description: string; schedule: string; timezone: string; enabled: boolean; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null; failStreak: number };
-type Run = { id: string; agentId: string; routineId: string | null; agentVersionId: string | null; title: string; status: string; summary: string; initiator: string; startedAt: string; completedAt: string | null };
+type Run = { longRunning?: boolean; id: string; agentId: string; routineId: string | null; agentVersionId: string | null; title: string; status: string; summary: string; initiator: string; startedAt: string; completedAt: string | null };
 type Step = { id: string; runId: string; title: string; detail: string; createdAt: string };
 type Approval = { id: string; agentId: string; title: string; detail: string; status: string; createdAt: string };
 type Profile = { name: string; label: string; model: string; configured: boolean; builtIn: boolean; modelPinned?: boolean; maxContextTokens: number };
@@ -104,7 +104,7 @@ type Board = {
   scheduler: SchedulerInfo;
   goals: Goal[]; watches: Watch[]; attention: AttentionItem[]; credentials: VaultCredential[]; skills: Skill[]; slackConnections: SlackConnection[]; digest: DigestRow[]; suiteRuns: SuiteRun[]; inboxes: InboxRow[];
   jobs: JobRow[];
-  queue: { workerLive: boolean; lastSeenAt: string | null; pid: number | null; staleWindowMs: number; paused: boolean; pending: number; stalled: number };
+  queue: { workerLive: boolean; lastSeenAt: string | null; pid: number | null; staleWindowMs: number; paused: boolean; pending: number; stalled: number; longRunningRuns?: number };
   toolPolicy: { allowedHosts: number; credentialKeyConfigured: boolean };
 };
 type Pane = "overview" | "org" | "scheduler" | "tools" | "settings" | "channel" | "research";
@@ -207,7 +207,7 @@ function SeatNode({ selected, agent, secondary, dot, count, lastAt, indent = 0, 
     <span className="node-tile"><FaceIcon agent={agent} /></span>
     <span className="node-body">
       <span className="node-line">
-        <i className={`dot ${dot}`} title={`${dot === "ran" ? "a run is executing" : dot === "waiting" ? "waiting: blocked on a tool, your decision, or a due schedule" : dot === "fault" ? "its last run faulted" : "idle"}`} />
+        <i className={`dot ${dot}`} title={`${dot === "ran" ? "a run is recorded as running or queued" : dot === "waiting" ? "waiting or needs inspection: review runs, tools, decisions and schedules" : dot === "fault" ? "its last run faulted" : "idle"}`} />
         <strong>{agent.name}</strong>
         {agent.status !== "ACTIVE" && <span className="node-pause">paused</span>}
         <span className="node-count">{count}</span>
@@ -972,8 +972,8 @@ export default function Workbench() {
       const cur = map.get(id);
       if (!cur || order.indexOf(tone) < order.indexOf(cur)) map.set(id, tone);
     };
-    // Only the seat's most recent run paints the dot: any historic COMPLETED row lighting "a run is
-    // executing" (and any old FAILED one painting it red forever) is the lie this replaces.
+    // Only the most recent recorded run paints the dot. A long-running record needs inspection;
+    // it cannot prove that the executor is active or failed.
     const latestRun = new Map<string, Run>();
     for (const r of data.runs) {
       const cur = latestRun.get(r.agentId);
@@ -981,7 +981,7 @@ export default function Workbench() {
     }
     for (const r of latestRun.values()) {
       if (isSample(r)) continue;
-      if (r.status === "RUNNING" || r.status === "QUEUED") put(r.agentId, "ran");
+      if (r.status === "RUNNING" || r.status === "QUEUED") put(r.agentId, r.longRunning ? "waiting" : "ran");
       else if (r.status === "WAITING_FOR_TOOL") put(r.agentId, "waiting");
       else if (["FAILED", "CANCELLED", "TIMED_OUT"].includes(r.status)) put(r.agentId, "fault");
     }
@@ -1032,7 +1032,7 @@ export default function Workbench() {
     if (!data) return [];
     return data.runs.filter(r => ["WAITING_FOR_TOOL", "QUEUED", "RUNNING"].includes(r.status)).map(r => ({
       run: r, tone: toneOf(r.status, isSample(r)) as Tone,
-      note: r.status === "RUNNING" ? r.routineId ? "executing now — the scheduler claimed it and is waiting on the model" : "a brief is being answered in its channel right now"
+      note: r.status === "RUNNING" ? r.longRunning ? "long-running record: inspect steps and queue activity; age is not an outcome" : "recorded as running; no terminal outcome yet"
         : r.status === "WAITING_FOR_TOOL" ? r.routineId ? "the daily model budget was reached, so it waited instead of spending more" : "the daily model budget stopped this brief part-way"
         : "queued behind the worker",
     }));
@@ -1729,10 +1729,12 @@ export default function Workbench() {
             <div className="kv"><span>Queued jobs waiting</span><span className="push mono">{data.queue.pending}</span></div>
             <div className="kv"><span>Running jobs with missing or expired lease</span><span className="push mono">{data.queue.stalled}</span></div>
             {data.queue.stalled > 0 && <p className="hint">These jobs need inspection, not automatic replay. An external action may already have occurred; review the recorded run and delivery history.</p>}
+            {typeof data.queue.longRunningRuns === "number" && <div className="kv"><span>Runs still recorded as running after 15 minutes</span><span className="push mono">{data.queue.longRunningRuns}</span></div>}
+            {(data.queue.longRunningRuns ?? 0) > 0 && <p className="hint">Age alone cannot tell whether these runs are active or interrupted. Review Runs, queue lease status and recorded effects before taking action. Do not assume failure or replay the work.</p>}
             <div className="kv"><span>Automatic work</span><span className="push">{data.queue.paused
               ? <button className="ghost" disabled={busy} onClick={() => act("resumeWork", {}, "Work resumed — due schedules and queued jobs can continue")}><Play size={14} />Resume work</button>
               : <button className="ghost" disabled={busy} onClick={() => act("pauseWork", {}, "Work paused — new scheduled and queue claims wait; already-claimed work may finish")}><Pause size={14} />Pause work</button>}</span></div>
-            {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.stalled ? "running — lease needs inspection" : j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
+            {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.stalled ? "running — lease needs inspection" : j.status === "RUNNING" ? "running — lease current at check" : j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
           </div>
           <div className="pane-tabs"><Tabs value={autoTab} onChange={setAutoTab} items={[{ id: "routines", label: "Routines", count: data.routines.length }, { id: "runs", label: "Runs", count: data.runs.length }, { id: "evals", label: "Evals", count: data.evals.tasks.length }, { id: "goals", label: "Goals", count: data.goals.length }, { id: "always-on", label: "24/7 control room" }]} /></div>
           {autoTab === "goals" && <div>
@@ -1888,7 +1890,7 @@ export default function Workbench() {
           {data.runs.length ? <div className="rows">{data.runs.map(r => <button className="row" key={r.id} onClick={() => setDialog(r)}>
             <span className="row-face"><Activity size={15} /></span>
             <span className="row-main"><strong>{r.title}</strong><span>{byId(r.agentId)?.name ?? "removed agent"} · {r.initiator === "person" ? "" : r.initiator === "routine" ? "started by its schedule · " : "started by an inbound trigger · "}{r.summary}</span></span>
-            <span className="row-side"><State status={r.status} sample={isSample(r)} /><time>{dayLabel(r.startedAt)} {clock(r.startedAt)}</time></span>
+            <span className="row-side"><State status={r.status} sample={isSample(r)} />{r.longRunning && <span className="hint">Long-running · inspect</span>}<time>{dayLabel(r.startedAt)} {clock(r.startedAt)}</time></span>
           </button>)}</div> : <div className="blank"><h3>No runs yet</h3><p>Run a routine and the request is recorded here.</p></div>}</>}
         </div>}
 
@@ -2422,6 +2424,7 @@ export default function Workbench() {
         <div className="dialog-top"><span className="mark"><Activity size={14} /></span><h2>{dialog.title}</h2><button className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="dialog-meta"><State status={dialog.status} sample={isSample(dialog)} /><span className="mono">{dayLabel(dialog.startedAt)} {clock(dialog.startedAt)}</span><span>{byId(dialog.agentId)?.name ?? "removed agent"}</span><span title="A run pins the instructions and capabilities it started with; a later edit cannot rewrite it.">{dialog.agentVersionId ? "instructions pinned" : "instructions were not pinned for this run"}</span></div>
         <p className="dialog-summary">{dialog.summary}</p>
+        {data.runs.some(r => r.id === dialog.id && r.longRunning) && <p className="hint">This run has been recorded as running for at least 15 minutes. Its age does not confirm progress, failure, or external effects. Inspect recorded steps and queue activity before deciding whether to stop it; never replay solely because it is old.</p>}
         <div className="rows">{data.steps.filter(s => s.runId === dialog.id).map(s => <div className="row" key={s.id}><span className="row-face"><Check size={14} /></span><span className="row-main"><strong>{s.title}</strong><span>{s.detail}</span></span><span className="row-side"><time className="mono">{clock(s.createdAt)}</time></span></div>)}{!data.steps.some(s => s.runId === dialog.id) && <div className="row"><span className="row-main"><span>No steps recorded.</span></span></div>}</div>
         {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={busy} onClick={async () => { if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills")) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
         {["FAILED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions" style={{ width: "100%", flexDirection: "column", alignItems: "stretch" }}>

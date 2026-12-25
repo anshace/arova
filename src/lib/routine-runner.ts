@@ -19,15 +19,13 @@ import { checkDatabaseSchema, createReadinessProbe, READINESS_TIMEOUT_MS } from 
 
 const requestTimeoutMs = () => num(process.env.MODEL_TIMEOUT_MS, 45000);
 
-/** The routine clock and reaper, process-local by design; SQL claims are the cross-process fence. */
+/** Process-local routine clock; SQL claims are the cross-process fence. */
 // All three scheduling entry points share one bounded catalog probe. No cached success for intake:
 // unlike a health display, a new pass must check the current schema before writing or claiming.
 const schedulerSchemaReady = createReadinessProbe(checkDatabaseSchema, READINESS_TIMEOUT_MS, 0);
 
 /** Routines currently executing in this process, so one tick cannot start the same run twice. */
 export const inFlight = new Set<string>();
-/** Brief runs this process is still driving, so the reaper never closes a live brief as interrupted. */
-export const liveRuns = new Set<string>();
 
 /**
  * Serialize a schedule mutation with a workspace pause. A short SHARE row lock lasts through the
@@ -153,28 +151,11 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   return started;
 }
 
-/** A run still RUNNING after this long was cut off by a restart or a crash; no model call lasts this long. */
-const STUCK_RUN_MS = 15 * 60_000;
-
-/** Close runs that a restart orphaned, so a 24/7 scheduler never shows a routine "running" for days. */
-async function reapStuckRuns(): Promise<number> {
-  const cutoff = new Date(Date.now() - STUCK_RUN_MS);
-  const stuck = await db.select().from(runs).where(and(eq(runs.status, "RUNNING"), lte(runs.startedAt, cutoff))).limit(50);
-  for (const run of stuck) {
-    if (run.routineId ? inFlight.has(run.routineId) : liveRuns.has(run.id)) continue;
-    await db.update(runs).set({ status: "FAILED", completedAt: new Date(), summary: "Interrupted: the server restarted or stopped before this run finished. Nothing further was executed." }).where(eq(runs.id, run.id));
-    await db.insert(runSteps).values({ workspaceId: run.workspaceId, runId: run.id, title: "Interrupted", detail: "Closed by the scheduler after the server stopped mid-run.", status: "FAILED" });
-    if (run.routineId) await db.update(routines).set({ lastStatus: "FAILED" }).where(and(eq(routines.id, run.routineId), eq(routines.lastStatus, "RUNNING")));
-    await audit(run.workspaceId, run.agentId, "run.interrupted", run.title);
-  }
-  return stuck.length;
-}
-
-/** Board-load fallback uses the same preflight as every automatic clock. Do not reap or claim
- * from an old/partial schema merely because a board request reached its background callback. */
+/** Board-load fallback uses the same schema preflight as every automatic clock. A run's age
+ * is not durable ownership or terminal evidence; this clock never closes or clears an old
+ * RUNNING record. The board reports long-running observations separately for inspection. */
 export async function tickWorkspaceOnLoad(workspaceId: string): Promise<boolean> {
   if (!await schedulerSchemaReady()) return false;
-  await reapStuckRuns();
   await tickSchedules(workspaceId);
   return true;
 }
@@ -188,16 +169,15 @@ type TickResult = { ok: false } | { ok: true; workspaces: number; claimed: numbe
  * `wait` is for serverless callers whose process may be frozen the moment the response is sent.
  */
 export async function tickAllWorkspaces(source: TickSource, options: { wait?: boolean; recordWorkerStart?: boolean } = {}): Promise<TickResult> {
-  // Fail before every database write (including start/heartbeat and the historical reaper).
+  // Fail before every scheduler database write (including start/heartbeat).
   // Do not persist a misleading fresh tick or a partial claim when readiness refused intake.
   if (!await schedulerSchemaReady()) return { ok: false };
   if (source === "worker" && options.recordWorkerStart) {
     await markWorkerStarted().catch(() => console.warn("[arova] could not record scheduler start"));
   }
-  let claimed = 0, reaped = 0, failure: string | null = null;
+  let claimed = 0, failure: string | null = null;
   let workspaceCount = 0;
   try {
-    reaped = await reapStuckRuns();
     const now = new Date();
     // Spec 30/44/54 — the always-on pass covers every queue-bearing table, not just routines: a
     // workspace whose only due work is a digest, a watch or a scheduled suite must tick too.
@@ -239,7 +219,8 @@ export async function tickAllWorkspaces(source: TickSource, options: { wait?: bo
   await db.insert(schedulerHeartbeats).values({ source, ticks: 1, lastClaimed: claimed, totalClaimed: claimed, lastError: failure })
     .onConflictDoUpdate({ target: schedulerHeartbeats.source, set: { lastTickAt: new Date(), ticks: sql`${schedulerHeartbeats.ticks} + 1`, lastClaimed: claimed, totalClaimed: sql`${schedulerHeartbeats.totalClaimed} + ${claimed}`, lastError: failure } })
     .catch(error => console.error("Heartbeat write failed", error instanceof Error ? error.message : "unknown error"));
-  return { ok: true, workspaces: workspaceCount, claimed, reaped };
+  // Keep the cron response shape for older callers. Age alone never reaps a run.
+  return { ok: true, workspaces: workspaceCount, claimed, reaped: 0 };
 }
 
 /** Called only after the first admitted in-process tick, never while the schema is unavailable. */

@@ -20,6 +20,7 @@ on:
       - "src/app/api/ready/**"
       - "src/lib/schema-readiness.ts"
       - "src/lib/routine-runner.ts"
+      - "src/lib/run-age-observation.ts"
       - "src/app/api/cron/**"
       - "src/app/api/board/**"
       - "scripts/scheduler-schema-smoke.ts"
