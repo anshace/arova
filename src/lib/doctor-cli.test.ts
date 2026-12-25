@@ -125,3 +125,20 @@ test("actual Doctor CLI reports invalid eval threshold without echoing it or run
   assert.equal(valid.status, 0);
   assert.equal(reportOf(valid).checks.find(c => c.id === "eval-gate")?.state, "configured-unverified");
 });
+
+test("actual Doctor CLI reports malformed preferred Auto profile without exposing it or calling providers", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", XAI_API_KEY: "PRIVATE_PREFERRED_KEY", XAI_BASE_URL: "PRIVATE_MALFORMED_URL", OPENAI_API_KEY: "PRIVATE_OTHER_KEY" };
+  const result = run(env);
+  assert.equal(result.status, 0);
+  const report = reportOf(result);
+  assert.equal(report.checks.find(c => c.id === "model")?.state, "configured-unverified");
+  assert.equal(report.checks.find(c => c.id === "model-auto")?.state, "incomplete");
+  assert.equal(report.blockers, 0);
+  assert.equal(report.runtimeVerified, false);
+  assert.doesNotMatch(result.stdout, /PRIVATE_PREFERRED_KEY|PRIVATE_MALFORMED_URL|PRIVATE_OTHER_KEY|fixture\.invalid/);
+  const plain = run(env, ["--env-only"]);
+  assert.equal(plain.status, 0);
+  assert.equal(plain.stderr, "");
+  assert.match(plain.stdout, /model-auto\s+incomplete/);
+  assert.doesNotMatch(plain.stdout, /PRIVATE_PREFERRED_KEY|PRIVATE_MALFORMED_URL|PRIVATE_OTHER_KEY|fixture\.invalid/);
+});
