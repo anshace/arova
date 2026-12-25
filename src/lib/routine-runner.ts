@@ -1,3 +1,4 @@
+import { withRunAttempt, type RunQueueClaim } from "./queue-run-ownership.ts";
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { digests, evalSuites, messages, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
@@ -230,8 +231,8 @@ async function markWorkerStarted() {
 }
 
 /** One scheduled execution: a real run, real steps, and the answer posted into the agent's thread. */
-export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false): Promise<{ runId: string; status: string; summary: string }> {
-  const [run] = await db.insert(runs).values({ workspaceId, agentId: routine.agentId, routineId: routine.id, title: routine.name, status: "RUNNING", summary: manual ? "Started by you with Run now" : missed ? "The scheduled instant was missed; this is the single catch-up." : `Scheduled for ${startedAt.toISOString()}`, initiator: manual ? "person" : "routine", idempotencyKey: manual?.idempotencyKey, startedAt }).returning();
+export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false, queueClaim?: RunQueueClaim): Promise<{ runId: string; status: string; summary: string }> {
+  const [run] = await withRunAttempt(db, workspaceId, queueClaim, tx => tx.insert(runs).values({ workspaceId, agentId: routine.agentId, routineId: routine.id, title: routine.name, status: "RUNNING", summary: manual ? "Started by you with Run now" : missed ? "The scheduled instant was missed; this is the single catch-up." : `Scheduled for ${startedAt.toISOString()}`, initiator: manual ? "person" : "routine", idempotencyKey: manual?.idempotencyKey, startedAt }).returning());
   let outcome = { runId: run.id, status: "RUNNING", summary: "" };
   let agentName = "";
   let teamId: string | null = null;

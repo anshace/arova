@@ -449,7 +449,9 @@ evalschema "$upgrade_eval_db" false || fail "restored legacy eval clone unexpect
 evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0010_eval_run_evidence.sql
 evalschema "$upgrade_eval_db" false || fail "current readiness accepted 0010 without benchmark fields"
 evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0011_eval_benchmark_identity.sql
-evalschema "$upgrade_eval_db" true || fail "migrated eval schema not ready"
+evalschema "$upgrade_eval_db" false || fail "pre-ownership schema unexpectedly ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0012_run_queue_attempts.sql
+evalschema "$upgrade_eval_db" true || fail "migrated schema not ready"
 evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-upgraded.sql
 evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-benchmark-upgraded.sql
 legacy_unchanged="$(evalsql "$legacy_eval_db" -Atqc "SELECT
@@ -733,6 +735,17 @@ echo "PASS queued suite completion is atomic; late audit and job update refusals
   -e "AROVA_SMOKE_PROJECT=$restore_project" -e SCHEDULER_WORKER=off \
   --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/fixtures/manual-suite-smoke.ts
 [[ "$(suite_source_snapshot)" == "$suite_original" ]] || fail "manual suite fixture modified the original recovery database"
+# Immutable operational ownership is checked in its own disposable clone.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_queue_attempt_fixture
+"${restore[@]}" run --rm --no-deps --pull never -T \
+  -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_queue_attempt_fixture" \
+  -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  -e "AROVA_SMOKE_PROJECT=$restore_project" -e SCHEDULER_WORKER=off \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/fixtures/queue-run-ownership-smoke.ts
+[[ "$(restoresql -Atqc 'SELECT count(*) FROM public.jobs')" == 0 ]] ||
+  fail "queue attempt fixture modified the original recovery queue"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "queue attempt fixture left a long-running writer"
 
 # Exercise only the real consumer claim SQL on a separate disposable clone, not job execution.
 "${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_queue_pause_fixture

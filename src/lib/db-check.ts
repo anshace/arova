@@ -36,6 +36,7 @@ export const AROVA_TABLES = [
   "research_sources",
   "research_findings",
   "jobs",
+  "run_queue_attempts",
   "worker_heartbeats",
   "tool_calls",
   "credentials",
