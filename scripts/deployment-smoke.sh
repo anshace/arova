@@ -173,6 +173,14 @@ dbsql -qc 'CREATE DATABASE arova_agent_acceptance'
   app node --test scripts/fixtures/agent-acceptance.mjs
 echo "PASS synthetic agent HTTP acceptance, model/MCP refusals, partials and durable evidence"
 
+# Membership, session and restore cases have a separate empty schema. No actual OIDC
+# issuer is contacted; only synthetic pre-verified identities can enter these tests.
+dbsql -qc 'CREATE DATABASE arova_auth_acceptance'
+"${stack[@]}" run --rm --no-deps -T \
+  -e AROVA_AUTH_ACCEPTANCE_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_auth_acceptance \
+  app node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test scripts/fixtures/auth-postgres-smoke.mjs
+echo "PASS concurrent synthetic admission and membership, dormant restore and workspace isolation"
+
 # The host-only CLI and its independent package must not be present in either default image.
 for service in app worker; do
   "${stack[@]}" exec -T "$service" sh -ec '
