@@ -24,6 +24,7 @@ import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
+import { RETENTION_MAX_DAYS, retentionFormValues, parseRetentionForm, type RetentionForm } from "@/lib/retention-policy";
 import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/workspace-context";
 import { credentialRevealScope, secretRevealContext, newSecretReveal, newRevealTicket, readSecretReveal, beginSecretReveal, completeSecretReveal, hideSecretReveal } from "@/lib/secret-reveal";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
@@ -335,7 +336,7 @@ export default function Workbench() {
       else setToast((await r.json().catch(() => ({}))).error ?? "Push could not be enabled.");
     } catch { setToast("Push was refused by the browser or is unavailable."); }
   };
-  const [retentionForm, setRetentionForm] = useState<{ events: string; usage: string }>({ events: "", usage: "" });
+  const [retentionForm, setRetentionForm] = useState<RetentionForm>({ events: "", usage: "" });
   const [dictating, setDictating] = useState(false);
   const dictationRef = useRef<MediaRecorder | null>(null);
   /** Spec 52 — the microphone transcribes into the draft box; a person reviews before sending, always. */
@@ -366,7 +367,7 @@ export default function Workbench() {
       setToast("The microphone is not available in this browser or was refused.");
     }
   };
-  useEffect(() => { if (data) setRetentionForm({ events: data.workspace.retentionEventsDays ? String(data.workspace.retentionEventsDays) : "", usage: data.workspace.retentionUsageDays ? String(data.workspace.retentionUsageDays) : "" }); }, [data?.workspace.id]);
+  useEffect(() => { if (data) setRetentionForm(retentionFormValues(data.workspace.retentionEventsDays, data.workspace.retentionUsageDays)); }, [data?.workspace.id]);
   const [credForm, setCredForm] = useState({ label: "", kind: "api", secret: "" });
   const [skillForm, setSkillForm] = useState({ name: "", description: "", instructions: "", toolGrants: "" });
   const [mcpCheck, setMcpCheck] = useState<Record<string, { name: string; reachable: boolean; tools: { name: string; description: string; risk: string }[]; error: string | null }[]>>({});
@@ -2133,11 +2134,15 @@ export default function Workbench() {
               <h2>Workspace</h2><p>Your personal space. Identified by a browser cookie, not an account.</p>
               <div className="field"><label htmlFor="ws">Name</label><input id="ws" key={data.workspace.name} defaultValue={data.workspace.name} maxLength={60} onBlur={e => { const name = e.target.value.trim(); if (name && name !== data.workspace.name) void act("renameWorkspace", { name }, "Workspace renamed"); }} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} /><span className="hint">Edit and press Enter or click away to save.</span></div>
               <div className="field"><label htmlFor="tz">Time zone</label><select id="tz" value={data.workspace.timezone} onChange={e => act("updateWorkspace", { timezone: e.target.value }, "Time zone saved")}>{[...new Set([data.workspace.timezone, ...zones])].map(z => <option key={z}>{z}</option>)}</select><span className="hint">Applied when a routine is saved.</span></div>
-              <div className="field"><label>Retention (spec 47)<span className="mono">days, empty = keep forever</span></label>
-                <input aria-label="Events retention days" type="number" min={0} max={3650} placeholder="events" value={retentionForm.events} onChange={e => setRetentionForm({ events: e.target.value, usage: retentionForm.usage })} />
-                <input aria-label="Usage retention days" type="number" min={0} max={3650} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
+              <div className="field"><label>Retention (spec 47)<span className="mono">days: blank inherits deployment default, 0 keeps forever</span></label>
+                <input aria-label="Events retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="events" value={retentionForm.events} onChange={e => setRetentionForm({ events: e.target.value, usage: retentionForm.usage })} />
+                <input aria-label="Usage retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
                 <span className="hint">The worker&apos;s sweep reads these first; env is only the fallback. Deletion is irreversible — events and usage only, never messages, runs or memories.</span></div>
-              <button className="ghost" type="button" disabled={busy} onClick={() => act("updateRetention", { eventsDays: retentionForm.events ? Number(retentionForm.events) : null, usageDays: retentionForm.usage ? Number(retentionForm.usage) : null }, "Retention saved")}>Save retention</button>
+              <button className="ghost" type="button" disabled={busy} onClick={() => {
+                const parsed = parseRetentionForm(retentionForm);
+                if (!parsed.ok) { setToast(parsed.error); return; }
+                void act("updateRetention", parsed.value, "Retention saved");
+              }}>Save retention</button>
               <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
                 <a className="ghost" href={`/api/export?mode=full&workspace=${encodeURIComponent(data.workspace.id)}`} download>Export full JSON</a>

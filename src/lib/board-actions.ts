@@ -14,6 +14,7 @@ import { decollide, extractJsonObject, normaliseRoster } from "@/lib/orchestrati
 import { MAX_MEMBERS, decollideOrg, normaliseOrg } from "@/lib/org";
 import { nextRunAt, routineNextRunAt } from "@/lib/scheduler";
 import { schedulerIntervalSeconds, workerEnabled } from "@/lib/worker-config";
+import { RETENTION_MAX_DAYS, retentionOverrideColumns, retentionOverrideLabel } from "@/lib/retention-policy";
 import { removePerson, setPersonRole, type Actor } from "@/lib/auth-sessions";
 import { MEMBER_ROLES } from "@/lib/auth-membership";
 import { runSandboxCommand } from "@/lib/sandbox-run";
@@ -719,10 +720,10 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       }
     }
   } else if (action === "updateRetention") {
-    // Spec 47 — retention in the product, not in env drift: the worker reads these columns first.
-    const input = z.object({ eventsDays: z.number().int().min(0).max(3650).nullable(), usageDays: z.number().int().min(0).max(3650).nullable() }).parse(body);
-    await db.update(workspaces).set({ retentionEventsDays: input.eventsDays || null, retentionUsageDays: input.usageDays || null }).where(eq(workspaces.id, workspaceId));
-    await audit(workspaceId, null, "workspace.retention", `events ${input.eventsDays ?? 0}d · usage ${input.usageDays ?? 0}d`);
+    // NULL inherits the deployment policy, while explicit 0 disables retention deletion.
+    const input = z.object({ eventsDays: z.number().int().min(0).max(RETENTION_MAX_DAYS).nullable(), usageDays: z.number().int().min(0).max(RETENTION_MAX_DAYS).nullable() }).parse(body);
+    await db.update(workspaces).set(retentionOverrideColumns(input)).where(eq(workspaces.id, workspaceId));
+    await audit(workspaceId, null, "workspace.retention", `events: ${retentionOverrideLabel(input.eventsDays)} · usage: ${retentionOverrideLabel(input.usageDays)}`);
   } else if (action === "renameWorkspace") {
     const name = z.string().trim().min(2).max(60).parse(body.name);
     await db.update(workspaces).set({ name }).where(eq(workspaces.id, workspaceId));
