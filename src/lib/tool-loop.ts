@@ -18,7 +18,7 @@ export const READONLY_TOOL_IDS = ["calc", "now_in_timezone", "json_transform", "
 export type ToolLoopEvent = { type: "tool"; name: string; status: "running" | "completed" | "failed"; detail?: string };
 export type ToolExecution = { ok: boolean; output: string; sources?: CitationSource[] };
 export type ToolLoopCompletionFailure = "budget" | "completion";
-export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean; completionFailure?: ToolLoopCompletionFailure };
+export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The model-turn or tool-request ceiling was reached, not the output-token cap. */ stepLimit: boolean; /** The run-wide tool-request dispatch ceiling was reached. */ toolRequestLimit?: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean; completionFailure?: ToolLoopCompletionFailure };
 export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Spec 31c — executes a discovered MCP read tool (`mcp:<server>:<tool>`). The loop stays DB-free: the caller binds the vault, the policy decision and the audit row. */ mcpExecutor?: (name: string, args: Record<string, unknown>) => Promise<ToolExecution> };
 export type CompleteTurn = (messages: ModelMessage[], tools: ToolDefinition[]) => Promise<{ content: string; toolCalls: ToolCall[] }>;
 
@@ -36,6 +36,7 @@ export function toolLoopMetadata(result: ToolLoopResult, profile: { name: string
   incomplete?: boolean;
   stopped?: boolean;
   stepLimit?: boolean;
+  toolRequestLimit?: boolean;
   repetitionLimit?: boolean;
   completionFailure?: ToolLoopCompletionFailure;
   truncated?: boolean;
@@ -48,7 +49,7 @@ export function toolLoopMetadata(result: ToolLoopResult, profile: { name: string
     ...(result.used.length ? { toolsUsed: result.used } : {}),
     ...(result.sources.length ? { sources: result.sources } : {}),
     citations: result.citations,
-    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : result.completionFailure ? { completionFailure: result.completionFailure } : { truncated: true }) } : {}),
+    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true, ...(result.toolRequestLimit ? { toolRequestLimit: true } : {}) } : result.repetitionLimit ? { repetitionLimit: true } : result.completionFailure ? { completionFailure: result.completionFailure } : { truncated: true }) } : {}),
     ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}),
     ...(memory.count > 0 ? { memory: { count: memory.count, ids: memory.ids, chars: memory.chars, line: memory.line } } : {}),
   };
@@ -87,6 +88,8 @@ export function toolDefinitions(ids: string[], searchConfigured: boolean, mcpToo
 
 /** Only two matching attempts in one run, regardless of call IDs or object-key ordering. */
 const MAX_IDENTICAL_TOOL_REQUESTS = 2;
+/** Model turns and individual tool requests are separate limits; a batched call must not bypass the latter. */
+const MAX_TOOL_REQUESTS_PER_RUN = 8;
 function requestKey(call: ToolCall): string {
   const raw = call.function.arguments || "{}";
   let args = raw;
@@ -180,7 +183,7 @@ export async function runToolLoop(input: {
   // function roster offered to this model turn. An undiscovered/unadvertised name is not a call.
   const advertised = new Set(input.tools.map(tool => tool.function.name));
   const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? 4));
-  let lastContent = "";
+  let lastContent = "", processedRequests = 0;
   // The report runs on the answer, not on reasoning: a number mentioned while thinking is not a claim.
   const finish = (content: string, partial: boolean, stopped = false, stepLimit = false, repetitionLimit = false, completionFailure?: ToolLoopCompletionFailure): ToolLoopResult => ({
     content,
@@ -198,7 +201,9 @@ export async function runToolLoop(input: {
     if (input.shouldStop?.()) return finish(lastContent, true, true);
     let turn: Awaited<ReturnType<CompleteTurn>>;
     try {
-      turn = await input.complete(messages, input.tools);
+      // A completed batch that reached the request ceiling may still be synthesized within the
+      // remaining model-turn budget, but the subsequent completion is no longer offered tools.
+      turn = await input.complete(messages, processedRequests < MAX_TOOL_REQUESTS_PER_RUN ? input.tools : []);
     } catch (error) {
       if (input.shouldStop?.()) return finish(lastContent, true, true);
       // The caller keeps its ordinary first-turn refusal and its exact error. Once a
@@ -212,6 +217,7 @@ export async function runToolLoop(input: {
       return finish(partialWithNotice(lastContent, notice), true, false, false, false, failure);
     }
     lastContent = turn.content;
+    if (input.shouldStop?.()) return finish(lastContent, true, true);
     if (!turn.toolCalls.length) return finish(lastContent, false);
 
     messages.push({ role: "assistant", content: turn.content || null, tool_calls: turn.toolCalls });
@@ -219,6 +225,12 @@ export async function runToolLoop(input: {
       // A tool already under way is finished — its result is real and half a command is worse than
       // none — but nothing new is started after the reader leaves.
       if (input.shouldStop?.()) return finish(lastContent, true, true);
+      if (processedRequests >= MAX_TOOL_REQUESTS_PER_RUN) {
+        return {
+          ...finish(partialWithNotice(lastContent, "Stopped after " + MAX_TOOL_REQUESTS_PER_RUN + " processed tool requests. Remaining requests were not executed; the answer is incomplete."), true, false, true),
+          toolRequestLimit: true,
+        };
+      }
       const key = requestKey(call);
       const tries = attempts.get(key) ?? 0;
       if (tries >= MAX_IDENTICAL_TOOL_REQUESTS) {
@@ -226,6 +238,9 @@ export async function runToolLoop(input: {
         return finish(partialWithNotice(lastContent, "Stopped before a third identical tool request. The two earlier requests were processed; this duplicate was not executed and the answer is incomplete. Try a different approach or refine the task."), true, false, false, true);
       }
       attempts.set(key, tries + 1);
+      // Count requests that are processed even when refused or unadvertised; a stream of invalid
+      // requests must not buy unlimited work. The used/evidence ledger remains execution-specific.
+      processedRequests++;
       if (!advertised.has(call.function.name)) {
         const refusal = "The requested tool was not advertised for this reply and was not executed.";
         messages.push({ role: "tool", tool_call_id: call.id, content: "Tool error: " + refusal });
@@ -243,5 +258,5 @@ export async function runToolLoop(input: {
     }
   }
 
-  return finish(lastContent.trim() || `Stopped after ${maxSteps} tool steps without a final answer.`, true, false, true);
+  return finish(partialWithNotice(lastContent, `Stopped after ${maxSteps} model turns without a final answer. The answer is incomplete.`), true, false, true);
 }
