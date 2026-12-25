@@ -23,6 +23,7 @@ import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { teamBriefReadiness } from "@/lib/brief-readiness";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
+import { boardPollDelay, startBoardPolling } from "@/lib/board-polling";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
@@ -567,14 +568,23 @@ export default function Workbench() {
   /** One key per routine while its request is in flight: a double-click is a retry, not a second run. */
   const runKeys = useRef(new Map<string, string>());
 
+  // One current read owns permission to install its result. Joining refresh signals
+  // avoids duplicate polls, while writes invalidate any older response already in flight.
+  const boardReadEpoch = useRef(0);
+  const pendingBoardRead = useRef<number | null>(null);
   const load = useCallback(async () => {
-    if (turnRequest.current || earlierRequest.current.pending) return;
+    if (turnRequest.current || earlierRequest.current.pending || pendingBoardRead.current === boardReadEpoch.current) return;
+    const ticket = ++boardReadEpoch.current;
+    pendingBoardRead.current = ticket;
     const historyGeneration = earlierRequest.current.generation;
+    const current = () => ticket === boardReadEpoch.current && !turnRequest.current && historyGeneration === earlierRequest.current.generation;
     try {
       const r = await fetch("/api/board", { cache: "no-store" });
+      if (!current()) return;
       if (r.status === 401) {
-        clearDraftSession();
         const reason = await r.json().catch(() => null);
+        if (!current()) return;
+        clearDraftSession();
         // A locked board must not leave its previous workspace visible after session expiry.
         setData(null);
         displayedWorkspace.current = null;
@@ -588,7 +598,7 @@ export default function Workbench() {
       if (!r.ok) throw new Error(`The workspace could not be loaded (${r.status}).`);
       const j = await r.json();
       // Don't overwrite a stream or an older page loaded while this request was in flight.
-      if (turnRequest.current || historyGeneration !== earlierRequest.current.generation) return;
+      if (!current()) return;
       // A different tab may have changed this session's workspace. Keep unsent work
       // in this tab's old context; do not install another tenant's board into its form state.
       if (displayedWorkspace.current && displayedWorkspace.current !== j.workspace.id) {
@@ -599,8 +609,8 @@ export default function Workbench() {
       setSignInProviders(null);
       setAuthNotice("");
       setData(j);
-    } catch (e) { setToast(e instanceof Error ? e.message : "Could not load your workspace"); }
-    finally { setLoading(false); }
+    } catch (e) { if (current()) setToast(e instanceof Error ? e.message : "Could not load your workspace"); }
+    finally { if (pendingBoardRead.current === ticket) pendingBoardRead.current = null; if (current()) setLoading(false); }
   }, [clearDraftSession]);
 
   useEffect(() => { load(); }, [load]);
@@ -613,9 +623,18 @@ export default function Workbench() {
       void fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(data.workspace.id) }, body: JSON.stringify({ action: "updateWorkspace", timezone: local }) }).then(() => load());
     }
   }, [data, load, writeBlocked]);
-  /** A scheduled run finishes after the page loaded, so keep looking while anything is RUNNING. */
-  const executing = !!data && (data.runs.some(r => r.status === "RUNNING") || data.routines.some(r => r.lastStatus === "RUNNING"));
-  useEffect(() => { if (!executing) return; const t = setInterval(() => { void load(); }, 5000); return () => clearInterval(t); }, [executing, load]);
+  // The server clock makes age a polling hint, never a reason to change stored status.
+  const pollDelay = data ? boardPollDelay(data.runs, data.routines, data.overview.approvalCheckedAtMs ?? NaN) : null;
+  const pollWorkspace = data?.workspace.id;
+  useEffect(() => {
+    if (pollDelay === null) return;
+    return startBoardPolling(pollDelay, {
+      visible: () => document.visibilityState === "visible",
+      listen: cb => { document.addEventListener("visibilitychange", cb); return () => document.removeEventListener("visibilitychange", cb); },
+      later: (cb, ms) => { const timer = setTimeout(cb, ms); return () => clearTimeout(timer); },
+      refresh: load,
+    });
+  }, [pollWorkspace, pollDelay, load]);
   // Refresh once at the nearest expiry even if the workspace is idle; use server time, not the browser clock.
   const approvalCheckedAtMs = data?.overview.approvalCheckedAtMs;
   const nextApprovalExpiryMs = data?.overview.nextApprovalExpiryMs;
@@ -692,6 +711,7 @@ export default function Workbench() {
       return null;
     }
     if (turnRequest.current) { setToast("Let the running reply or brief finish before changing the workspace."); return null; }
+    boardReadEpoch.current += 1;
     setActionBusy(true);
     const routineKey = action === "runRoutine" ? String(payload.routineId ?? "") : "";
     if (routineKey && !runKeys.current.has(routineKey)) runKeys.current.set(routineKey, crypto.randomUUID());
@@ -702,7 +722,7 @@ export default function Workbench() {
       if (r.status === 401) clearDraftSession(draftSession);
       if (!r.ok) throw new Error(j.error || `The action failed (${r.status})`);
       // Pagination must keep pages already loaded rather than replace them with the latest window.
-      if (action !== "loadEarlier") setData(j.board);
+      if (action !== "loadEarlier") { boardReadEpoch.current += 1; setData(j.board); }
       if (say) setToast(say);
       return j;
     } catch (e) {
@@ -2383,6 +2403,7 @@ export default function Workbench() {
       <div className="board-head">
         <strong>Activity</strong>
         <span className="push" />
+        <button type="button" className="icon-btn" aria-label="Refresh activity" title="Check the latest stored activity" onClick={() => { void load(); }}><RotateCcw size={15} /></button>
         <button className="icon-btn only-narrow" onClick={() => setActivity(false)} aria-label="Close activity"><X size={15} /></button>
       </div>
       <div className="board-body">
