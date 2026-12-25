@@ -26,9 +26,13 @@ export async function readConversation(reader: Reader,workspaceId:string,input: 
   // Some providers embedded folded reasoning in historical assistant content. Do not
   // turn those notes into snippets or reveal them through the exact-record endpoint.
   // With malformed/nested tags, prefer omitting text to exposing an internal note.
-  const visible=sql`case when m.role='assistant' and m.content ~* '</?think>'
-    then regexp_replace(regexp_replace(m.content,'^.*</think>','','is'),'<think>.*$','','is')
-    else m.content end`;
+  const visible=sql`case
+    when m.role <> 'assistant' or m.content !~* '<[[:space:]]*/?[[:space:]]*think' then m.content
+    when regexp_replace(m.content,'</?think>','','gi') ~* '<[[:space:]]*/?[[:space:]]*think' then ''
+    when m.content ~* '<think>.*</think>'
+      and m.content !~* '(<think>.*<think>|</think>.*</think>|</think>.*<think>)'
+      then regexp_replace(m.content,'<think>.*</think>','','is')
+    else '' end`;
   if("recordId" in input){
     const {rows}=await reader.execute(sql`select m.id,m.created_at as "createdAt",${author} as author,
         substring(${visible} from ${input.offset+1}::int for ${RECORD_CHUNK}::int) as text,
