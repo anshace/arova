@@ -17,6 +17,8 @@ Start with a private development workspace and enable only the integrations you 
 
 Run `npm run doctor` for a read-only local configuration inventory. It reads the process environment, `.env.local` and `.env` (in that precedence), without printing values, connecting to the database, contacting providers or starting workers. Use `npm run doctor -- --env-only` to skip local files, or run `npm run --silent doctor -- --json` for machine-readable output without npm's banner. A missing/malformed required database configuration or an impossible required-sign-in configuration returns exit 1; exit 0 only means there is no such local blocker, not that the app is production-ready.
 
+For required sign-in, Doctor also checks whether first-owner bootstrap and a new-operator allowlist are configured. It reports only states and valid/invalid entry counts, never addresses. Missing or malformed bootstrap configuration is a warning for a fresh or ownerless installation, not proof that an existing owner cannot sign in. An empty operator allowlist can be intentional (no new operator enrollment); invalid entries require correction before new operators can enroll. Doctor does not inspect existing memberships or perform a sign-in.
+
 A configured flag, a saved connection, or a selected provider means the prerequisites have been entered; it does **not** prove successful authentication, a reachable endpoint, or a completed action. The following checks use the real UI or entry points. Run network/delivery checks only against accounts and test destinations you control.
 
 | Capability | Setup prerequisite | Evidence that works |
@@ -151,6 +153,8 @@ SEARCH_ALLOW_LOCAL=1
 **Settings → Agent registry** lists every seat with team and manager, provider, tool count, permission mode, last run and status, exact run and routine counts, and pending approvals. The counts are SQL aggregates, not the board's 60-row window; the view does not invent a health score. It is read-only, and it adds no data beyond what the workspace already exposes to its members.
 
 **Export audit JSON** downloads runs, steps, events, approvals, delegations, memory, channel status and sandbox status for this workspace. It deliberately excludes message bodies, channel target URLs/tokens, model keys, session tokens and agent instructions; the file is capped at 5,000 rows per table.
+
+**Full JSON export/import** carries supported workspace records and message text, not uploaded file bytes. New full exports omit usable attachment references and retain bounded descriptive omission metadata; importing old v1 JSON does the same. A restored message shows that its files were not included. Re-upload files if needed; the source workspace and its stored bytes are untouched. JSON is not a complete installation backup. Preserve the database and the [attachment storage directory](docs/ATTACHMENT-STORAGE.md) together.
 
 ## Infrastructure boundaries
 

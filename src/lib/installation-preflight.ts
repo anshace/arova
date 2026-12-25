@@ -3,6 +3,7 @@
  * static labels/check instructions. A configured prerequisite is never evidence of a live provider.
  */
 import { loadAuthProviders } from "./auth-providers.ts";
+import { enrollmentDiagnostics } from "./auth-enrollment.ts";
 import { hasCredentialKey } from "./credentials.ts";
 import { apiKeyFor, loadProfiles, type Env } from "./model-gateway.ts";
 import { loadSearchProfile } from "./web-search.ts";
@@ -37,6 +38,30 @@ function urlState(value: string | undefined, protocols: readonly string[]): Setu
   return parseUrl(value, protocols) ? configured : "incomplete";
 }
 
+/** Enrollment is configuration-only: there may already be an owner in the database. */
+function enrollmentChecks(env: Env): SetupItem[] {
+  const { required, bootstrap, allowedEmailCount, invalidAllowedEmailCount } = enrollmentDiagnostics(env);
+  if (!required) return [
+    { id: "owner-bootstrap", state: "disabled", blocker: false, nextCheck: "Required sign-in is off; first-owner admission is not enforced in demo mode." },
+    { id: "operator-enroll", state: "disabled", blocker: false, nextCheck: "Required sign-in is off; new-operator admission is not enforced in demo mode." },
+  ];
+  const ownerState = bootstrap === "configured" ? configured : bootstrap === "invalid" ? "incomplete" : absent;
+  const operatorState = invalidAllowedEmailCount > 0 ? "incomplete" : allowedEmailCount > 0 ? configured : absent;
+  const ownerNext = bootstrap === "configured"
+    ? "A syntactically valid bootstrap address is configured; verify first-owner admission only on a fresh or ownerless test installation."
+    : "Set a valid exact AUTH_BOOTSTRAP_OWNER_EMAIL before first-owner sign-in on a fresh or ownerless installation. Existing owner membership is not checked here.";
+  const counts = `${allowedEmailCount} valid unique addresses; ${invalidAllowedEmailCount} invalid entries. `;
+  const operatorNext = invalidAllowedEmailCount > 0
+    ? counts + "Correct AUTH_ALLOWED_SIGNIN_EMAILS; invalid entries prevent new-operator admission. Existing memberships are not checked here."
+    : allowedEmailCount > 0
+      ? counts + "Verify new-operator admission and denial of an unlisted identity using controlled test accounts."
+      : counts + "No new operators are allowlisted; keep this empty if enrollment is intentionally closed. Existing memberships are not checked here.";
+  return [
+    { id: "owner-bootstrap", state: ownerState, blocker: false, nextCheck: ownerNext },
+    { id: "operator-enroll", state: operatorState, blocker: false, nextCheck: operatorNext },
+  ];
+}
+
 export function installationPreflight(env: Env): DoctorReport {
   const dbState = urlState(env.DATABASE_URL, ["postgres:", "postgresql:"]);
   const profiles = loadProfiles(env);
@@ -64,6 +89,7 @@ export function installationPreflight(env: Env): DoctorReport {
     { id: "database", state: dbState, blocker: dbState !== configured, nextCheck: "Set DATABASE_URL for a dedicated PostgreSQL database; then run db:check and verify its schema separately." },
     { id: "model", state: modelState, blocker: false, nextCheck: "Configure a built-in or custom Chat Completions profile; verify a harmless provider-backed reply." },
     { id: "sign-in", state: signInState, blocker: requiredSignIn && !usableSignInConfig, nextCheck: "Configure AUTH_PROVIDERS and the named OIDC client credentials/issuer; verify sign-in, membership and sign-out." },
+    ...enrollmentChecks(env),
     { id: "vault", state: vaultState, blocker: false, nextCheck: "Use a 32-byte hexadecimal CREDENTIAL_ENCRYPTION_KEY shared by the app and delivery worker; test the intended integration." },
     { id: "routine-clock", state: workerEnabled(env) ? configured : "disabled", blocker: false, nextCheck: "Check for a recent in-process scheduler heartbeat in Automations → 24/7." },
     { id: "outside-clock", state: present(env.CRON_SECRET), blocker: false, nextCheck: "Configure an authenticated cron caller and check for a recent cron heartbeat." },
