@@ -145,3 +145,22 @@ test("the unconfigured provider still refuses everything", async () => {
   await assert.rejects(() => p.execute("x", { type: "computer", action: "exec" }), /not configured/i);
   assert.equal(p.capabilities.pty, false);
 });
+
+test("bounded local output tells the truth about dropped data and preserves the timeout refusal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "arova-sandbox-"));
+  try {
+    const p = new LocalOsSandboxProvider({
+      root, cliPath: "/fake/cli.js", runner: async () => ({
+        code: null, stdout: "x".repeat(20_000), stderr: "e".repeat(20_000),
+        stdoutUnits: 81_000, stderrUnits: 50_000, diagnostic: "(timed out after 120000ms)",
+      }),
+    });
+    await assert.rejects(() => p.execute(AGENT, { type: "computer", action: "exec", input: { command: "mock command" } }),
+      (error: unknown) => error instanceof Error &&
+        /output capture truncated/i.test(error.message) &&
+        /stdout 81,000 and stderr 50,000 decoded UTF-16 units/i.test(error.message) &&
+        /timed out after 120000ms/.test(error.message) && error.message.length < 21_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

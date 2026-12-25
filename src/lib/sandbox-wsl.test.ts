@@ -45,3 +45,46 @@ test("a browser or stream request is refused rather than faked", async () => {
   await assert.rejects(p.browser(), /no GUI/);
   await assert.rejects(p.stream(), /no GUI/);
 });
+
+test("a clipped home lookup is refused before workspace creation", async () => {
+  const calls: string[] = [];
+  const runner: WslRunner = async args => {
+    calls.push(args[0]);
+    return { code: 0, stdout: "/" + "x".repeat(19_999), stderr: "", stdoutUnits: 20_001, stderrUnits: 0 };
+  };
+  const p = new WslSandboxProvider({ runner });
+  await assert.rejects(p.create({ workspaceId: "w", agentId: AGENT }), /could not resolve its home directory/i);
+  assert.deepEqual(calls, ["sh"]);
+});
+
+test("bounded WSL output preserves the timeout refusal and still cleans up", async () => {
+  const calls: string[] = [];
+  const runner: WslRunner = async args => {
+    calls.push(args[0]);
+    return args[0] === "bwrap"
+      ? { code: null, stdout: "x".repeat(20_000), stderr: "e".repeat(20_000),
+          stdoutUnits: 81_000, stderrUnits: 50_000, diagnostic: "(timed out after 120000ms)" }
+      : { code: 0, stdout: "", stderr: "" };
+  };
+  const p = new WslSandboxProvider({ home: "/home/tester", runner });
+  await assert.rejects(p.execute(AGENT, { type: "computer", action: "exec", input: { command: "mock command" } }),
+    (error: unknown) => error instanceof Error &&
+      /output capture truncated/i.test(error.message) &&
+      /stdout 81,000 and stderr 50,000 decoded UTF-16 units/i.test(error.message) &&
+      /timed out after 120000ms/.test(error.message) && error.message.length < 21_000);
+  assert.deepEqual(calls, ["mkdir", "tee", "bwrap", "rm"]);
+});
+
+test("WSL setup errors retain bounded stderr and timeout diagnostics", async () => {
+  for (const failing of ["mkdir", "tee"]) {
+    const runner: WslRunner = async args => args[0] === failing
+      ? { code: null, stdout: "not error output", stderr: "e".repeat(20_000),
+          stdoutUnits: 16, stderrUnits: 20_001, diagnostic: "(timed out after 120000ms)" }
+      : { code: 0, stdout: "", stderr: "" };
+    const p = new WslSandboxProvider({ home: "/home/tester", runner });
+    await assert.rejects(p.execute(AGENT, { type: "computer", action: "exec", input: { command: "mock command" } }),
+      (error: unknown) => error instanceof Error && !error.message.includes("not error output") &&
+        /output capture truncated/i.test(error.message) && /timed out after 120000ms/.test(error.message) &&
+        error.message.length < 21_000);
+  }
+});

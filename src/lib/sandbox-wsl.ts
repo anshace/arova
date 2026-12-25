@@ -10,17 +10,14 @@
 
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { captureRunnerOutput, formatSandboxOutput, stdoutCaptureTruncated, type SandboxRunnerResult } from "./sandbox-output.ts";
 
-export type WslRunner = (args: string[], opts: { stdin?: string; timeoutMs: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
+export type WslRunner = (args: string[], opts: { stdin?: string; timeoutMs: number }) => Promise<SandboxRunnerResult>;
 
 export const WSL_CAPABILITIES = { graphical: false, pty: true, snapshots: false, takeover: false, persistentHome: true, multiScreen: false };
 
-const MAX_OUTPUT = 20_000;
 const NL = String.fromCharCode(10);
 const safeId = (id: string): string => id.replace(/[^a-zA-Z0-9-]/g, "");
-const capOutput = (value: string): string => value.length <= MAX_OUTPUT
-  ? value
-  : `${value.slice(0, MAX_OUTPUT)}${NL}… truncated at ${MAX_OUTPUT.toLocaleString("en-US")} characters of ${value.length.toLocaleString("en-US")}`;
 
 /** C:\\Users\\Ansh → /mnt/c/Users/Ansh, which is how WSL mounts the Windows drive. */
 export function toWslPath(windowsPath: string): string {
@@ -53,19 +50,18 @@ export function wslBwrapArgs(input: { workspace: string; home: string; windowsHo
 
 const defaultRunner: WslRunner = (args, opts) => new Promise(resolve => {
   const child = spawn("wsl.exe", ["-e", ...args], { windowsHide: true, env: { ...process.env } });
-  let stdout = "", stderr = "";
-  child.stdout.on("data", data => { stdout += data; });
-  child.stderr.on("data", data => { stderr += data; });
+  const capture = captureRunnerOutput(child.stdout, child.stderr);
+  let timeoutDiagnostic = "";
   if (opts.stdin !== undefined) child.stdin.end(opts.stdin);
   else child.stdin.end();
   const timer = setTimeout(() => {
+    timeoutDiagnostic = `(timed out after ${opts.timeoutMs}ms)`;
     try {
       if (child.pid) spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
     } catch { /* best effort; close still resolves */ }
-    stderr += `${NL}(timed out after ${opts.timeoutMs}ms)`;
   }, opts.timeoutMs);
-  child.on("error", error => { clearTimeout(timer); resolve({ code: null, stdout, stderr: `${stderr}${error.message}` }); });
-  child.on("close", code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  child.on("error", error => { clearTimeout(timer); resolve(capture(null, timeoutDiagnostic, error.message)); });
+  child.on("close", code => { clearTimeout(timer); resolve(capture(timeoutDiagnostic ? null : code, timeoutDiagnostic)); });
 });
 
 export class WslSandboxProvider implements SandboxProviderLike {
@@ -92,6 +88,10 @@ export class WslSandboxProvider implements SandboxProviderLike {
   private async resolveHome(): Promise<string> {
     if (this.home) return this.home;
     const found = await this.runner(["sh", "-c", `printf %s "$HOME"`], { timeoutMs: this.timeoutMs });
+    if (found.code !== 0 || stdoutCaptureTruncated(found)) {
+      const detail = formatSandboxOutput(found, { stderrOnly: true });
+      throw new Error(["The WSL sandbox could not resolve its home directory.", detail].filter(Boolean).join(NL));
+    }
     this.home = found.stdout.trim() || "/root";
     return this.home;
   }
@@ -99,7 +99,7 @@ export class WslSandboxProvider implements SandboxProviderLike {
   async create(input: { workspaceId: string; agentId: string }): Promise<{ id: string; status: "READY" }> {
     await this.resolveHome();
     const made = await this.runner(["mkdir", "-p", this.workspace(input.agentId)], { timeoutMs: this.timeoutMs });
-    if (made.code !== 0) throw new Error(made.stderr.trim() || "The WSL workspace could not be created.");
+    if (made.code !== 0) throw new Error(formatSandboxOutput(made, { stderrOnly: true }) || "The WSL workspace could not be created.");
     return { id: input.agentId, status: "READY" };
   }
 
@@ -125,14 +125,14 @@ export class WslSandboxProvider implements SandboxProviderLike {
     const workspace = this.workspace(id);
     const script = `${workspace}/.arova-run.sh`;
     const written = await this.runner(["tee", script], { stdin: `set -e${NL}${raw}${NL}`, timeoutMs: this.timeoutMs });
-    if (written.code !== 0) throw new Error(written.stderr.trim() || "The command could not be staged in the WSL workspace.");
-    let result: { code: number | null; stdout: string; stderr: string };
+    if (written.code !== 0) throw new Error(formatSandboxOutput(written, { stderrOnly: true }) || "The command could not be staged in the WSL workspace.");
+    let result: SandboxRunnerResult;
     try {
       result = await this.runner(["bwrap", ...wslBwrapArgs({ workspace, home, windowsHome: this.windowsHome, script })], { timeoutMs: this.timeoutMs });
     } finally {
       await this.runner(["rm", "-f", script], { timeoutMs: 10_000 }).catch(() => {});
     }
-    const output = capOutput([result.stdout, result.stderr].filter(Boolean).join(NL).trim());
+    const output = formatSandboxOutput(result);
     if (result.code !== 0) throw new Error(output || `The sandbox exited with code ${result.code}.`);
     return { output: output || "(no output)" };
   }

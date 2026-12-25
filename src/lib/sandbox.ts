@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WslSandboxProvider } from "./sandbox-wsl.ts";
+import { captureRunnerOutput, formatSandboxOutput, type SandboxRunnerResult } from "./sandbox-output.ts";
 
 export type SandboxState = "CREATING" | "READY" | "STARTING" | "ACTIVE" | "IDLE" | "PAUSING" | "PAUSED" | "STOPPING" | "STOPPED" | "ERROR" | "DESTROYING" | "DESTROYED";
 export type SandboxCapabilities = {
@@ -135,28 +136,21 @@ export function defaultSandboxRoot(env: Record<string, string | undefined> = pro
   return path.join(process.cwd(), ".arova", "sandboxes");
 }
 
-export type SrtRunner = (bin: string, args: string[], opts: { cwd: string; timeoutMs: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
-
-const MAX_OUTPUT = 20_000;
-const NL = String.fromCharCode(10);
-const capOutput = (value: string): string => value.length <= MAX_OUTPUT
-  ? value
-  : `${value.slice(0, MAX_OUTPUT)}${NL}… truncated at ${MAX_OUTPUT.toLocaleString("en-US")} characters of ${value.length.toLocaleString("en-US")}`;
+export type SrtRunner = (bin: string, args: string[], opts: { cwd: string; timeoutMs: number }) => Promise<SandboxRunnerResult>;
 
 const defaultRunner: SrtRunner = (bin, args, opts) => new Promise(resolve => {
   const child = spawn(bin, args, { cwd: opts.cwd, windowsHide: true, env: { ...process.env } });
-  let stdout = "", stderr = "";
-  child.stdout.on("data", d => { stdout += d; });
-  child.stderr.on("data", d => { stderr += d; });
+  const capture = captureRunnerOutput(child.stdout, child.stderr);
+  let timeoutDiagnostic = "";
   const timer = setTimeout(() => {
+    timeoutDiagnostic = `(timed out after ${opts.timeoutMs}ms)`;
     try {
       if (process.platform === "win32" && child.pid) spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
       else child.kill("SIGKILL");
     } catch { /* best effort; the close event still resolves */ }
-    stderr += `\n(timed out after ${opts.timeoutMs}ms)`;
   }, opts.timeoutMs);
-  child.on("error", error => { clearTimeout(timer); resolve({ code: null, stdout, stderr: `${stderr}${error.message}` }); });
-  child.on("close", code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  child.on("error", error => { clearTimeout(timer); resolve(capture(null, timeoutDiagnostic, error.message)); });
+  child.on("close", code => { clearTimeout(timer); resolve(capture(timeoutDiagnostic ? null : code, timeoutDiagnostic)); });
 });
 
 /** Resolve the packaged CLI's JS entry, so the provider does not depend on a .cmd shim in PATH. */
@@ -236,7 +230,7 @@ export class LocalOsSandboxProvider implements SandboxProvider {
     const workspace = await this.ensure(id);
     const cli = this.cliPath ?? resolveSrtCli();
     const result = await this.runner(process.execPath, [cli, "--settings", this.settingsPath(id), "-c", raw], { cwd: workspace, timeoutMs: this.timeoutMs });
-    const output = capOutput([result.stdout, result.stderr].filter(Boolean).join(NL).trim());
+    const output = formatSandboxOutput(result);
     if (result.code !== 0) throw new Error(output.replace(/^Error:\s*/i, "") || `The sandbox exited with code ${result.code}.`);
     return { output: output || "(no output)" };
   }
