@@ -297,20 +297,25 @@ export type Routing = { action: AgentAction; agent?: string; question?: string; 
  * granted are offered, so a capability the user removed cannot be exercised even if the model
  * improvises one - the option is simply not on the table.
  */
-export function routingPrompt(question: string, roster: Peer[], allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }): string {
+export function routingPrompt(question: string, roster: Peer[], allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }, handoffRoster: Peer[] = []): string {
   const NL = String.fromCharCode(10);
+  // The grants are independent: a seat can be a specialist to hand off to without being
+  // eligible for consultation, or the other way around. Never suggest the wrong roster.
+  const consultable = allowed.consult ? roster : [];
+  const handable = allowed.handoff ? handoffRoster : [];
   const options: string[] = ['{"consult":null} - answer it yourself (the usual case)'];
-  if (allowed.consult && roster.length) options.push('{"consult":{"agent":"<teammate name>","question":"<the one thing you need from them>"}} - ask a teammate, you keep the floor and answer afterwards');
-  if (allowed.handoff && roster.length) options.push('{"handoff":{"agent":"<teammate name>","reason":"<why it is their call>"}} - give the turn to a teammate, who answers the user directly');
+  if (consultable.length) options.push('{"consult":{"agent":"<teammate name>","question":"<the one thing you need from them>"}} - ask a teammate, you keep the floor and answer afterwards');
+  if (handable.length) options.push('{"handoff":{"agent":"<teammate name>","reason":"<why it is their call>"}} - give the turn to a teammate, who answers the user directly');
   if (allowed.approval) options.push('{"approval":{"title":"<what needs approving>","detail":"<what would happen and to whom>"}} - stop and ask the user to approve something first');
   if (allowed.build) options.push('{"build":{"team":"<company or team name>","brief":"<what it exists to do>","members":[{"name":"<seat>","role":"<what it owns>","instructions":"<how it should behave>","reportsTo":"<an earlier member name or null>"}]}} - the asker asked for agents or an organisation to be created. List seats top-down: a seat may only report to a seat listed above it. 2-10 seats, each with a real duty.');
-  const lines = roster.map(p => `- ${p.name}${p.role ? `: ${p.role}` : ""}`).join(NL);
+  const describe = (seats: Peer[]) => seats.length ? NL + seats.map(p => "- " + p.name + (p.role ? ": " + p.role : "")).join(NL) : " none.";
   return [
     "Decide what the asker should do with this message. Reply with ONLY one JSON object, no prose, no reasoning, from exactly these shapes:",
     ...options,
     "Consult or hand off only when the teammate's judgement genuinely beats the asker's own; naming a teammate in the message means that request wins. Raising an approval is for something that would affect others or leave the workspace.",
     "",
-    roster.length ? `Teammates:${NL}${lines}` : "Teammates: none.",
+    "Consult-eligible teammates:" + describe(consultable),
+    "Handoff-eligible teammates:" + describe(handable),
     "",
     `Message to judge: ${question.slice(0, 1200)}`,
   ].join(NL);

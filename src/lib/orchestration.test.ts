@@ -205,7 +205,7 @@ test("cleanConsult: a template echoed back is repaired or rejected, never forwar
 });
 
 test("routing prompt: only the actions the agent is granted are offered", () => {
-  const open = routingPrompt("ship or not?", [{ id: "s1", name: "Scout" }], { consult: true, handoff: true, approval: true, build: true });
+  const open = routingPrompt("ship or not?", [{ id: "s1", name: "Scout" }], { consult: true, handoff: true, approval: true, build: true }, [{ id: "s1", name: "Scout" }]);
   assert.match(open, /"handoff"/);
   assert.match(open, /"approval"/);
   const consultOnly = routingPrompt("ship or not?", [{ id: "s1", name: "Scout" }], { consult: true, handoff: false, approval: false, build: false });
@@ -298,4 +298,27 @@ test("peer resolution: the closest name wins, not the first in the roster", () =
   const roster = [{ id: "s1", name: "Scout" }, { id: "s2", name: "Scout 2" }, { id: "p1", name: "Pixel" }];
   assert.equal(resolvePeer("Scout 2x", roster, "p1")?.id, "s2", "a prefixed request must not collide onto plain Scout");
   assert.equal(resolvePeer("Scout", roster, "p1")?.id, "s1", "an exact match still beats the later seat");
+});
+
+test("a handoff-only grant exposes its eligible target without inventing a consultation", () => {
+  const prompt = routingPrompt("specialist please", [], { consult: false, handoff: true, approval: false, build: false }, [{ id: "h1", name: "Handoff Specialist", role: "analyst" }]);
+  assert.match(prompt, /"handoff":\{/);
+  assert.doesNotMatch(prompt, /"consult":\{/);
+  assert.match(prompt, /Consult-eligible teammates: none\.\nHandoff-eligible teammates:\n- Handoff Specialist: analyst/);
+});
+
+test("separate action rosters identify only the eligible targets for each", () => {
+  const prompt = routingPrompt("who can help?", [{ id: "c1", name: "Consult Only" }], { consult: true, handoff: true, approval: false, build: false }, [{ id: "h1", name: "Handoff Only" }]);
+  assert.match(prompt, /Consult-eligible teammates:\n- Consult Only\nHandoff-eligible teammates:\n- Handoff Only\n/);
+  assert.match(prompt, /"consult":\{/);
+  assert.match(prompt, /"handoff":\{/);
+});
+
+test("a denied or omitted handoff roster offers no handoff even alongside consult peers", () => {
+  const roster = [{ id: "c1", name: "Consult Only" }];
+  const denied = routingPrompt("who can help?", roster, { consult: true, handoff: false, approval: false, build: false }, [{ id: "h1", name: "Not Granted" }]);
+  assert.doesNotMatch(denied, /"handoff":\{|Not Granted/);
+  const omitted = routingPrompt("who can help?", roster, { consult: true, handoff: true, approval: false, build: false });
+  assert.doesNotMatch(omitted, /"handoff":\{/);
+  assert.match(omitted, /Handoff-eligible teammates: none\./);
 });
