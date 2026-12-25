@@ -5,6 +5,8 @@
  * rows anyway. Sections are additive — later specs append their own without touching this shape.
  */
 
+import { EVAL_DIGEST_HISTORY_LIMIT, type EvalDigestEvidence } from "./eval-digest.ts";
+
 export type DigestFacts = {
   /** Open attention items, most severe first (as the caller ordered them). */
   attention: { title: string; severity: string; body: string }[];
@@ -18,8 +20,8 @@ export type DigestFacts = {
   queue: { workerLive: boolean; pending: number };
   /** What the last digest already said, so an unchanged day is not re-announced. */
   sinceLabel: string | null;
-  /** Spec 54 — suites whose latest scored pass rate drifted: below the gate, or below their own previous run. */
-  evalDrift: { suite: string; passRate: number; previous: number | null }[];
+  /** Spec 54 — bounded recent eval evidence, including unscored or known-incomplete latest runs. */
+  evalEvidence: EvalDigestEvidence;
 };
 
 /** One digest section: a heading, the rows that earned it, and the honest empty line. */
@@ -34,9 +36,18 @@ export function digestSections(facts: DigestFacts): DigestSection[] {
   if (facts.pendingApprovals > 0) sections.push({ heading: "Approvals", lines: [`${facts.pendingApprovals} approval(s) still actionable when this digest was prepared.`], empty: "" });
   if (facts.paused.length) sections.push({ heading: "Paused by the ladder", lines: facts.paused.map(p => `${p.title} (${p.kind}) — ${p.why}`), empty: "" });
   if (facts.deadLettered.length) sections.push({ heading: "Dead-lettered jobs", lines: facts.deadLettered.slice(0, 5).map(j => `${j.kind} — ${j.lastError ?? "no error recorded"}`), empty: "" });
-  if (facts.evalDrift.length) sections.push({
+  const evals = facts.evalEvidence;
+  if (evals.gaps.length || evals.gateInvalid || evals.unrepresentedSuites || evals.drift.length) {
+    const lines = evals.gaps.slice(0, 5).map(e => `${e.suite}: latest run ${e.passRate === null ? "unscored" : `incomplete (${Math.round(e.passRate * 100)}% of ${e.scored} scored)`} · ${e.skipped} skipped · ${e.errored} errored${e.stoppedAtCeiling ? " · stopped at ceiling" : ""}${e.passRate === null && e.previous !== null ? ` · prior scored rate ${Math.round(e.previous * 100)}% (not current)` : ""} — review the run before relying on its evals.`);
+    if (evals.gaps.length > 5) lines.push(`${evals.gaps.length - 5} additional coverage gap(s) in the sample.`);
+    if (evals.gateInvalid) lines.push("EVAL_GATE_MIN_PASS is invalid; threshold comparison omitted until corrected. Drops from a prior scored rate may still be reported.");
+    if (evals.unrepresentedSuites) lines.push(`${evals.unrepresentedSuites} configured suite(s) not represented in the recent history sample; no conclusion about them.`);
+    lines.push(`Based on ${evals.sampledRuns} newest stored suite run(s), up to ${EVAL_DIGEST_HISTORY_LIMIT}. Historical task totals are not recorded; scored rates do not prove full coverage.`);
+    sections.push({ heading: "Eval evidence", lines, empty: "" });
+  }
+  if (evals.drift.length) sections.push({
     heading: "Eval drift",
-    lines: facts.evalDrift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}%${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}%)` : ""} — run the suite and read the failures before trusting this seat`),
+    lines: evals.drift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}% of ${e.scored} scored${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}% of scored)` : ""} — run the suite and read the failures before trusting this seat`),
     empty: "",
   });
   sections.push({

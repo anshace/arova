@@ -1,0 +1,48 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { collectEvalDigestEvidence, EVAL_DIGEST_HISTORY_LIMIT } from "./eval-digest.ts";
+
+const names = new Map([["a", "Daily baseline"]]);
+const row = (values: Partial<Parameters<typeof collectEvalDigestEvidence>[0][number]> = {}) => ({ suiteId: "a", status: "COMPLETE", passed: 1, failed: 0, skipped: 0, errored: 0, ...values });
+
+test("newest unscored run is not replaced by older perfect scored history", () => {
+  const evidence = collectEvalDigestEvidence([row({ status: "SKIPPED", passed: 0, skipped: 2 }), row()], names, undefined);
+  assert.equal(evidence.drift.length, 0);
+  assert.deepEqual(evidence.gaps, [{ suite: "Daily baseline", scored: 0, passRate: null, previous: 1, skipped: 2, errored: 0, stoppedAtCeiling: false }]);
+});
+
+test("perfect scored subset still has explicit coverage gap for errors, skips or ceiling", () => {
+  for (const latest of [row({ errored: 1 }), row({ skipped: 1 }), row({ status: "STOPPED_AT_CEILING" })]) {
+    const evidence = collectEvalDigestEvidence([latest], names, undefined);
+    assert.equal(evidence.drift.length, 0);
+    assert.equal(evidence.gaps.length, 1);
+    assert.equal(evidence.gaps[0].passRate, 1);
+    assert.equal(evidence.gaps[0].scored, 1);
+  }
+});
+
+test("latest scored rate compares with previous scored evidence across unscored rows", () => {
+  const evidence = collectEvalDigestEvidence([row({ failed: 1 }), row({ status: "SKIPPED", passed: 0, skipped: 1 }), row()], names, "0");
+  assert.deepEqual(evidence.drift, [{ suite: "Daily baseline", passRate: 0.5, scored: 2, previous: 1 }]);
+  assert.equal(evidence.gaps.length, 0, "older skip does not imply newest run known incomplete");
+});
+
+test("explicit zero gate is respected and malformed threshold is visible without exposing its value", () => {
+  const latest = row({ failed: 1 });
+  assert.equal(collectEvalDigestEvidence([latest], names, "0").drift.length, 0);
+  assert.equal(collectEvalDigestEvidence([latest], names, "0.9").drift.length, 1);
+  const invalid = collectEvalDigestEvidence([latest, row()], names, "BAD_PRIVATE_CONFIG");
+  assert.equal(invalid.gateInvalid, true);
+  assert.equal(invalid.drift[0].previous, 1, "previous scored comparison still works");
+  assert.doesNotMatch(JSON.stringify(invalid), /BAD_PRIVATE_CONFIG/);
+  assert.equal(collectEvalDigestEvidence([latest], names, "1.1").drift.length, 0, "invalid threshold not treated as a numerical target");
+});
+
+test("bounded sample does not pretend quiet or absent suites have verified coverage", () => {
+  const history = [...Array.from({ length: EVAL_DIGEST_HISTORY_LIMIT }, () => row()), row({ suiteId: "b", status: "SKIPPED", passed: 0, skipped: 1 })];
+  const evidence = collectEvalDigestEvidence(history, new Map([["a", "Daily"], ["b", "Quiet suite"]]), undefined);
+  assert.equal(evidence.sampledRuns, EVAL_DIGEST_HISTORY_LIMIT);
+  assert.equal(evidence.unrepresentedSuites, 1);
+  assert.equal(evidence.gaps.length, 0, "older out-of-sample row not used as current evidence");
+  assert.equal(collectEvalDigestEvidence([], names, undefined).unrepresentedSuites, 1);
+});
