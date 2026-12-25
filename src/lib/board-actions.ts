@@ -40,6 +40,7 @@ import { realActionableApprovalAt } from "@/lib/approval-query";
 import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments } from "@/lib/mcp";
 import { nextVersion, skillExport, skillImport, slugify } from "@/lib/saved-skills";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
+import { earlierPage, HISTORY_PAGE_SIZE } from "@/lib/chat-ui";
 
 const uuid = z.string().uuid();
 const text = z.string().trim().min(1).max(4000);
@@ -759,8 +760,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
         ? and(scope, or(lt(messages.createdAt, beforeDate), and(eq(messages.createdAt, beforeDate), lt(messages.id, input.beforeId))))
         : and(scope, lt(messages.createdAt, beforeDate)))
       .orderBy(desc(messages.createdAt), desc(messages.id))
-      .limit(100);
-    result = { earlier: older.reverse() };
+      .limit(HISTORY_PAGE_SIZE + 1);
+    result = earlierPage(older);
   } else if (action === "updateWorkspace") {
     const timezone = z.string().min(1).max(100).parse(body.timezone);
     try { Intl.DateTimeFormat(undefined, { timeZone: timezone }); } catch { throw new Error("Invalid timezone"); }

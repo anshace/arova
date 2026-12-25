@@ -18,6 +18,7 @@ import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
+import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -352,11 +353,13 @@ export default function Workbench() {
   const bodyRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const earlierRequest = useRef({ pending: false, generation: 0 });
   /** One key per routine while its request is in flight: a double-click is a retry, not a second run. */
   const runKeys = useRef(new Map<string, string>());
 
   const load = useCallback(async () => {
-    if (abortRef.current) return; // a poll must never clobber a reply or brief that is still streaming
+    if (abortRef.current || earlierRequest.current.pending) return;
+    const historyGeneration = earlierRequest.current.generation;
     try {
       const r = await fetch("/api/board", { cache: "no-store" });
       if (r.status === 401) {
@@ -372,7 +375,8 @@ export default function Workbench() {
       }
       if (!r.ok) throw new Error(`The workspace could not be loaded (${r.status}).`);
       const j = await r.json();
-      if (abortRef.current) return; // the stream settled while this response was in flight
+      // Don't overwrite a stream or an older page loaded while this request was in flight.
+      if (abortRef.current || historyGeneration !== earlierRequest.current.generation) return;
       setSignInProviders(null);
       setAuthNotice("");
       setData(j);
@@ -401,8 +405,8 @@ export default function Workbench() {
     if (delay === null) return;
     let timer: ReturnType<typeof setTimeout>;
     const refresh = () => {
-      // load() intentionally does nothing during a stream. Do not lose the expiry refresh.
-      if (abortRef.current) timer = setTimeout(refresh, 1000);
+      // load() intentionally does nothing while streaming or paging. Do not lose the expiry refresh.
+      if (abortRef.current || earlierRequest.current.pending) timer = setTimeout(refresh, 1000);
       else void load();
     };
     timer = setTimeout(refresh, delay);
@@ -461,7 +465,8 @@ export default function Workbench() {
       // Read the status before parsing: a 500 rendered as HTML must surface the server's sentence, not a JSON error.
       const j = await r.json().catch(() => ({})) as { error?: string; board: Board; [key: string]: any };
       if (!r.ok) throw new Error(j.error || `The action failed (${r.status})`);
-      setData(j.board);
+      // Pagination must keep pages already loaded rather than replace them with the latest window.
+      if (action !== "loadEarlier") setData(j.board);
       if (say) setToast(say);
       return j;
     } catch (e) {
@@ -560,12 +565,25 @@ export default function Workbench() {
     // boundary would skip the rest of that group.
     const oldest = (data?.messages ?? []).reduce<Message | null>((min, m) =>
       !min || m.createdAt < min.createdAt || (m.createdAt === min.createdAt && m.id < min.id) ? m : min, null);
-    if (!oldest || earlierBusy || busy) return;
+    if (!data || !oldest || earlierRequest.current.pending || busy) return;
+    const workspaceId = data.workspace.id;
+    earlierRequest.current.pending = true;
+    earlierRequest.current.generation += 1;
     setEarlierBusy(true);
-    const r = await act("loadEarlier", { before: oldest.createdAt, beforeId: oldest.id });
-    const earlier = Array.isArray(r?.earlier) ? (r.earlier as Message[]) : [];
-    setData(prev => prev ? { ...prev, messages: [...earlier.filter(e => !prev.messages.some(m => m.id === e.id)), ...prev.messages], olderMessages: earlier.length > 0 } : prev);
-    setEarlierBusy(false);
+    try {
+      const r = await act("loadEarlier", { before: oldest.createdAt, beforeId: oldest.id });
+      if (!r) return; // keep the current history and retry button when the request fails
+      if (r.board?.workspace?.id !== workspaceId || !Array.isArray(r.earlier) || typeof r.earlierHasMore !== "boolean") {
+        setToast("Earlier history could not be read. Try again.");
+        return;
+      }
+      setData(prev => prev?.workspace.id === workspaceId
+        ? { ...prev, messages: mergeEarlierMessages(prev.messages, r.earlier as Message[]), olderMessages: r.earlierHasMore }
+        : prev);
+    } finally {
+      earlierRequest.current.pending = false;
+      setEarlierBusy(false);
+    }
   };
 
   /**
@@ -1881,7 +1899,7 @@ export default function Workbench() {
           <div className="composer-box">
             <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
-              onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
+              onKeyDown={submitComposerOnEnter} />
             {busy
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button>
               : <>
@@ -1906,7 +1924,7 @@ export default function Workbench() {
             <textarea value={draft} rows={1} placeholder={briefLead.status === "ACTIVE" ? `Brief ${briefLead.name} for ${channel.name}` : `${briefLead.name} is paused`} disabled={briefLead.status !== "ACTIVE" || !data.modelConfigured}
               aria-label={`Brief ${briefLead.name}`}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
-              onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
+              onKeyDown={submitComposerOnEnter} />
             {busy
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
               : <button className="send" type="submit" disabled={!draft.trim() || busy || briefLead.status !== "ACTIVE"} aria-label="Brief the organisation"><ArrowRight size={17} /></button>}
