@@ -689,6 +689,16 @@ echo "PASS queued suite completion is atomic; late audit and job update refusals
   fail "scheduler queue fixture modified the original recovery queue"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "scheduler queue fixture left a long-running writer"
 
+# Exercise manual suite finalization through the board action and actual PostgreSQL writes.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_manual_suite_fixture
+"${restore[@]}" run --rm --no-deps --pull never -T \
+  -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_manual_suite_fixture" \
+  -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  -e "AROVA_SMOKE_PROJECT=$restore_project" -e SCHEDULER_WORKER=off \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/fixtures/manual-suite-smoke.ts
+[[ "$(suite_source_snapshot)" == "$suite_original" ]] || fail "manual suite fixture modified the original recovery database"
+
 # Exercise only the real consumer claim SQL on a separate disposable clone, not job execution.
 "${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_queue_pause_fixture
 "${restore[@]}" run --rm --no-deps --pull never -T \
