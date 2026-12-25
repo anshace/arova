@@ -5,6 +5,10 @@ contains supported workspace records, not a disk/database backup. It may contain
 text. Attachment bytes, vault credentials, channel connections, trigger tokens, approvals, queued
 jobs, sessions and live integrations are never restored. The audit-only format cannot be restored.
 The full export does not contain agent instructions or tool grants from existing seats.
+Neither full nor audit JSON contains structured eval tasks, suites, results or suite-run history
+(including recorded coverage and CI gate policy/verdict). Generic historical run and step text may
+be included, but it cannot reconstruct those records or evidence. Preserve the operational database
+backup for eval history; do not treat a restored workspace as having inherited the source's evals.
 
 Restore is available to a **signed-in owner on a required-sign-in server (`REQUIRE_SIGNIN=1`)**.
 Anonymous or optional-sign-in demo sessions may export JSON but cannot restore it, because their

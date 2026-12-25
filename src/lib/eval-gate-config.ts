@@ -3,12 +3,12 @@ import type { SuiteCounts, SuiteStatus } from "./suite.ts";
 
 export const EVAL_GATE_DEFAULT_PASS = 0.9;
 
-export type EvalGateOptions = { suiteName?: string; requireComplete: boolean; help: boolean };
+export type EvalGateOptions = { suiteName?: string; requireComplete: boolean; json: boolean; help: boolean };
 export type EvalGateArgs = { ok: true; options: EvalGateOptions } | { ok: false; error: string };
 
 /** Refuse malformed selectors before touching the database or starting model calls. */
 export function parseEvalGateArgs(args: readonly string[]): EvalGateArgs {
-  const options: EvalGateOptions = { requireComplete: false, help: false };
+  const options: EvalGateOptions = { requireComplete: false, json: false, help: false };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--suite") {
@@ -18,6 +18,9 @@ export function parseEvalGateArgs(args: readonly string[]): EvalGateArgs {
     } else if (arg === "--require-complete") {
       if (options.requireComplete) return { ok: false, error: "Supply --require-complete only once." };
       options.requireComplete = true;
+    } else if (arg === "--json") {
+      if (options.json) return { ok: false, error: "Supply --json only once." };
+      options.json = true;
     } else if (arg === "--help") {
       options.help = true;
     } else return { ok: false, error: "Unknown eval-gate option. Run npm run evals -- --help." };
