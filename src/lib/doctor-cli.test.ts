@@ -9,7 +9,7 @@ import type { DoctorReport } from "./installation-preflight.ts";
 
 const script = fileURLToPath(new URL("../../scripts/doctor.ts", import.meta.url));
 const baseEnv = process.platform === "win32" && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {};
-const run = (env: Record<string, string>, args = ["--env-only", "--json"], cwd = tmpdir()) => spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", script, ...args], { cwd, env: { ...baseEnv, ...env }, encoding: "utf8", timeout: 30_000 });
+const run = (env: Record<string, string>, args = ["--env-only", "--json"], cwd = tmpdir()) => spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", script, ...args], { cwd, env: { ...baseEnv, ...env, NODE_ENV: "test" }, encoding: "utf8", timeout: 30_000 });
 const reportOf = (r: ReturnType<typeof run>): DoctorReport => {
   assert.equal(r.stderr, "");
   return JSON.parse(r.stdout) as DoctorReport;
