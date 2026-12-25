@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { delegations, runs, runSteps, teams } from "@/db/schema";
-import { estimateTokens, loadProfiles, readSseText, requestCompletion, resolveForAgent, type ModelMessage } from "@/lib/model-gateway";
+import { estimateTokens, loadProfiles, requestCompletion, resolveForAgent, type ModelMessage } from "@/lib/model-gateway";
 import { allowsAction, normaliseCapabilities, resolveTools, tokenBudgetFor } from "@/lib/tools";
 import { mentionConsult, parseTurn, resolvePeer } from "@/lib/orchestration";
 import { budgetStopRow, noReportStopRow, summarisePost, summonCeiling } from "@/lib/channel";
@@ -13,8 +13,9 @@ import { dailyCallLimit, overQuota, recordUsage } from "@/lib/budget";
 import { ensureAgentVersion } from "@/lib/versions-drizzle";
 import { liveRuns } from "@/lib/routine-runner";
 import { board } from "@/lib/board-payload";
-import { callsToday, channelTurns, chatMessages, failureReply, maxDelegations, notifyChannels, peersOf, postToChannel, quotaReply, recallMemories, savedSkillsBlock, streamTimeoutMs, type ChatAgent, type Peer, type Reply } from "@/lib/board-core";
+import { callsToday, channelTurns, chatMessages, maxDelegations, notifyChannels, peersOf, postToChannel, quotaReply, recallMemories, savedSkillsBlock, streamTimeoutMs, type ChatAgent, type Peer, type Reply } from "@/lib/board-core";
 import { consultPeer, integrateMessages, routeDecision } from "@/lib/chat-runner";
+import { receiveBriefReport } from "@/lib/brief-report";
 
 /** A summons answers the question it was asked and does not run a chain of its own. */
 const NO_SUB_CONSULT = Number.MAX_SAFE_INTEGER;
@@ -181,31 +182,27 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
     for (const s of summons) messages = integrateMessages(messages, s.peer, s.question, s.answer);
     if (stopped()) { await stopBrief(); return outcome; }
 
-    const response = await requestCompletion({ profile, messages, maxTokens: tokenBudgetFor(caps), stream: true, timeoutMs: streamTimeoutMs() });
-    let answer = "", finish = "", usage: { input: number; output: number } | null = null;
-    try {
-      const streamed = await readSseText(response, text => send({ type: "delta", text }), isClosed);
-      answer = streamed.text; finish = streamed.finish; usage = streamed.usage;
-    } catch (error) {
-      const reply = answer.trim()
-        ? { content: answer.trim(), kind: "message", metadata: { provider: profile.name, model: profile.model, incomplete: true, detail: error instanceof Error ? error.message : "stream error" } }
-        : failureReply(profile, error);
-      await post(reply, leadSeat);
-      await finishRunForBrief("FAILED", String(reply.metadata.detail ?? "The report did not complete.").slice(0, 240));
-      return outcome;
-    }
-    if (isClosed() && answer.trim()) {
-      await post({ content: answer.trim(), kind: "message", metadata: { provider: profile.name, model: profile.model, incomplete: true, stopped: true } }, leadSeat);
-      await finishRunForBrief("CANCELLED", "The reader went away mid-report; what arrived is stored and marked partial.");
-      return outcome;
-    }
+    const received = await receiveBriefReport({
+      request: () => requestCompletion({ profile, messages, maxTokens: tokenBudgetFor(caps), stream: true, timeoutMs: streamTimeoutMs(), signal }),
+      onText: text => send({ type: "delta", text }),
+      stopped,
+      inputTokens: estimateTokens(messages.map(m => m.content).join("")),
+      metadata: { provider: profile.name, model: profile.model },
+      partialContext: { usedPeers: summons.map(s => s.peer.name), ...(memory.provenance.count ? { memory: memory.provenance } : {}) },
+      recordUsage: (input, output, exact) => recordUsage(workspaceId, profile.name, input, output, exact),
+      persistInterrupted: async ({ reply, status, summary }) => {
+        await post(reply, leadSeat);
+        await finishRunForBrief(status, summary);
+      },
+    });
+    if (!received) return outcome;
+    const { text: answer, finish } = received;
     const cleaned = parseTurn(answer.trim());
     const finalText = (cleaned.text || (cleaned.consult ? `I asked ${cleaned.consult.agent}: ${cleaned.consult.question}` : "")).trim();
     if (!finalText) throw new Error("Provider returned no text");
     // The report line names the posts it stands on, so the stored row is self-describing.
     const report = summarisePost({ author: lead.name, used: summons.map(s => s.peer.name) });
     const truncated = finish === "length";
-    await recordUsage(workspaceId, profile.name, usage?.input ?? estimateTokens(messages.map(m => m.content).join("")), usage?.output ?? estimateTokens(finalText), Boolean(usage));
     await post({
       content: `${report.content}${NL}${NL}${finalText}`,
       kind: "channel_summary",
@@ -244,7 +241,7 @@ export function streamBrief(workspaceId: string, team: TeamRow, lead: ChatAgent,
     start(controller) {
       const send = (payload: Record<string, unknown>) => {
         if (closed) return;
-        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)); } catch { closed = true; }
+        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)); } catch { leave(); }
       };
       void runBrief(workspaceId, team, lead, asked, send, () => closed, "person", stop.signal).catch(error => {
         console.error("Org brief crashed", team.name, error instanceof Error ? error.message : "unknown error");
