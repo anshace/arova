@@ -594,14 +594,15 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           if (decision.action === "build" && plan.allowed.build && decision.org) {
             // L-11 again: the name the asker typed is theirs, whatever the model called it.
             const org = { ...decision.org, team: requestedOrgName(asked) ?? decision.org.team };
-            await persist({ content: `I sketched ${org.team} for you: ${org.agents.length} seats with reporting lines. Nothing exists until you confirm the chart below.`, kind: "org_proposal", metadata: { team: org.team, brief: org.brief, agents: org.agents } });
+            await persist({ content: `I sketched ${org.team} for you: ${org.agents.length} seats with reporting lines. Nothing exists until you confirm the chart below.`, kind: "org_proposal", metadata: { team: org.team, brief: org.brief, agents: org.agents } }, profile.name, null, false);
             await audit(workspaceId, agent.id, "org.proposed", org.team);
             return;
           }
 
           if (decision.action === "approval" && plan.allowed.approval) {
             const reply = await approvalReply(workspaceId, agent, decision.title ?? "Action needs your approval", decision.detail ?? `${agent.name} did not describe what it wanted to do.`);
-            await persist(reply);
+            // The routing completion was already recorded; saving its proposal is not a model call.
+            await persist(reply, profile.name, null, false);
             return;
           }
 

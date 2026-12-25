@@ -60,3 +60,26 @@ jobs:
       - name: Build and exercise a disposable Compose deployment
         shell: bash
         run: bash scripts/deployment-smoke.sh
+      - name: Check the runtime image footprint
+        shell: bash
+        env:
+          SMOKE_PROJECT: arova-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          runtime="$SMOKE_PROJECT-app"
+          reference="$SMOKE_PROJECT-build-reference"
+          docker build --file deploy/Dockerfile --target build --tag "$reference" .
+          runtime_bytes="$(docker image inspect --format '{{.Size}}' "$runtime")"
+          reference_bytes="$(docker image inspect --format '{{.Size}}' "$reference")"
+          printf 'Image size (bytes): production runtime=%s, build-stage baseline=%s\n' "$runtime_bytes" "$reference_bytes"
+          (( runtime_bytes > 0 && runtime_bytes < reference_bytes ))
+          docker run --rm --entrypoint sh "$runtime" -ec '
+            test ! -e node_modules/typescript
+            test ! -e node_modules/eslint
+            test ! -e node_modules/drizzle-kit
+          '
+          docker run --rm --network none \
+            -e DATABASE_URL=postgresql://fixture:fixture@127.0.0.1:1/arova_doctor \
+            --entrypoint npm "$runtime" run --silent doctor -- --env-only --json |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["kind"] == "arova-installation-doctor" and r["scope"] == "configuration-only" and r["runtimeVerified"] is False and r["blockers"] == 0'
+          echo "PASS configuration-only Doctor runs from the production image without network"

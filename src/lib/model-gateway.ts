@@ -292,35 +292,38 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
  * that is what the reader was shown.
  */
 export async function readSseText(response: Response, onText: (chunk: string) => void, shouldStop?: () => boolean,
-  onUsage?: (usage: { input: number; output: number }) => void): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null }> {
+  onUsage?: (usage: { input: number; output: number }) => void): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null; terminal: boolean }> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Provider returned an empty stream");
   const decoder = new TextDecoder();
   let raw = "", answer = "", finish = "";
   let usage: { input: number; output: number } | null = null;
+  let doneFrame = false;
+  const acceptLine = (line: string) => {
+    if (/^data:\s*\[DONE\]$/.test(line.trim())) doneFrame = true;
+    const reason = finishReason(line);
+    if (reason) finish = reason;
+    const counted = usageFromSseLine(line);
+    if (counted) { usage = counted; onUsage?.(counted); }
+    const delta = sseDelta(line);
+    if (delta) { answer += delta; onText(delta); }
+  };
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     raw += decoder.decode(value, { stream: true });
     const lines = raw.split(String.fromCharCode(10));
     raw = lines.pop() ?? "";
-    for (const line of lines) {
-      const reason = finishReason(line);
-      if (reason) finish = reason;
-      const counted = usageFromSseLine(line);
-      if (counted) { usage = counted; onUsage?.(counted); }
-      const delta = sseDelta(line);
-      if (!delta) continue;
-      answer += delta;
-      onText(delta);
-    }
+    for (const line of lines) acceptLine(line);
     if (shouldStop?.()) {
       await reader.cancel().catch(() => {});
       break;
     }
   }
-  if (raw) { const tail = sseDelta(raw); if (tail) { answer += tail; onText(tail); } const t = finishReason(raw); if (t) finish = t; const u = usageFromSseLine(raw); if (u) { usage = u; onUsage?.(u); } }
-  return { text: answer, finish, usage };
+  if (raw) acceptLine(raw);
+  // HTTP EOF can also mean an interrupted upstream. Require a protocol terminal marker
+  // before a streamed answer (especially an organisation report) can be called complete.
+  return { text: answer, finish, usage, terminal: doneFrame || Boolean(finish) };
 }
 
 export type UnaryCompletionInput = {
@@ -373,6 +376,7 @@ export async function receiveCompletionStream(input: CompletionStreamInput): Pro
       text = result.text;
       finish = result.finish;
       counts.usage = result.usage;
+      failed = !result.terminal;
     } catch {
       failed = true;
     }

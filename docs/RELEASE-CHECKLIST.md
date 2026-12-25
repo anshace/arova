@@ -19,8 +19,8 @@ live staging check as **unverified** until it has its own recorded result.
 - [ ] Inspect the Docker smoke evidence: fresh schema/readiness, worker startup and heartbeat,
   attachment persistence and missing-file refusal, same-image database/archive and attachment
   recovery into separate storage, old/incomplete-schema refusal, migration fixtures and
-  scheduler/worker/retention boundary tests. This verifies disposable fixtures, not the intended
-  installation. The smoke script is for hosted disposable CI only; never run it on a deployment host.
+  scheduler/worker/retention boundary tests, and the [agent HTTP acceptance matrix](AGENT-ACCEPTANCE.md).
+  This verifies disposable fixtures, not the intended installation. The smoke script is for hosted disposable CI only; never run it on a deployment host.
 - [ ] Review dependency changes and the exact locked dependency tree. The
   [Dependency review](../.github/workflows/dependency-review.yml) workflow is PR-only. If GitHub
   returns `Forbidden` for dependency graph access, record the check as **unavailable, not passed**.
