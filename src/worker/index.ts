@@ -20,7 +20,7 @@ import { claimJobSql } from "@/worker/claim";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
 import { checkDatabaseSchema, createReadinessProbe } from "@/lib/schema-readiness";
-import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
+import { agents, approvals, attentionItems, credentials, digests, evalSuites, evalTasks, events, goals, jobs, modelUsage, routines, suiteRuns, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { collectEvalDigestEvidence, EVAL_DIGEST_HISTORY_LIMIT } from "@/lib/eval-digest";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
@@ -32,6 +32,8 @@ import { nextRunAt } from "@/lib/scheduler";
 import { resolveLead } from "@/lib/channel";
 import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
 import { finishQueuedSuitePreflightFailure, persistQueuedSuiteEvidence, queuedSuiteClaimCurrent, queuedSuiteReference } from "@/lib/queue-suite-evidence";
+import { activeSlackConnection, queuedBrief, queuedRoutine } from "@/lib/queued-brief-subject";
+import { queuedChannel, queuedDigest, queuedDeliveryEvent, queuedWatch } from "@/lib/queued-delivery-subject";
 import { runBoundInboxJob } from "@/lib/inbox-worker-binding";
 import { executeEvalTask } from "@/lib/eval-runner";
 import { systemPromptFor } from "@/lib/board-core";
@@ -79,6 +81,16 @@ async function heartbeat() {
     .onConflictDoUpdate({ target: workerHeartbeats.id, set: { lastSeenAt: new Date(), pid: process.pid } });
 }
 
+function ownedAttempt(job: JobRow) {
+  return and(eq(jobs.id, job.id), eq(jobs.workspaceId, job.workspaceId), eq(jobs.kind, job.kind),
+    eq(jobs.status, "RUNNING"), eq(jobs.workerId, workerId), eq(jobs.attempts, job.attempts));
+}
+
+async function currentAttempt(job: JobRow) {
+  const [row] = await db.select({ id: jobs.id }).from(jobs).where(ownedAttempt(job)).limit(1);
+  return !!row;
+}
+
 /**
  * Close the job from what the run recorded, never from what was hoped. Only the lease holder may
  * finalize (the `RUNNING` and worker ID predicates), so another worker cannot overwrite it. A budget
@@ -86,7 +98,7 @@ async function heartbeat() {
  * dead-letters as FAILED once attempts run out. Returns the job's final status so a caller that
  * delivers outward can speak once, on the outcome — not once per attempt.
  */
-async function finalize(job: JobRow, outcome: { status: string; runId?: string } | null, error?: unknown): Promise<JobStatus> {
+async function finalize(job: JobRow, outcome: { status: string; runId?: string } | null, error?: unknown): Promise<JobStatus | null> {
   let status: JobStatus;
   let runAt: Date | undefined;
   let lastError: string | undefined;
@@ -114,7 +126,7 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
     if (verdict.status === "RETRYING") runAt = new Date(Date.now() + backoffMs(job.attempts));
     lastError = `The run ended ${outcome.status.toLowerCase()}.`;
   }
-  await db.update(jobs).set({
+  const [finished] = await db.update(jobs).set({
     status,
     ...(runAt ? { runAt } : {}),
     ...(outcome?.runId ? { runId: outcome.runId } : {}),
@@ -122,7 +134,8 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
     lastError: status === "SUCCEEDED" ? null : lastError,
     leaseUntil: null,
     updatedAt: new Date(),
-  }).where(and(eq(jobs.id, job.id), eq(jobs.status, "RUNNING"), eq(jobs.workerId, workerId)));
+  }).where(ownedAttempt(job)).returning({ id: jobs.id });
+  if (!finished) return null;
   if (status !== "SUCCEEDED") console.error(`job ${job.id} (${job.kind}) → ${status}${lastError ? `: ${lastError}` : ""}`);
   return status;
 }
@@ -131,11 +144,11 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
  * While a job executes, renew the recorded lease on an interval. An expired lease is an uncertainty
  * signal rather than proof that the worker or external action ended.
  */
-function renewLeaseWhileRunning(jobId: string): NodeJS.Timeout {
+function renewLeaseWhileRunning(job: JobRow): NodeJS.Timeout {
   const renew = async () => {
     try {
       await db.update(jobs).set({ leaseUntil: leaseUntil(new Date(), leaseMs), updatedAt: new Date() })
-        .where(and(eq(jobs.id, jobId), eq(jobs.status, "RUNNING"), eq(jobs.workerId, workerId)));
+        .where(ownedAttempt(job));
     } catch (error) {
       console.error(`lease renewal failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -145,14 +158,23 @@ function renewLeaseWhileRunning(jobId: string): NodeJS.Timeout {
   return timer;
 }
 
+/** A missing, disabled or conflicting job subject is terminal, not a successful delivery. */
+async function refuseSubject(job: JobRow) {
+  await db.update(jobs).set({
+    status: "FAILED", lastError: "The queued subject or its references are unavailable; no external work was started.",
+    leaseUntil: null, updatedAt: new Date(),
+  }).where(ownedAttempt(job));
+}
+
 async function execute(job: JobRow) {
-  const renewTimer = renewLeaseWhileRunning(job.id);
+  const renewTimer = renewLeaseWhileRunning(job);
+  let dispatchPossible = false;
   try {
     if (job.kind === "routine" || job.kind === "manual_run") {
-      const routineId = (job.payload as { routineId?: string }).routineId ?? job.subjectId;
-      if (!routineId) throw new Error("The job names no routine.");
-      const [routine] = await db.select().from(routines).where(eq(routines.id, routineId)).limit(1);
-      if (!routine) throw new Error("The routine this job was for no longer exists.");
+      const routine = await queuedRoutine(db, job.workspaceId, job.subjectId, job.payload?.routineId, job.kind === "manual_run");
+      if (!routine || (job.kind === "manual_run" && job.payload?.key != null && typeof job.payload.key !== "string")) {
+        await refuseSubject(job); return;
+      }
       // Re-read the routine fresh: a schedule edited between enqueue and claim is the one honoured.
       const nextRun = job.kind === "manual_run"
         ? nextRunAt(routine.schedule, routine.timezone, new Date())
@@ -160,34 +182,38 @@ async function execute(job: JobRow) {
       const manual = job.kind === "manual_run"
         ? { idempotencyKey: (job.payload as { key?: string }).key ?? `job:${job.id}` }
         : undefined;
+      if (!await currentAttempt(job)) return;
+      dispatchPossible = true;
       const outcome = await executeRoutine(job.workspaceId, routine, new Date(), nextRun, manual);
       const finalStatus = await finalize(job, outcome);
+      if (!finalStatus) return;
       // The tick marked the routine QUEUED when it enqueued this job; a dead-lettered or cancelled
       // attempt must not leave it saying QUEUED forever — the routine row carries the outcome.
       if (["FAILED", "TIMED_OUT", "CANCELLED"].includes(finalStatus)) {
-        await db.update(routines).set({ lastStatus: finalStatus }).where(eq(routines.id, routine.id));
+        await db.update(routines).set({ lastStatus: finalStatus }).where(and(eq(routines.id, routine.id),eq(routines.workspaceId,job.workspaceId)));
       }
     } else if (job.kind === "trigger_brief") {
-      const payload = job.payload as { triggerId?: string; teamId?: string; label?: string; text?: string; key?: string; slack?: { connectionId: string; channel: string; threadTs: string | null } };
-      if (!payload.teamId || !payload.text) throw new Error("The job is missing its organisation or its text.");
-      const [team] = await db.select().from(teams).where(eq(teams.id, payload.teamId)).limit(1);
-      if (!team) throw new Error("The organisation this trigger belonged to no longer exists.");
+      const payload = await queuedBrief(db, job);
+      if (!payload) { await refuseSubject(job); return; }
+      const { team } = payload;
       const seats = await db.select().from(agents).where(and(eq(agents.workspaceId, job.workspaceId), eq(agents.teamId, team.id), eq(agents.status, "ACTIVE"), sql`${agents.deletedAt} IS NULL`)).orderBy(agents.createdAt);
       const lead = resolveLead(seats, team.leadAgentId);
-      if (!lead) throw new Error(`${team.name} has no active seats, so there is nobody to brief.`);
+      if (!lead) { await refuseSubject(job); return; }
       // The same code path a browser brief uses: a trigger passes a no-op sink and a never-closed
       // answer, and the idempotency key makes a retried attempt return the run already on record.
+      if (!await currentAttempt(job)) return;
+      dispatchPossible = true;
       const outcome = await runBrief(job.workspaceId, team, lead, payload.text, () => {}, () => false, "trigger", undefined, payload.key ?? `job:${job.id}`);
       // The cooldown runs from the end of the work, not its start — the request path already gated
       // the fire; this refresh keeps a slow brief from letting the next webhook straight through.
-      if (payload.triggerId) await db.update(triggers).set({ lastFiredAt: new Date() }).where(eq(triggers.id, payload.triggerId));
+      if (payload.triggerId) await db.update(triggers).set({ lastFiredAt: new Date() }).where(and(eq(triggers.id,payload.triggerId),eq(triggers.workspaceId,job.workspaceId),eq(triggers.teamId,team.id)));
       const finalStatus = await finalize(job, outcome);
       // Spec 35 — the report is a projection: ONE post into the mention's thread, spoken on the
       // terminal outcome only (a RETRYING attempt says nothing; its successor will). A failed
       // delivery is logged, never silently swallowed, and the brief's own record stands either way.
-      if (payload.slack && finalStatus !== "RETRYING") {
+      if (payload.slack && finalStatus && finalStatus !== "RETRYING") {
         try {
-          const [connection] = await db.select().from(channelConnections).where(eq(channelConnections.id, payload.slack.connectionId)).limit(1);
+          const connection = await activeSlackConnection(db, job.workspaceId, team.id, payload.slack.connectionId);
           if (connection) {
             const sealed = JSON.parse(decryptSecret(connection.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as { botToken?: string };
             if (sealed.botToken) {
@@ -288,11 +314,9 @@ async function execute(job: JobRow) {
     } else if (job.kind === "channel_retry") {
       // Spec 49 — the durable second chance for a failed delivery. The job's own retry/backoff
       // policy is the schedule; three dead attempts land in the ledger and the digest.
-      const payload = job.payload as { channelId?: string; event?: { kind: string; title: string; status: string; summary: string }; botTokenLabel?: string | null };
-      const [channel] = payload.channelId ? await db.select().from(channels).where(eq(channels.id, payload.channelId)).limit(1) : [];
-      if (!channel || !channel.enabled) { await finalize(job, { status: "COMPLETED" }); return; }
-      const event = payload.event ? { ...payload.event, kind: payload.event.kind as "run" | "approval" | "test" | "digest" } : null;
-      if (!event) { await finalize(job, null, new Error("The retry job carries no event.")); return; }
+      const channel = await queuedChannel(db, job.workspaceId, job.subjectId, job.payload?.channelId);
+      const event = channel ? await queuedDeliveryEvent(db, job.workspaceId, job.payload?.event) : null;
+      if (!channel || !event) { await refuseSubject(job); return; }
       const botToken = channel.kind === "telegram" && channel.credentialLabel ? await vaultAuthorizationSafe(job.workspaceId, channel.credentialLabel) : undefined;
       let smtpConfig;
       if (channel.kind === "email" && channel.credentialLabel) {
@@ -301,6 +325,8 @@ async function execute(job: JobRow) {
           smtpConfig = credRow ? JSON.parse(decryptSecret(credRow.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as import("@/lib/smtp.ts").SmtpConfig : undefined;
         } catch { smtpConfig = undefined; }
       }
+      if (!await currentAttempt(job)) return;
+      dispatchPossible = true;
       const out = await deliverToChannel(channel, event, { botToken, smtpConfig });
       await recordDelivery(job.workspaceId, channel, event, out);
       await finalize(job, out.ok ? { status: "COMPLETED" } : null, out.ok ? undefined : new Error(out.detail.slice(0, 200)));
@@ -308,14 +334,10 @@ async function execute(job: JobRow) {
       // Spec 44 — the proactive digest: model-free by construction, so it ships with or without a
       // model key. Facts come from stored rows; delivery goes through the same channel contract as
       // run reports; a workspace with no channel yet records an honest skip.
-      const payload = job.payload as { digestId?: string };
-      const digestRef = payload.digestId ?? job.subjectId;
-      if (!digestRef) throw new Error("The job names no digest.");
-      const [digest] = await db.select().from(digests).where(eq(digests.id, digestRef)).limit(1);
-      if (!digest || !digest.enabled) {
-        await finalize(job, { status: "COMPLETED" });
-        return;
-      }
+      const digest = await queuedDigest(db, job.workspaceId, job.subjectId, job.payload?.digestId);
+      if (!digest) { await refuseSubject(job); return; }
+      const channel = digest.channelId ? await queuedChannel(db, job.workspaceId, digest.channelId, null) : null;
+      if (digest.channelId && !channel) { await refuseSubject(job); return; }
       const [ws] = await db.select().from(workspacesTable).where(eq(workspacesTable.id, job.workspaceId)).limit(1);
       const openAttention = await db.select().from(attentionItems)
         .where(and(eq(attentionItems.workspaceId, job.workspaceId), eq(attentionItems.status, "open")))
@@ -349,15 +371,14 @@ async function execute(job: JobRow) {
         sinceLabel: digest.lastSentAt ? digest.lastSentAt.toISOString().slice(0, 10) : null,
       };
       const text = renderDigest(ws?.name ?? "workspace", facts, new Date());
-      if (!digest.channelId) {
-        await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "digest.skipped", detail: "No channel chosen for the digest — set one in Automations › Goals." });
-        await finalize(job, { status: "COMPLETED" });
-        return;
-      }
-      const [channel] = await db.select().from(channels).where(and(eq(channels.id, digest.channelId), eq(channels.workspaceId, job.workspaceId))).limit(1);
-      if (!channel || !channel.enabled) {
-        await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "digest.skipped", detail: "The digest's channel is gone or disabled." });
-        await finalize(job, { status: "COMPLETED" });
+      if (!channel) {
+        // Record a deliberate non-delivery only for the attempt that actually finished.
+        await db.transaction(async tx => {
+          const [done] = await tx.update(jobs).set({ status: "SUCCEEDED", lastError: null, leaseUntil: null, updatedAt: new Date() })
+            .where(ownedAttempt(job)).returning({ id: jobs.id });
+          if (done) await tx.insert(events).values({ workspaceId: job.workspaceId, agentId: null,
+            type: "digest.skipped", detail: "No channel chosen for the digest — set one in Automations › Goals." });
+        });
         return;
       }
       const event = { kind: "digest" as const, title: "Morning digest", status: "SENT", summary: text };
@@ -371,26 +392,24 @@ async function execute(job: JobRow) {
         } catch { smtpConfig = undefined; }
       }
       const botToken = channel.kind === "telegram" && channel.credentialLabel ? await vaultAuthorizationSafe(job.workspaceId, channel.credentialLabel) : undefined;
+      if (!await currentAttempt(job)) return;
+      dispatchPossible = true;
       const out = await deliverToChannel(channel, event, { botToken, smtpConfig });
       await recordDelivery(job.workspaceId, channel, event, out);
-      await db.update(digests).set({ lastSentAt: new Date() }).where(eq(digests.id, digest.id));
+      await db.update(digests).set({ lastSentAt: new Date() }).where(and(eq(digests.id, digest.id),eq(digests.workspaceId,job.workspaceId)));
       await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "digest.sent", detail: out.ok ? `delivered to ${channel.name}` : `delivery to ${channel.name} failed: ${out.detail.slice(0, 100)}` });
       await finalize(job, out.ok ? { status: "COMPLETED" } : null, out.ok ? undefined : new Error(`digest delivery failed: ${out.detail.slice(0, 120)}`));
     } else if (job.kind === "watch_check") {
       // Spec 36b: one observation through the fetch policy. The watch row carries the outcome —
       // hash, evidence, failure ladder — so the attention item, when one fires, always has evidence.
-      const payload = job.payload as { watchId?: string };
-      const watchRef = payload.watchId ?? job.subjectId;
-      if (!watchRef) throw new Error("The job names no watch.");
-      const [watch] = await db.select().from(watches).where(eq(watches.id, watchRef)).limit(1);
-      if (!watch || !watch.enabled) {
-        await finalize(job, { status: "COMPLETED" });
-        return;
-      }
+      const watch = await queuedWatch(db, job.workspaceId, job.subjectId, job.payload?.watchId);
+      if (!watch) { await refuseSubject(job); return; }
       try {
         // The allow-list decision is the workspace's own policy; the fetch itself runs through the
         // same hardened web_fetch the tools use (https only, resolved-IP checks, capped body).
         assertFetchableUrl(watch.url, parseAllowlist(process.env.TOOL_ALLOWED_HOSTS));
+        if (!await currentAttempt(job)) return;
+        dispatchPossible = true;
         const fetched = await webFetch(watch.url);
         if (!fetched.ok) throw new Error(fetched.error);
         const observation = truncateOutput(fetched.output, 4000);
@@ -402,7 +421,7 @@ async function execute(job: JobRow) {
           // nextCheckAt was already advanced by the tick's claim; a successful check does not move it.
           failStreak: 0,
           lastError: null,
-        }).where(eq(watches.id, watch.id));
+        }).where(and(eq(watches.id, watch.id),eq(watches.workspaceId,job.workspaceId)));
         if (verdict.met) {
           const dedupeKey = watchDedupeKey(watch.id, watch.condition, verdict.hash);
           const [existing] = await db.select({ status: attentionItems.status }).from(attentionItems).where(and(eq(attentionItems.workspaceId, job.workspaceId), eq(attentionItems.kind, "watch_change"), eq(attentionItems.dedupeKey, dedupeKey))).limit(1);
@@ -432,7 +451,7 @@ async function execute(job: JobRow) {
           failStreak: failure.streak,
           nextCheckAt: failure.pause ? null : new Date(Date.now() + backoffMs(failure.streak)),
           enabled: !failure.pause,
-        }).where(eq(watches.id, watch.id));
+        }).where(and(eq(watches.id, watch.id),eq(watches.workspaceId,job.workspaceId)));
         if (failure.message === "first") {
           await db.insert(attentionItems).values({
             workspaceId: job.workspaceId, kind: "system", severity: "attention",
@@ -459,7 +478,15 @@ async function execute(job: JobRow) {
       await finalize(job, null, new Error(`Unknown job kind: ${job.kind}`));
     }
   } catch (error) {
-    await finalize(job, null, error);
+    if (!dispatchPossible) await finalize(job, null, error);
+    else {
+      // A lost response or a late ledger write is not proof the operation never ran.
+      // Leave a bounded uncertainty outcome (or the original RUNNING claim), never a new attempt.
+      try {
+        await db.update(jobs).set({status:"FAILED",lastError:"Work may have been attempted; inspect before retrying.",
+          leaseUntil:null,updatedAt:new Date()}).where(ownedAttempt(job));
+      } catch { console.error("The queued work outcome is unconfirmed; inspect the original attempt."); }
+    }
   } finally {
     clearInterval(renewTimer);
   }

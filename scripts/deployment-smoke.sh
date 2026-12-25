@@ -676,6 +676,18 @@ fixture_worker=""
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "suite fixture left a long-running writer"
 echo "PASS queued suite completion is atomic; late audit and job update refusals roll back aggregate, expired attempts not replayed, unavailable suites fail; no provider usage"
 
+# Verify admitted queue subjects in a separate, synthetic recovery clone.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_queue_subject_fixture
+"${restore[@]}" run --rm --no-deps --pull never -T \
+  -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_queue_subject_fixture" \
+  -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  -e "AROVA_SMOKE_PROJECT=$restore_project" -e SCHEDULER_WORKER=off \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/fixtures/queue-subject-smoke.ts
+[[ "$(restoresql -Atqc 'SELECT count(*) FROM public.jobs')" == 0 ]] ||
+  fail "queue subject fixture modified the original recovery queue"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "queue subject fixture left a long-running writer"
+
 # Exercise real schedule claims with the transaction-bound enqueue API. Synthetic heartbeat
 # selects the durable-queue routine branch; no actual consumer, provider, or delivery is running.
 "${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_scheduler_queue_fixture
