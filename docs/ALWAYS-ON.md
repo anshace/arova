@@ -18,16 +18,21 @@ stopped. Now `src/instrumentation.ts` starts a worker on server boot that claims
 `/api/cron` lets an outside clock do it. Both use the same atomic claim, so running them together never
 double-fires a routine. If the server was off when a routine fell due, it fires once on the next tick.
 
+The two clocks schedule work; a separate **durable queue worker** (`npm run worker`) executes queued
+jobs. Routines have an inline fallback when the queue worker is not live, but watches, digests,
+and scheduled evaluation suites rely on the queue worker. A running web server alone is not proof
+that these jobs are being processed.
+
 ## Option A — host the server somewhere that stays up (recommended)
 
 Any always-on machine works: a VPS, Railway, Fly.io, a home server. No cron needed.
 
-**Docker Compose** (app + Postgres, restarts after crashes and reboots)
+**Docker Compose** (web app, opt-in durable queue worker and Postgres, restart after crashes and reboots)
 
 ```bash
 # From the root of your Arova checkout, on a NEW installation:
 cp .env.example .env        # set a unique URI-safe POSTGRES_PASSWORD and your application configuration
-docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+docker compose --env-file .env -f deploy/docker-compose.yml --profile worker up -d --build
 ```
 
 **Fresh database vs. upgrade.** On an empty Compose database volume, Postgres applies the numbered
@@ -36,6 +41,15 @@ even if an older environment still sets `DRIZZLE_PUSH`. An existing volume is le
 The database startup check verifies that an early and a late baseline table are accessible; it
 is not a full schema-drift detector. A standalone app container needs a separately provisioned database.
 Compose fixes the app's internal port at 3000; a standalone container can set `PORT` and publish the matching port.
+The web process retains the scheduled clock; the `worker` service runs the queue consumer and publishes
+no ports. It is gated behind the `worker` profile: with no profile enabled, `docker compose up` starts
+only `db` and `app`, so older deployments do not activate a queue consumer unexpectedly. Both wait
+for the database's startup healthcheck, including the queue and heartbeat tables.
+The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
+in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
+SIGTERM. Jobs still marked `RUNNING` after the lease expiry need inspection: do not blindly replay
+because an external action may already have happened. A clean shutdown or fresh heartbeat also does
+not prove that every queued job succeeded.
 
 Before upgrading an existing installation:
 
@@ -48,9 +62,43 @@ Before upgrading an existing installation:
    Compare its actual schema with the target release. Apply only the reviewed, **unapplied** SQL on
    that clone first; the baseline files are not idempotent. `npm run db:check` checks table ownership,
    not migration version or column compatibility. If the starting version is unknown, stop and reconcile it.
-3. Apply the verified migration plan during the maintenance window. Keep the backup and previous image
+3. Apply the verified migration plan during the maintenance window. Before starting a queue worker for
+   the first time on an existing volume, review pending work while scheduled work and writes remain
+   paused. For example, use this read-only query (no payloads or credentials are selected):
+
+   ```sql
+   SELECT workspace_id, status, count(*) FROM public.jobs
+   WHERE status IN ('QUEUED', 'RETRYING', 'RUNNING')
+   GROUP BY workspace_id, status ORDER BY workspace_id, status;
+   ```
+
+   Resolve or keep paused any workspaces whose old jobs should not execute. Review event/usage retention
+   settings too: the worker applies configured retention policies. Do not start a worker simply to test
+   it with queued real-provider work. Keep the backup and previous image
    until the new release passes checks. If rollback requires an old schema, restore to a **separate**
    volume and verify it before switching over; don't drop or overwrite the live volume.
+
+After checking the existing queue and completing the upgrade, resume the stack:
+
+```bash
+# Start the full stack only when it is safe to execute any pending work.
+docker compose --env-file .env -f deploy/docker-compose.yml --profile worker up -d --build
+docker compose --env-file .env -f deploy/docker-compose.yml --profile worker ps
+docker compose --env-file .env -f deploy/docker-compose.yml --profile worker logs --tail=50 worker
+```
+
+If you need only the database and web app first, omit the `worker` profile and use `up -d --build db app`.
+On a stack which already has a running worker, merely omitting the profile does not stop that container.
+During maintenance, stop the web and queue processes explicitly:
+
+```bash
+docker compose --env-file .env -f deploy/docker-compose.yml --profile worker stop app worker
+```
+
+Keep the queue worker stopped until the queue is ready, and don't start a second out-of-band worker
+accidentally. Stop/restart the web app and queue worker together for upgrades rather than letting either
+run against an incompatible schema. Without the worker enabled, queued watches, digests and evaluation
+suites wait for a consumer.
 
 If first-time bootstrap fails, check the database logs. Postgres doesn't rerun initialization scripts
 on a nonempty data directory, even after a failure. Fix the SQL or configuration and test with a
@@ -64,7 +112,10 @@ npm i -g pm2 && pm2 start npm --name arova -- start
 pm2 save && pm2 startup     # run the command it prints so it survives reboots
 ```
 
-**systemd**: see `deploy/arova.service`.
+To run queue-dependent features outside Compose, supervise an additional `npm run worker` process
+with the same environment and database (for PM2, `pm2 start npm --name arova-queue -- run worker`).
+
+**systemd**: see `deploy/arova.service` for the web process; supervise the durable worker separately.
 
 Check the logs for `[arova] scheduler worker started — checking for due routines every 30s`.
 
