@@ -3,7 +3,7 @@
  * task once the ceiling is reached, so the ceiling is a real cost bound, not a post-hoc label.
  */
 
-export type SuiteStatus = "COMPLETE" | "STOPPED_AT_CEILING" | "SKIPPED";
+export type SuiteStatus = "COMPLETE" | "STOPPED_AT_CEILING" | "STOPPED_EARLY" | "SKIPPED";
 export type TaskOutcome = { status: "PASS" | "FAIL" | "SKIPPED" | "ERROR"; called: boolean; halt?: boolean };
 export type SuiteCounts = { passed: number; failed: number; skipped: number; errored: number; modelCalls: number };
 
@@ -32,10 +32,20 @@ export async function runSuiteTasks<T>(tasks: readonly T[], callCeiling: number,
     const outcome = await runOne(task);
     ran++;
     addOutcome(counts, outcome);
-    // A budget stop is a ceiling by another name; nothing after it is started.
-    if (outcome.halt) return { counts, status: "STOPPED_AT_CEILING", ran };
+    // An explicit task halt (budget, cancellation, uncertainty, etc.) is not evidence that
+    // the configured call ceiling was reached. Nothing after it is started.
+    if (outcome.halt) return { counts, status: "STOPPED_EARLY", ran };
   }
   return { counts, status: "COMPLETE", ran };
+}
+
+/** A stored ceiling status has mixed historical semantics; only a fresh result proves the new rule. */
+export function suiteStopEvidence(status: string, source: "recorded" | "current" = "recorded"): { label: string; detail: string } | null {
+  if (status === "STOPPED_EARLY") return { label: "stopped early", detail: "stopped early (an attempt halted further work)" };
+  if (status !== "STOPPED_AT_CEILING") return null;
+  return source === "current"
+    ? { label: "stopped at the call ceiling", detail: "stopped before the next task at the call ceiling" }
+    : { label: "recorded ceiling stop", detail: "recorded ceiling stop (older runs may have used this status for other halts)" };
 }
 
 /** A scored task necessarily spends one call. This is only a necessary coverage prerequisite. */

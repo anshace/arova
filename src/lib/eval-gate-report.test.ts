@@ -69,3 +69,18 @@ test("no selected suites and usage/runtime failures have truthful exit and evide
   assert.equal(interrupted.outcome, "runtime-error");
   assert.equal(evalGateReport({ outcome: "completed", policy: relaxed, selectedSuites: 2, suites: [row] }).exitCode, 1);
 });
+
+test("the version-one report carries STOPPED_EARLY without changing strict gate or counts", () => {
+  for (const policy of [relaxed, strict]) {
+    const row = suite(counts({ passed: 1, errored: 1, modelCalls: 1 }), "STOPPED_EARLY", 3, 3, policy);
+    const report = evalGateReport({ outcome: "completed", policy, selectedSuites: 1, suites: [row] });
+    assert.equal(report.version, 1);
+    assert.equal(row.status, "STOPPED_EARLY");
+    assert.equal(row.unstartedTasks, 1);
+    assert.equal(row.counts.modelCalls, 1);
+    assert.equal(row.verdict, policy.requireComplete ? "FAIL" : "PARTIAL");
+    assert.equal(report.exitCode, policy.requireComplete ? 1 : 0);
+    assert.equal(report.allSuitesFullyScored, false);
+    assert.equal(report.allSuitesPassed, false);
+  }
+});

@@ -1,5 +1,6 @@
 /** Truthful quality signals from the worker's bounded, newest-first suite history sample. */
 import { evalGateThreshold } from "./eval-gate-config.ts";
+import { suiteStopEvidence } from "./suite.ts";
 import { readSuiteCoverage, readSuiteGate, type RecordedSuiteCoverage, type RecordedSuiteGate, type SuiteHistoryReadable } from "./suite-history.ts";
 
 export const EVAL_DIGEST_HISTORY_LIMIT = 60;
@@ -13,7 +14,7 @@ export type EvalDigestGap = {
   previous: number | null;
   skipped: number;
   errored: number;
-  stoppedAtCeiling: boolean;
+  stopDetail: string | null;
   coverage?: RecordedSuiteCoverage;
   recordedGate?: RecordedSuiteGate;
 };
@@ -59,7 +60,7 @@ export function collectEvalDigestEvidence(newestFirst: readonly HistoryRow[], su
     // A drop can still be measured even when the current configured threshold is invalid.
     const drifted = passRate !== null && ((gate !== null && passRate < gate) || (previous !== null && passRate < previous));
     if (hasGap) {
-      gaps.push({ suite, scored, passRate, previous, skipped: latest.skipped, errored: latest.errored, stoppedAtCeiling: latest.status === "STOPPED_AT_CEILING", ...(coverage ? { coverage } : {}), ...(recordedGate ? { recordedGate } : {}) });
+      gaps.push({ suite, scored, passRate, previous, skipped: latest.skipped, errored: latest.errored, stopDetail: suiteStopEvidence(latest.status)?.detail ?? null, ...(coverage ? { coverage } : {}), ...(recordedGate ? { recordedGate } : {}) });
     }
     if (drifted && passRate !== null) {
       drift.push({ suite, scored, passRate, previous, ...(!hasGap && recordedGate ? { recordedGate } : {}) });

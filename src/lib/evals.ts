@@ -1,4 +1,5 @@
 import { readSuiteCoverage, readSuiteGate, type SuiteHistoryReadable } from "./suite-history.ts";
+import { suiteStopEvidence } from "./suite.ts";
 
 /**
  * A deliberately small eval: one prompt, one answer, one expected fragment.
@@ -78,11 +79,14 @@ export function describeHistoricalEvalRun(run: SuiteHistoryReadable) {
   const gate = readSuiteGate(run, coverage);
   const knownIncomplete = coverage ? !coverage.complete : run.status !== "COMPLETE" || run.skipped > 0 || run.errored > 0;
   const evidence = !scored ? "unscored" : coverage?.complete ? "complete" : knownIncomplete ? "incomplete" : "scored-only";
-  const baseLabel = !scored ? "unscored" : `${run.passed}/${scored} passed${knownIncomplete ? " · incomplete" : ""}`;
+  const stop = suiteStopEvidence(run.status);
+  const scoreLabel = !scored ? "unscored" : `${run.passed}/${scored} passed${knownIncomplete ? " · incomplete" : ""}`;
+  const baseLabel = stop ? `${scoreLabel} · ${stop.label}` : scoreLabel;
   const label = gate ? `${baseLabel} · gate ${gate.verdict}` : coverage?.complete ? `${baseLabel} · all scored` : baseLabel;
-  const detail = coverage
+  const coverageDetail = coverage
     ? `${scored}/${coverage.expected} intended tasks scored · ${run.skipped} skipped · ${run.errored} errored · ${coverage.missing} missing · ${coverage.unstarted} unstarted · ${coverage.complete ? "full scored coverage" : "incomplete coverage"} · ${gate ? `${gate.requireComplete ? "strict" : "default"} CI gate ≥ ${Math.round(gate.threshold * 100)}%: ${gate.verdict} (threshold ${gate.threshold})` : "no stored CI gate verdict"}`
     : `${scored} scored · ${run.skipped} skipped · ${run.errored} errored · ${knownIncomplete ? "known incomplete" : "recorded attempts only"} · original task count and gate threshold not recorded`;
   const tone = gate?.verdict === "PASS" ? "ran" : gate?.verdict === "FAIL" ? "fault" : knownIncomplete ? "waiting" : "idle";
+  const detail = stop ? `${coverageDetail} · ${stop.detail}` : coverageDetail;
   return { scored, passRate, evidence, label, detail, tone, coverage, gate };
 }

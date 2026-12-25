@@ -20,9 +20,9 @@ const fixtureModules = {
   "@/db/schema": "export const agents={id:'agent'}; export const evalTasks={id:'task'}; export const evalSuites={id:'suite',name:'suiteName'}; export const suiteRuns={id:'history'};",
   "@/db": `
     const mode = process.env.EVAL_GATE_FIXTURE_MODE;
-    const expected = ['first', 'second'];
+    const expected = mode === 'halt-partial' ? ['first', 'second', 'third'] : ['first', 'second'];
     const tasks = mode === 'deleted' ? [{id:'first'}] : expected.map(id=>({id}));
-    const first = {id:'s',name:'Fixture suite',agentId:'a',workspaceId:'w',taskIds:expected,callCeiling:mode==='ceiling'?1:2};
+    const first = {id:'s',name:'Fixture suite',agentId:'a',workspaceId:'w',taskIds:expected,callCeiling:mode==='ceiling'?1:expected.length};
     const suites = mode === 'empty' ? [] : mode === 'runtime-error' ? [first,{...first,id:'second',name:'Second fixture suite',workspaceId:'w2'}] : [first];
     const rows = {suite:suites, agent:[{id:'a',provider:'fixture'}], task:tasks};
     export const db = {
@@ -53,6 +53,14 @@ const fixtureModules = {
     export async function executeEvalTask({task}) {
       const mode=process.env.EVAL_GATE_FIXTURE_MODE;
       if(mode==='skipped')throw new Error('Skipped fixture must never call a model');
+      if(mode==='halt-error') {
+        if(task.id!=='first')throw new Error('Unexpected dispatch after halt');
+        return {outcome:{status:'ERROR',called:false,halt:true}};
+      }
+      if(mode==='halt-partial'&&task.id!=='first') {
+        if(task.id!=='second')throw new Error('Unexpected dispatch after halt');
+        return {outcome:{status:'ERROR',called:false,halt:true}};
+      }
       const status=mode==='unscored'?'ERROR':mode==='partial'&&task.id==='second'?'ERROR':mode==='failed'&&task.id==='second'?'FAIL':'PASS';
       return {outcome:{status,called:true}};
     }
@@ -188,6 +196,7 @@ test("actual CLI JSON distinguishes permissive exit zero from strict complete ev
   const ceiling = run(["--json", "--require-complete"], "ceiling");
   assert.equal(ceiling.status, 1);
   const strict = jsonReport(ceiling);
+  assert.equal(strict.suites[0].status, "STOPPED_AT_CEILING");
   assert.equal(strict.suites[0].missingTasks, 0);
   assert.equal(strict.suites[0].unstartedTasks, 1);
   assert.equal(strict.suites[0].verdict, "FAIL");
@@ -243,4 +252,35 @@ test("actual CLI JSON runtime errors fail closed, preserving only acknowledged h
   assert.equal(noAckReport.selectedSuites, 1);
   assert.equal(noAckReport.recordedSuites, 0);
   assert.equal(noAckReport.allSuitesPassed, false);
+});
+
+test("actual CLI distinguishes explicit no-response halt from ceiling with unchanged strict/default policy", () => {
+  for (const requireComplete of [false, true]) {
+    const args = ["--json", ...(requireComplete ? ["--require-complete"] : [])];
+    const error = run(args, "halt-error");
+    assert.equal(error.status, 1);
+    assert.equal(error.stderr, "");
+    const noEvidence = jsonReport(error);
+    assert.equal(noEvidence.suites[0].status, "STOPPED_EARLY");
+    assert.deepEqual(noEvidence.suites[0].counts, { passed: 0, failed: 0, skipped: 0, errored: 1, modelCalls: 0 });
+    assert.equal(noEvidence.suites[0].unstartedTasks, 1);
+    assert.equal(noEvidence.suites[0].verdict, "FAIL");
+    assert.equal(noEvidence.allSuitesPassed, false);
+    const partial = run(args, "halt-partial");
+    assert.equal(partial.status, requireComplete ? 1 : 0);
+    assert.equal(partial.stderr, "");
+    const report = jsonReport(partial);
+    assert.equal(report.suites[0].status, "STOPPED_EARLY");
+    assert.deepEqual(report.suites[0].counts, { passed: 1, failed: 0, skipped: 0, errored: 1, modelCalls: 1 });
+    assert.equal(report.suites[0].expectedTasks, 3);
+    assert.equal(report.suites[0].unstartedTasks, 1);
+    assert.equal(report.suites[0].verdict, requireComplete ? "FAIL" : "PARTIAL");
+    assert.equal(report.allSuitesPassed, false);
+  }
+  const human = run(["--require-complete"], "halt-partial");
+  assert.equal(human.status, 1);
+  assert.match(human.stdout, /fixture-history:STOPPED_EARLY:1,0,0,1,1/);
+  assert.match(human.stdout, /fixture-evidence:3,3,0\.9,true,FAIL/);
+  assert.match(human.stdout, /STOPPED_EARLY.*1 unstarted.*evidence partial → FAIL/);
+  assert.doesNotMatch(human.stdout, /STOPPED_AT_CEILING|→ PASS/);
 });

@@ -41,6 +41,7 @@ test("errors, skips, ceiling stops and missing task IDs cannot make a full pass"
     ["COMPLETE", counts({ passed: 1, errored: 1, modelCalls: 2 }), 2],
     ["COMPLETE", counts({ passed: 1, skipped: 1, modelCalls: 1 }), 2],
     ["STOPPED_AT_CEILING", counts({ passed: 1, modelCalls: 1 }), 2],
+    ["STOPPED_EARLY", counts({ passed: 1, errored: 1, modelCalls: 1 }), 2],
     ["COMPLETE", counts({ passed: 1, modelCalls: 1 }), 2],
   ];
   for (const [status, c, expected] of cases) {
@@ -69,7 +70,7 @@ test("explicit skips and empty suite selection preserve default exit but fail st
 
 test("error-only or ceiling-stopped suite still fails default and strict modes without a fabricated zero rate", () => {
   for (const strict of [false, true]) {
-    for (const status of ["COMPLETE", "STOPPED_AT_CEILING"] as const) {
+    for (const status of ["COMPLETE", "STOPPED_AT_CEILING", "STOPPED_EARLY"] as const) {
       const result = assess(status, counts({ errored: 1, modelCalls: 1 }), 2, strict);
       assert.equal(result.failed, true);
       assert.equal(result.passRate, null);
@@ -84,4 +85,13 @@ test("summary exposes complete, partial and no-evidence suite counts independent
   const skipped = assess("SKIPPED", counts({ skipped: 2 }), 2);
   assert.deepEqual(summariseEvalGate([complete, partial, skipped], false), { complete: 1, partial: 1, noEvidence: 1, failed: 0, exitCode: 0 });
   assert.deepEqual(summariseEvalGate([complete, assess("COMPLETE", counts({ passed: 1, modelCalls: 1 }), 2, true), assess("SKIPPED", counts({ skipped: 2 }), 2, true)], true), { complete: 1, partial: 1, noEvidence: 1, failed: 2, exitCode: 1 });
+});
+
+test("early halt retains the prior ceiling-stop gate semantics without inventing a scored pass", () => {
+  for (const strict of [false, true]) for (const c of [counts({ errored: 1 }), counts({ skipped: 1 }), counts({ passed: 1, errored: 1, modelCalls: 1 }), counts({ failed: 1, modelCalls: 1 })]) {
+    const early = assess("STOPPED_EARLY", c, 3, strict);
+    assert.deepEqual(early, assess("STOPPED_AT_CEILING", c, 3, strict));
+    assert.notEqual(early.verdict, "PASS");
+    if (strict || early.scored === 0) assert.equal(early.failed, true);
+  }
 });

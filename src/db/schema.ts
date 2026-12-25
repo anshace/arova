@@ -195,7 +195,7 @@ export const evalSuites = pgTable("eval_suites", {
   name: text("name").notNull(),
   taskIds: jsonb("task_ids").$type<string[]>().notNull().default([]),
   callCeiling: integer("call_ceiling").notNull().default(10),
-  /** READY before the first run; COMPLETE, STOPPED_AT_CEILING, or SKIPPED after it. */
+  /** READY before the first run; otherwise the suite runner's terminal status (stored as text). */
   status: text("status").notNull().default("READY"),
   passed: integer("passed").notNull().default(0),
   failed: integer("failed").notNull().default(0),

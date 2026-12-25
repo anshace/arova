@@ -8,11 +8,11 @@ const row = (values: Partial<Parameters<typeof collectEvalDigestEvidence>[0][num
 test("newest unscored run is not replaced by older perfect scored history", () => {
   const evidence = collectEvalDigestEvidence([row({ status: "SKIPPED", passed: 0, skipped: 2 }), row()], names, undefined);
   assert.equal(evidence.drift.length, 0);
-  assert.deepEqual(evidence.gaps, [{ suite: "Daily baseline", scored: 0, passRate: null, previous: 1, skipped: 2, errored: 0, stoppedAtCeiling: false }]);
+  assert.deepEqual(evidence.gaps, [{ suite: "Daily baseline", scored: 0, passRate: null, previous: 1, skipped: 2, errored: 0, stopDetail: null }]);
 });
 
 test("perfect scored subset still has explicit coverage gap for errors, skips or ceiling", () => {
-  for (const latest of [row({ errored: 1 }), row({ skipped: 1 }), row({ status: "STOPPED_AT_CEILING" })]) {
+  for (const latest of [row({ errored: 1 }), row({ skipped: 1 }), row({ status: "STOPPED_AT_CEILING" }), row({ status: "STOPPED_EARLY" })]) {
     const evidence = collectEvalDigestEvidence([latest], names, undefined);
     assert.equal(evidence.drift.length, 0);
     assert.equal(evidence.gaps.length, 1);
@@ -64,4 +64,12 @@ test("a persisted CI gate failure stays visible when the current threshold was l
   assert.equal(evidence.drift.length, 0);
   assert.equal(evidence.gaps.length, 0);
   assert.deepEqual(evidence.storedGateFailures, [{ suite: "Daily baseline", gate: { threshold: 0.9, requireComplete: true, verdict: "FAIL" } }]);
+});
+
+test("digest distinguishes an explicit early stop from historically ambiguous recorded ceiling stops", () => {
+  const early = collectEvalDigestEvidence([row({ status: "STOPPED_EARLY", passed: 0, errored: 1 })], names, undefined);
+  assert.match(early.gaps[0].stopDetail ?? "", /stopped early.*halted further work/);
+  assert.doesNotMatch(early.gaps[0].stopDetail ?? "", /ceiling/);
+  const old = collectEvalDigestEvidence([row({ status: "STOPPED_AT_CEILING", passed: 0, skipped: 1 })], names, undefined);
+  assert.match(old.gaps[0].stopDetail ?? "", /recorded ceiling stop.*older runs.*other halts/);
 });
