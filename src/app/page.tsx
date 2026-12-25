@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Bot, CalendarDays, Check, CircleHelp, Compass, Copy,
   Globe2, LayoutDashboard, Menu, Network, Pause, Play, Plus, RotateCcw, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Sun,
@@ -23,6 +23,7 @@ import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
+import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -248,6 +249,9 @@ export default function Workbench() {
   const [filter, setFilter] = useState("");
   const [rail, setRail] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
+  const compactPanel = useSyncExternalStore(subscribeCompactPanel, getCompactPanelSnapshot, serverCompactPanelSnapshot);
+  const panelVisible = sectionPanelVisible(compactPanel, panelOpen, rail);
+  const drawerVisible = compactPanel && rail;
   const [agentTab, setAgentTab] = useState<"all" | "active" | "paused">("all");
   const [orgTab, setOrgTab] = useState<"teams" | "bench">("teams");
   const [orgSel, setOrgSel] = useState<string | null>(null);
@@ -373,6 +377,51 @@ export default function Workbench() {
   const endRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const panelToggleRef = useRef<HTMLButtonElement>(null);
+  const panelCloseRef = useRef<HTMLButtonElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
+  const previouslyVisibleDrawer = useRef(false);
+  const modalOpen = !!(dialog || settingsFor || askDelete);
+  const drawerOpener = useRef<HTMLElement | null>(null);
+  const drawerReturnFocus = useRef(false);
+  const drawerInitialFocus = useRef(false);
+  const searchFocusPending = useRef(false);
+  const [searchFocusRequest, setSearchFocusRequest] = useState(0);
+  const openDrawer = useCallback((opener: HTMLElement | null, focusClose = false) => {
+    drawerOpener.current = opener;
+    drawerInitialFocus.current = focusClose;
+    drawerReturnFocus.current = false;
+    setActivity(false);
+    setRail(true);
+  }, []);
+  const closeDrawer = useCallback(() => {
+    drawerInitialFocus.current = false;
+    searchFocusPending.current = false;
+    drawerReturnFocus.current = true;
+    setRail(false);
+  }, []);
+  useEffect(() => {
+    const selectionClosedDrawer = previouslyVisibleDrawer.current && !rail;
+    previouslyVisibleDrawer.current = drawerVisible;
+    if (drawerVisible && drawerInitialFocus.current) {
+      drawerInitialFocus.current = false;
+      panelCloseRef.current?.focus({ preventScroll: true });
+    }
+    if (!rail && drawerReturnFocus.current) {
+      drawerReturnFocus.current = false;
+      const opener = drawerOpener.current;
+      if (opener?.isConnected && opener.tabIndex >= 0 && !opener.closest("[inert]") && !opener.closest("#section-panel")) opener.focus({ preventScroll: true });
+      else panelToggleRef.current?.focus({ preventScroll: true });
+    } else if (selectionClosedDrawer && !activity && !modalOpen) {
+      // Selecting a destination must not leave keyboard focus in a now-hidden drawer.
+      sheetRef.current?.focus({ preventScroll: true });
+    }
+  }, [activity, drawerVisible, modalOpen, rail]);
+  useEffect(() => {
+    if (!searchFocusPending.current || !panelVisible || pane !== null || !searchRef.current) return;
+    searchFocusPending.current = false;
+    searchRef.current.focus({ preventScroll: true });
+  }, [searchFocusRequest, panelVisible, pane]);
   const abortRef = useRef<AbortController | null>(null);
   const earlierRequest = useRef({ pending: false, generation: 0 });
   /** One key per routine while its request is in flight: a double-click is a retry, not a second run. */
@@ -446,15 +495,26 @@ export default function Workbench() {
     body.addEventListener("scroll", onScroll, { passive: true });
     return () => body.removeEventListener("scroll", onScroll);
   }, [data, pane, agentId]);
+  const hasBoard = !!data;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(String((e.target as HTMLElement | null)?.tagName));
-      if ((e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey)) { e.preventDefault(); setPane(null); setPanelOpen(true); setTimeout(() => searchRef.current?.focus(), 40); }
-      if (e.key === "Escape" && typing) (e.target as HTMLElement).blur();
+      if (!modalOpen && hasBoard && e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setPane(null);
+        if (compactPanel && !rail) openDrawer(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        if (!compactPanel) setPanelOpen(true);
+        searchFocusPending.current = true;
+        setSearchFocusRequest(n => n + 1);
+      } else if (!modalOpen && drawerVisible && e.key === "Escape") {
+        e.preventDefault();
+        closeDrawer();
+      } else if (e.key === "Escape" && typing) (e.target as HTMLElement).blur();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [closeDrawer, compactPanel, drawerVisible, hasBoard, modalOpen, openDrawer, rail]);
 
   /** A daily driver opens where you left off, not on an overview. A first visit still gets Overview. */
   useEffect(() => {
@@ -855,13 +915,16 @@ export default function Workbench() {
     { id: "tools", label: "Integrations", icon: Compass },
     { id: "settings", label: "Settings", icon: Settings2 },
   ];
-  /** Re-clicking the open section folds the panel away on wide screens; on phones the panel takes the full width until a choice is made. */
-  const goSection = (id: Pane | "agents") => {
-    const wide = window.innerWidth > 860;
-    if (wide && section === id) { setPanelOpen(o => !o); return; }
+  /** The active section toggles its actual panel without resetting an open team thread. */
+  const goSection = (id: Pane | "agents", opener: HTMLElement) => {
+    if (section === id) {
+      if (compactPanel) { if (rail) closeDrawer(); else openDrawer(opener); }
+      else setPanelOpen(o => !o);
+      return;
+    }
     setPane(id === "agents" ? null : id);
-    setPanelOpen(true);
-    setRail(true);
+    if (compactPanel) openDrawer(opener);
+    else { setPanelOpen(true); setRail(false); }
   };
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
@@ -916,11 +979,11 @@ export default function Workbench() {
     recordRows.sort((x, y) => y.time.localeCompare(x.time));
   }
 
-  return <div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${rail ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
+  return <div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${drawerVisible ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
     <nav className="iconrail" aria-label="Sections">
       <button className="rail-logo" title={`Arova · ${data.workspace.name}`} onClick={() => { setPane("overview"); setPanelOpen(true); setRail(false); }}><Sparkles size={18} strokeWidth={2.2} /></button>
       <div className="rail-items">
-        {railItems.map(item => <button key={item.id} className={`rail-btn ${section === item.id ? "on" : ""}`} style={{ ["--sec" as string]: sectionColor(item.id) }} title={item.label} aria-label={item.label} aria-current={section === item.id ? "page" : undefined} onClick={() => goSection(item.id)}>
+        {railItems.map(item => <button key={item.id} className={`rail-btn ${section === item.id ? "on" : ""}`} style={{ ["--sec" as string]: sectionColor(item.id) }} title={item.label} aria-label={item.label} aria-current={section === item.id ? "page" : undefined} onClick={e => goSection(item.id, e.currentTarget)}>
           <item.icon size={19} strokeWidth={1.8} />
           <span className="rail-label">{item.label.split(" ")[0]}</span>
           {item.badge ? <i className="rail-badge">{item.badge}</i> : null}
@@ -928,12 +991,15 @@ export default function Workbench() {
       </div>
       <div className="rail-foot">
         <button className={`rail-btn ${activity ? "on" : ""}`} title={activity ? "Hide the activity record" : "Show the activity record"} aria-label="Activity record" aria-pressed={activity} onClick={() => { setActivity(a => !a); setRail(false); }}><Activity size={18} strokeWidth={1.8} /></button>
-        <button className="rail-btn" title={panelOpen ? "Hide the section panel" : "Show the section panel"} aria-label="Toggle section panel" onClick={() => setPanelOpen(o => !o)}>{panelOpen ? <PanelLeftClose size={18} strokeWidth={1.8} /> : <PanelLeftOpen size={18} strokeWidth={1.8} />}</button>
-        <button className="rail-status" title={data.modelConfigured ? "A model is ready" : "No model key configured"} onClick={() => { setSettingsTab("models"); setPane("settings"); setPanelOpen(true); }}><span className={`pulse ${data.modelConfigured ? "on" : ""}`} /></button>
+        <button ref={panelToggleRef} className="rail-btn" title={panelVisible ? "Hide the section panel" : "Show the section panel"} aria-label="Toggle section panel" aria-controls="section-panel" aria-expanded={panelVisible} onClick={e => {
+          if (compactPanel) { if (rail) closeDrawer(); else openDrawer(e.currentTarget); }
+          else setPanelOpen(o => !o);
+        }}>{panelVisible ? <PanelLeftClose size={18} strokeWidth={1.8} /> : <PanelLeftOpen size={18} strokeWidth={1.8} />}</button>
+        <button className="rail-status" title={data.modelConfigured ? "A model is ready" : "No model key configured"} onClick={() => { setSettingsTab("models"); setPane("settings"); setPanelOpen(true); setRail(false); }}><span className={`pulse ${data.modelConfigured ? "on" : ""}`} /></button>
       </div>
     </nav>
 
-    <aside className={`sidepanel ${rail ? "open" : ""}`} aria-label={`${panelTitle} panel`}>
+    <aside id="section-panel" className={`sidepanel ${drawerVisible ? "open" : ""}`} aria-label={`${panelTitle} panel`} inert={!panelVisible || undefined}>
       <div className="sp-head">
         <div className="sp-title"><h2>{panelTitle}</h2></div>
         {(section === "agents" || section === "org" || section === "scheduler" || section === "research") && <button className="sp-icon" title={section === "agents" ? "New agent" : section === "org" ? "New team" : section === "research" ? "New project" : "New routine"} aria-label="Create new" onClick={() => {
@@ -942,7 +1008,7 @@ export default function Workbench() {
           else if (section === "research") setDialog("research");
           else { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }
         }}><Plus size={16} /></button>}
-        <button className="sp-icon sp-collapse" title="Collapse panel" aria-label="Collapse panel" onClick={() => { setPanelOpen(false); setRail(false); }}><PanelLeftClose size={15} /></button>
+        <button ref={panelCloseRef} className="sp-icon sp-collapse" title="Collapse panel" aria-label="Collapse panel" onClick={() => { if (compactPanel) closeDrawer(); else setPanelOpen(false); }}><PanelLeftClose size={15} /></button>
       </div>
 
       {section === "overview" && <div className="sp-scroll">
@@ -1084,9 +1150,11 @@ export default function Workbench() {
       </div>}
     </aside>
 
-    <main className="sheet">
+    {drawerVisible && <button type="button" className="mobile-panel-scrim" aria-label="Close section panel" onClick={closeDrawer} />}
+
+    <main ref={sheetRef} tabIndex={-1} className="sheet" inert={drawerVisible || undefined}>
       <header className="sheet-bar">
-        <button className="icon-btn only-mobile" onClick={() => setRail(true)} aria-label="Open the section menu"><Menu size={17} /></button>
+        <button className="icon-btn only-mobile" onClick={e => openDrawer(e.currentTarget, true)} aria-label="Open the section menu" aria-controls="section-panel" aria-expanded={drawerVisible}><Menu size={17} /></button>
         {pane === "channel" && channel ? <>
           <button className="icon-btn only-narrow" onClick={() => setPane(null)} aria-label="Back to the seat thread"><ArrowLeft size={16} /></button>
           <div className="ident" style={hueOf(briefLead?.id)}>
@@ -1128,9 +1196,15 @@ export default function Workbench() {
           <button className="ghost" onClick={() => setSettingsFor(agent.id)}><SlidersHorizontal size={15} />Agent</button>
           <button className="ghost" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent.id }); setDialog("routine"); }}><CalendarDays size={15} />Routine</button>
         </>}
+        {!pane && !agent && <div className="page-heading"><h1>Agents</h1></div>}
       </header>
 
       <div className="sheet-body" ref={bodyRef}>
+        {!pane && !agent && <div className="pane"><section className="blank" aria-labelledby="empty-bench-title">
+          <h2 id="empty-bench-title">Your first agent starts here</h2>
+          <p>Create an agent with a name and a role, then open its conversation to get started.</p>
+          <div className="blank-actions"><button className="primary" onClick={() => setDialog("agent")}><Plus size={15} />Create your first agent</button><button className="ghost" onClick={() => setPane("overview")}>Overview</button></div>
+        </section></div>}
         {pane === "overview" && <div className="overview-page">
           <div className="overview-content">
             {!data.agents.length && <section className="welcome" aria-labelledby="welcome-h">
@@ -2037,7 +2111,7 @@ export default function Workbench() {
     {activity && <div className="scrim-rail only-narrow" onClick={() => setActivity(false)} />}
 
     {dialog && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
-      {dialog === "agent" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createAgent", agentForm, `${agentForm.name || "Your agent"} is ready`); if (r) { setDialog(null); setAgentId(r.agentId); setPane(null); setAgentForm({ name: "", role: "", instructions: "", provider: "auto" }); } }}>
+      {dialog === "agent" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createAgent", agentForm, `${agentForm.name || "Your agent"} is ready`); if (r) { setDialog(null); openSeat(r.agentId); setAgentForm({ name: "", role: "", instructions: "", provider: "auto" }); } }}>
         <div className="dialog-top"><span className="mark"><Sparkles size={14} /></span><h2>New agent</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="field"><label htmlFor="an">Name</label><input id="an" required maxLength={40} placeholder="Nova" value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="ar">What do they do?</label><input id="ar" required maxLength={80} placeholder="Research analyst" value={agentForm.role} onChange={e => setAgentForm({ ...agentForm, role: e.target.value })} /></div>
