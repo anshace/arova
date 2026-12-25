@@ -96,6 +96,8 @@ test("actual Telegram ingress selects the exact credential and scoped chat/team;
 
     // Both channels carry the same Telegram chat, but only the second connection's verified
     // header may choose its workspace and team. No first-match assumption.
+    const tooLarge=request(secretB, " ".repeat(1024*1024+1));assert.equal((await POST(tooLarge)).status,413);
+    assert.equal(f.transactions,0);
     const second=await POST(request(secretB));
     assert.equal(second.status,202);assert.equal((await second.json()).queued,true);
     assert.deepEqual([f.inserted[0].workspace,f.inserted[0].team],[B,teamB]);

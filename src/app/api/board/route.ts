@@ -1,3 +1,4 @@
+import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
 import { after, NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { eq } from "drizzle-orm";
@@ -92,7 +93,10 @@ export async function POST(request: NextRequest) {
     if (!workspace) return NextResponse.json({ error: "Workspace not found" }, { status: 401 });
     // Spec 47 — a viewer reads the board and does nothing else; the refusal names the role.
     if (actor && actor.role === "viewer") return NextResponse.json({ error: "You are signed in as a viewer. Viewing is what this role can do — ask the owner for operator to act." }, { status: 403 });
-    const body = (await request.json()) as Record<string, unknown>;
+    // Board actions carry text, including 12-seat rosters, but never attachment bytes or full restores.
+    const admitted = await readTextWebhookBody(request, 2 * 1024 * 1024);
+    if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The board action exceeds 2 MiB." : "The board action body is invalid." }, { status: admitted.status });
+    const body = (await admitted.reader.json()) as Record<string, unknown>;
     const { response, result = {} } = await dispatchAction({ workspace, actor, body, request });
     if (response) return response;
     return NextResponse.json({ ok: true, ...result, board: await board(workspaceId, actor) });

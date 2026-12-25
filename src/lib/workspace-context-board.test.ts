@@ -48,6 +48,15 @@ test("actual board writes verify workspace context; authorized reads alone regis
     }
     assert.equal(f.queries,0);
     assert.equal(f.dispatches,0);
+    let cancelled = false, reads = 0;
+    const chunk = new Uint8Array(512 * 1024);
+    const oversized = new NextRequest("http://localhost/api/board", { method: "POST", headers: { [WORKSPACE_CONTEXT_HEADER]: A }, duplex: "half", body: new ReadableStream({
+      pull(c) { if (++reads > 8) c.close(); else c.enqueue(chunk); }, cancel() { cancelled = true; },
+    }) });
+    assert.equal((await POST(oversized)).status, 413);
+    assert.equal(cancelled, true);
+    assert.ok(reads < 8);
+    assert.equal(f.dispatches, 0);
     const response=await POST(request(A));
     assert.equal(response.status,200);
     assert.equal((await response.json()).board.workspace.id,A);

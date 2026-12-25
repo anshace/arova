@@ -122,6 +122,11 @@ test("workspace routes share auth, role, CSRF and ownership boundaries", async (
     fixture.cookie = B;
     fixture.actor = { workspaceId: A, role: "operator" };
     fixture.expectedWorkspace = A;
+    for (const method of ["POST", "DELETE"] as const) {
+      const tooLarge = new NextRequest("http://localhost/api/push/subscribe", { method, body: " ".repeat(16 * 1024 + 1), headers: { origin: "http://localhost", [WORKSPACE_CONTEXT_HEADER]: A } });
+      assert.equal((await push[method](tooLarge)).status, 413);
+    }
+    assert.equal(fixture.subscriptions.size, 0);
     const exp = await exports.GET(getExport());
     assert.equal(exp.status, 200);
     assert.equal((await exp.json()).workspace.id, A);
