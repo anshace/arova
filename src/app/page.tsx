@@ -19,6 +19,7 @@ import { ScheduleBuilder } from "./ScheduleBuilder";
 import { RoutinePreflight } from "./RoutinePreflight";
 import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
+import { teamBriefReadiness } from "@/lib/brief-readiness";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
@@ -814,6 +815,7 @@ export default function Workbench() {
     e.preventDefault();
     const content = draft.trim();
     if (!content || busy || turnRequest.current || !briefLead || !draftAddress) return;
+    if (!briefReadiness.ready) { setToast(briefReadiness.reason); return; }
     const address = draftAddress;
     const submitted = activeDraft;
     updateDraftAt(address, emptyComposerDraft);
@@ -862,7 +864,8 @@ export default function Workbench() {
     : providerName === "auto" ? data.profiles.find(p => p.configured) ?? null : data.profiles.find(p => p.name === providerName) ?? null);
   const answering = profileOf(agent?.provider);
   const consoleSpec = localToolSpecs.find(t => t.id === consoleTool) ?? localToolSpecs[0];
-  const leadAnswering = profileOf(briefLead?.provider);
+  const briefReadiness = teamBriefReadiness(briefLead, data?.profiles ?? []);
+  const leadAnswering = briefReadiness.profile;
 
   const pendingApprovals = data?.approvals.filter(a => a.status === "PENDING") ?? [];
   /** Only a message the gateway actually produced counts as a reply; a seeded greeting does not. */
@@ -1242,7 +1245,7 @@ export default function Workbench() {
           <div className="facts channel-facts">
             <span className="fact mono" title="posts stored for this organisation">{channelFeed.length} post{channelFeed.length === 1 ? "" : "s"}</span>
             <span className="fact" title={`The server allows ${data.limits.maxDelegations} hop(s) per reply and ${briefLead?.name ?? "the lead"} is allowed ${briefLead?.capabilities?.maxTurns ?? "its default"} turns, so a brief pulls in at most ${leadCeiling} teammate(s).`}>{leadCeiling === 0 ? "summons off" : <>≤{leadCeiling} summons<small>/brief</small></>}</span>
-            {leadAnswering && <span className="fact"><b>{leadAnswering.label}</b><s>{leadAnswering.model}</s></span>}
+            {briefLead && <span className="fact" title={briefReadiness.reason ?? "The selected lead's model is configured; connectivity is not tested here."}>{briefReadiness.ready ? <><b>{briefReadiness.profile.label}</b><s>{briefReadiness.profile.model}</s></> : <>brief unavailable</>}</span>}
           </div>
           <div className="push" />
           <button className="ghost only-narrow" onClick={() => setActivity(true)}><Activity size={15} />Activity</button>
@@ -1405,7 +1408,7 @@ export default function Workbench() {
           {!channelFeed.length && channelSeats.length > 0 && <div className="thread-empty">
             <span className="entry-face" style={hueOf(briefLead?.id)}><Network size={15} /></span>
             <h2>Nothing has been briefed here yet</h2>
-            <p>Say what you want done. {briefLead?.name ?? "The lead"} answers as the organisation: any teammate it pulls in posts its own answer in this channel, and the report names those posts.</p>
+            <p>{briefReadiness.ready ? <>Say what you want done. {briefLead?.name ?? "The lead"} answers as the organisation: any teammate it pulls in posts its own answer in this channel, and the report names those posts.</> : briefLead ? "Draft what you want done below; the lead must be ready before the brief can be sent." : briefReadiness.reason}</p>
           </div>}
           <div className="thread channel">
             {data.olderMessages && <button className="ghost load-earlier" type="button" disabled={earlierBusy} onClick={() => void loadEarlier()}><ArrowDown size={13} />{earlierBusy ? "Loading…" : "Load earlier history"}</button>}
@@ -2131,18 +2134,23 @@ export default function Workbench() {
       {pane === "channel" && channel && briefLead && <>
         {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Reporting below" : "Latest post"}</button>}
         <form className="composer" onSubmit={submitBrief} style={hueOf(briefLead.id)}>
+          {!briefReadiness.ready && <div className="composer-files">
+            <span className="composer-file-hint" id="brief-readiness-hint" role="status">{briefReadiness.reason} You can keep a draft here.</span>
+            <button className="ghost" type="button" onClick={() => setSettingsFor(briefLead.id)}>Lead settings</button>
+            {briefReadiness.kind !== "paused" && <button className="ghost" type="button" onClick={() => { setSettingsTab("models"); setPane("settings"); setRail(false); sheetRef.current?.focus({ preventScroll: true }); }}>Model providers</button>}
+          </div>}
           <div className="composer-box">
-            <textarea value={draft} rows={1} placeholder={briefLead.status === "ACTIVE" ? `Brief ${briefLead.name} for ${channel.name}` : `${briefLead.name} is paused`} disabled={briefLead.status !== "ACTIVE" || !data.modelConfigured}
-              aria-label={`Brief ${briefLead.name}`}
+            <textarea value={draft} rows={1} placeholder={briefReadiness.ready ? `Brief ${briefLead.name} for ${channel.name}` : `Draft a brief for ${channel.name}`}
+              aria-label={`Brief ${briefLead.name}`} aria-describedby={briefReadiness.ready ? undefined : "brief-readiness-hint"}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
             {activeTurn
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
-              : <button className="send" type="submit" disabled={!draft.trim() || busy || briefLead.status !== "ACTIVE"} aria-label="Brief the organisation"><ArrowRight size={17} /></button>}
+              : <button className="send" type="submit" disabled={!draft.trim() || busy || !briefReadiness.ready} aria-label="Brief the organisation"><ArrowRight size={17} /></button>}
           </div>
           <div className="composer-bar">
-            <span className="fact">{leadAnswering ? <><b>{leadAnswering.label}</b><s>{leadAnswering.model}</s></> : <>no model key · the brief will not run</>}</span>
-            <span className="composer-note"><Users size={12} />{leadCeiling === 0 ? `${briefLead.name} answers alone` : `up to ${leadCeiling} teammate posts land here`}</span>
+            <span className="fact">{briefReadiness.ready ? <><b>{briefReadiness.profile.label}</b><s>{briefReadiness.profile.model}</s></> : <>draft only · brief unavailable</>}</span>
+            {briefReadiness.ready && <span className="composer-note"><Users size={12} />{leadCeiling === 0 ? `${briefLead.name} answers alone` : `up to ${leadCeiling} teammate posts land here`}</span>}
             <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : activeTurn ? <>one turn · posts land as they finish</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
           </div>
         </form>
