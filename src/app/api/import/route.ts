@@ -5,6 +5,7 @@ import { agents, goals, memories, messages, routines, runs, runSteps, skillVersi
 import { readActor } from "@/lib/auth-sessions";
 import { cookieName } from "@/lib/board-core";
 import { audit } from "@/lib/audit";
+import { attachmentRestoreNote, portableMessages } from "@/lib/portable-attachments";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -14,10 +15,10 @@ export const maxDuration = 300;
  * that is not our own file (kind + version + the collections a full export carries) with the
  * reason named. Every row gets a fresh id with old→new remapped (managers, leads, teams, message
  * parents), so nothing collides and nothing is trusted from the file beyond plain data. Secrets
- * never travel in an export: channels, triggers, credentials and sessions are not imported, and
- * the doc says so at export time too.
+ * never travel in an export: channels, triggers, credentials and sessions are not imported.
+ * A v1 export (old or new) has no attachment bytes. Retain the omission as descriptive metadata
+ * only; do not install storage references belonging to a different workspace.
  */
-type Ref = { id: string; name: string; mime: string; size: number };
 
 export async function POST(request: NextRequest) {
   const actor = await readActor();
@@ -30,6 +31,7 @@ export async function POST(request: NextRequest) {
     if (!Array.isArray(body[key])) return NextResponse.json({ error: `That export is missing its "${key}" collection — refusing a partial file.` }, { status: 400 });
   }
 
+  const portable = portableMessages(body.messages as Record<string, unknown>[]);
   const [workspace] = await db.insert(workspaces).values({ name: `${String(body.workspace && (body.workspace as { name?: string }).name ? (body.workspace as { name?: string }).name! : "Imported workspace")} (restored)` }).returning();
   const map = new Map<string, string>();
   const fresh = (oldId: unknown): string | null => {
@@ -67,15 +69,14 @@ export async function POST(request: NextRequest) {
       creatorAgentId: typeof t.creatorAgentId === "string" && map.has(t.creatorAgentId) ? map.get(t.creatorAgentId)! : null,
     }).where((await import("drizzle-orm")).eq(teams.id, newTeamId));
   }
-  for (const m of (body.messages as Record<string, unknown>[])) {
-    const attachments = Array.isArray(m.attachments) ? (m.attachments as Ref[]).map(r => ({ ...r })) : [];
+  for (const m of portable.messages) {
     await db.insert(messages).values({
       id: fresh(m.id)!, workspaceId: workspace.id,
       agentId: typeof m.agentId === "string" ? map.get(m.agentId) ?? null : null,
       teamId: typeof m.teamId === "string" ? teamIdMap.get(m.teamId) ?? null : null,
       role: str(m.role, "user"), content: str(m.content), kind: str(m.kind, "message"),
-      metadata: (m.metadata ?? {}) as Record<string, unknown>,
-      ...(attachments.length ? { attachments } : {}),
+      metadata: m.metadata,
+      attachments: m.attachments,
       createdAt: date(m.createdAt) ?? new Date(),
     }).onConflictDoNothing();
   }
@@ -132,9 +133,13 @@ export async function POST(request: NextRequest) {
   for (const sv of (body.skillVersions as Record<string, unknown>[])) {
     await db.insert(skillVersions).values({ id: fresh(sv.id)!, skillId: typeof sv.skillId === "string" ? map.get(sv.skillId)! : crypto.randomUUID(), version: typeof sv.version === "number" ? sv.version : 1, instructions: str(sv.instructions), toolGrants: [], notes: "imported", createdAt: date(sv.createdAt) ?? new Date() }).onConflictDoNothing();
   }
-  await audit(workspace.id, null, "workspace.imported", `restored ${Array.isArray(body.messages) ? body.messages.length : 0} message(s) from a full export`);
+  const coverage = portable.attachmentCoverage;
+  await audit(workspace.id, null, "workspace.imported", `restored ${portable.messages.length} message(s) from a full export; ${coverage.omittedReferences} attachment reference(s) marked omitted across ${coverage.affectedMessages} message(s)`);
 
-  const response = NextResponse.json({ ok: true, workspaceId: workspace.id, note: "Imported as a new workspace. Secrets never travel in an export — channels, triggers, the vault and sessions were not imported." });
+  const response = NextResponse.json({
+    ok: true, workspaceId: workspace.id, attachmentCoverage: coverage,
+    note: `Imported as a new workspace. Channels, triggers, the vault and sessions were not imported. ${attachmentRestoreNote(coverage)}`,
+  });
   // The importer's session points at the new workspace, so the next load shows what was restored.
   const jar = await cookies();
   jar.set(cookieName, workspace.id, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", maxAge: 60 * 60 * 24 * 365, path: "/" });

@@ -17,7 +17,8 @@ import { formatSearchResults, searchWeb, type SearchProfile } from "./web-search
 export const READONLY_TOOL_IDS = ["calc", "now_in_timezone", "json_transform", "checksum", "web_fetch"] as const;
 export type ToolLoopEvent = { type: "tool"; name: string; status: "running" | "completed" | "failed"; detail?: string };
 export type ToolExecution = { ok: boolean; output: string; sources?: CitationSource[] };
-export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean };
+export type ToolLoopCompletionFailure = "budget" | "completion";
+export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean; completionFailure?: ToolLoopCompletionFailure };
 export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Spec 31c — executes a discovered MCP read tool (`mcp:<server>:<tool>`). The loop stays DB-free: the caller binds the vault, the policy decision and the audit row. */ mcpExecutor?: (name: string, args: Record<string, unknown>) => Promise<ToolExecution> };
 export type CompleteTurn = (messages: ModelMessage[], tools: ToolDefinition[]) => Promise<{ content: string; toolCalls: ToolCall[] }>;
 
@@ -36,6 +37,7 @@ export function toolLoopMetadata(result: ToolLoopResult, profile: { name: string
   stopped?: boolean;
   stepLimit?: boolean;
   repetitionLimit?: boolean;
+  completionFailure?: ToolLoopCompletionFailure;
   truncated?: boolean;
   consulted?: { name: string; question: string }[];
   memory?: ReturnType<typeof memoryProvenance>;
@@ -46,7 +48,7 @@ export function toolLoopMetadata(result: ToolLoopResult, profile: { name: string
     ...(result.used.length ? { toolsUsed: result.used } : {}),
     ...(result.sources.length ? { sources: result.sources } : {}),
     citations: result.citations,
-    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : { truncated: true }) } : {}),
+    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : result.completionFailure ? { completionFailure: result.completionFailure } : { truncated: true }) } : {}),
     ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}),
     ...(memory.count > 0 ? { memory: { count: memory.count, ids: memory.ids, chars: memory.chars, line: memory.line } } : {}),
   };
@@ -149,11 +151,20 @@ export async function executeToolCall(call: ToolCall, allowed: string[], deps: T
   return result.ok ? { ok: true, output: clamp(result.output ?? "", 4000) } : { ok: false, output: result.error ?? "The tool refused the input." };
 }
 
+/** Preserve the model's partial text while keeping a stop notice outside unclosed reasoning. */
+function partialWithNotice(content: string, notice: string): string {
+  let partial = content.trim();
+  if (partial.startsWith("<think>") && !/<\/think>/i.test(partial)) partial += "\n</think>";
+  return `${partial ? partial + "\n\n" : ""}${notice}`;
+}
+
 export async function runToolLoop(input: {
   messages: ModelMessage[];
   tools: ToolDefinition[];
   allowed: string[];
   complete: CompleteTurn;
+  /** The caller can distinguish a budget refusal from another completion failure. */
+  classifyCompletionFailure?: (error: unknown) => ToolLoopCompletionFailure;
   onEvent?: (event: ToolLoopEvent) => void;
   audit?: (detail: string) => void;
   deps?: ToolLoopDeps;
@@ -168,7 +179,7 @@ export async function runToolLoop(input: {
   const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? 4));
   let lastContent = "";
   // The report runs on the answer, not on reasoning: a number mentioned while thinking is not a claim.
-  const finish = (content: string, partial: boolean, stopped = false, stepLimit = false, repetitionLimit = false): ToolLoopResult => ({
+  const finish = (content: string, partial: boolean, stopped = false, stepLimit = false, repetitionLimit = false, completionFailure?: ToolLoopCompletionFailure): ToolLoopResult => ({
     content,
     used,
     sources: ledger.sources,
@@ -177,11 +188,26 @@ export async function runToolLoop(input: {
     stopped,
     stepLimit,
     repetitionLimit,
+    ...(completionFailure ? { completionFailure } : {}),
   });
 
   for (let step = 0; step < maxSteps; step++) {
     if (input.shouldStop?.()) return finish(lastContent, true, true);
-    const turn = await input.complete(messages, input.tools);
+    let turn: Awaited<ReturnType<CompleteTurn>>;
+    try {
+      turn = await input.complete(messages, input.tools);
+    } catch (error) {
+      if (input.shouldStop?.()) return finish(lastContent, true, true);
+      // The caller keeps its ordinary first-turn refusal and its exact error. Once a
+      // tool request has been processed, however, throwing away the ledger obscures
+      // work already done and can make a budget notice claim that no model ran.
+      if (!used.length) throw error;
+      const failure = input.classifyCompletionFailure?.(error) ?? "completion";
+      const notice = failure === "budget"
+        ? "The daily model budget was reached after earlier tool requests were processed. The answer is incomplete."
+        : "Could not complete the next model turn after earlier tool requests were processed. The answer is incomplete.";
+      return finish(partialWithNotice(lastContent, notice), true, false, false, false, failure);
+    }
     lastContent = turn.content;
     if (!turn.toolCalls.length) return finish(lastContent, false);
 
@@ -194,10 +220,7 @@ export async function runToolLoop(input: {
       const tries = attempts.get(key) ?? 0;
       if (tries >= MAX_IDENTICAL_TOOL_REQUESTS) {
         // A repeated batch is incomplete; no further calls or misleading execution events.
-        let partial = lastContent.trim();
-        // Preserve reasoning while ensuring the stop explanation is visible to the reader.
-        if (partial.startsWith("<think>") && !/<\/think>/i.test(partial)) partial += "\n</think>";
-        return finish(`${partial ? partial + "\n\n" : ""}Stopped before a third identical tool request. The two earlier requests were processed; this duplicate was not executed and the answer is incomplete. Try a different approach or refine the task.`, true, false, false, true);
+        return finish(partialWithNotice(lastContent, "Stopped before a third identical tool request. The two earlier requests were processed; this duplicate was not executed and the answer is incomplete. Try a different approach or refine the task."), true, false, false, true);
       }
       attempts.set(key, tries + 1);
       input.onEvent?.({ type: "tool", name: call.function.name, status: "running" });

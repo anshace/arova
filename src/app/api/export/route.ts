@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { agents, approvals, attentionItems, channels, delegations, events, externalEffects, goals, memories, messages, researchFindings, researchProjects, researchSources, routines, runs, runSteps, sandboxes, skillVersions, skills, teams, watches } from "@/db/schema";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { redactTarget } from "@/lib/channels";
+import { portableMessages } from "@/lib/portable-attachments";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,8 @@ const LIMIT = 5000;
  * Spec 51 — `?mode=full` adds the collections a restore needs (messages with bodies, routines,
  * watches, goals, attention items, skills and their versions, plus the workspace row). Secrets
  * still never travel: no channel targets or inbound tokens, no vault envelopes, no trigger tokens,
- * no sessions. Import is the inverse (`/api/import`, owner-only, always into a NEW workspace).
+ * no sessions. Attachment bytes belong to workspace storage and never travel in this JSON;
+ * preserve omission metadata without exporting usable references. Import creates a NEW workspace.
  */
 export async function GET(request: Request) {
   const mode = new URL(request.url).searchParams.get("mode");
@@ -50,13 +52,14 @@ export async function GET(request: Request) {
     ...(mode === "full" ? [db.select().from(skillVersions).where(sql`${skillVersions.skillId} in (select id from skills where workspace_id = ${workspaceId})`).limit(LIMIT)] : [[]]),
   ]);
 
+  const portable = mode === "full" ? portableMessages(messageRows as unknown as Record<string, unknown>[]) : null;
   const payload = {
     kind: "arova-export" as const,
     version: 1 as const,
     mode: mode === "full" ? ("full" as const) : ("audit" as const),
     exportedAt: new Date().toISOString(),
     note: mode === "full"
-      ? "Full export for restore. Secrets never travel: no channel targets or inbound tokens, no vault envelopes, no trigger tokens, no sessions. Import creates a NEW workspace."
+      ? "Full export for restore of supported records. Attachment bytes are not included; omitted attachment references are described, not linked. Stored connection credentials, vault envelopes, trigger tokens and sessions are excluded. Message text may contain private information. Import creates a NEW workspace."
       : "Audit export. Message bodies, channel target URLs and inbound tokens, model keys, session tokens and agent instructions are excluded.",
     workspace: { id: workspace.id, name: workspace.name, timezone: workspace.timezone },
     agents: agentRows.map(a => ({ id: a.id, name: a.name, role: a.role, status: a.status, teamId: a.teamId, managerId: a.managerId, provider: a.provider, createdAt: a.createdAt, deletedAt: a.deletedAt })),
@@ -76,8 +79,9 @@ export async function GET(request: Request) {
     },
     // The ledger is exported as evidence, but a stored command is typed input: the export keeps the
     // fact of the attempt and the key, not the text that was typed.
-    ...(mode === "full" ? {
-      messages: messageRows as unknown as Record<string, unknown>[],
+    ...(mode === "full" && portable ? {
+      messages: portable.messages,
+      attachmentCoverage: portable.attachmentCoverage,
       routines: (routineRows as unknown as Record<string, unknown>[]).map(rt => ({ id: rt.id, agentId: rt.agentId, name: rt.name, description: rt.description, schedule: rt.schedule, timezone: rt.timezone, enabled: rt.enabled, icon: rt.icon, createdAt: rt.createdAt })),
       goals: goalRows as unknown as Record<string, unknown>[],
       watches: (watchRows as unknown as Record<string, unknown>[]).map(w => ({ ...w, token: undefined })),
