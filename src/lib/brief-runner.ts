@@ -16,6 +16,7 @@ import { board } from "@/lib/board-payload";
 import { callsToday, channelTurns, chatMessages, maxDelegations, notifyChannels, peersOf, postToChannel, quotaReply, recallMemories, savedSkillsBlock, streamTimeoutMs, type ChatAgent, type Peer, type Reply } from "@/lib/board-core";
 import { consultPeer, integrateMessages, routeDecision } from "@/lib/chat-runner";
 import { receiveBriefReport } from "@/lib/brief-report";
+import { commitBriefReport, readBriefRunState, type BriefRunState } from "@/lib/brief-lifecycle";
 
 /** A summons answers the question it was asked and does not run a chain of its own. */
 const NO_SUB_CONSULT = Number.MAX_SAFE_INTEGER;
@@ -57,43 +58,83 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
   const step = (title: string, detail = "") => db.insert(runSteps).values({ workspaceId, runId: run.id, title, detail });
   // What the caller is told when it is not a browser: a trigger needs an outcome to answer with.
   const outcome = { runId: run.id, status: "RUNNING" as string, summary: "" };
-  const finishRunForBrief = async (status: string, summary: string) => {
+  const durable: { state: BriefRunState | null } = { state: null };
+  const missingRun = (): BriefRunState => ({ status: "UNKNOWN", summary: "The stored run is no longer available." });
+  const setOutcome = (status: string, summary: string, notify = false) => {
     outcome.status = status;
     outcome.summary = summary;
     liveRuns.delete(run.id);
-    // A stop that already landed owns the row; this pass may not relabel it.
+    if (notify) void notifyChannels(workspaceId, team.id, { kind: "run", title: "Brief · " + team.name, status, summary, agentName: lead.name, teamName: team.name, runId: run.id });
+  };
+  const finishRunForBrief = async (status: string, summary: string) => {
+    if (durable.state) { setOutcome(durable.state.status, durable.state.summary); return; }
+    // A stop or other terminal outcome that already landed owns the row, not this pass.
     if (await finishRun(drizzleRunStore, run.id, status, summary) === "already-finished") {
-      outcome.status = "CANCELLED";
-      outcome.summary = "Cancelled by a person while the brief was in flight.";
+      const current = await readBriefRunState(db, workspaceId, run.id);
+      durable.state = current && current.status !== "RUNNING" ? current : missingRun();
+      setOutcome(durable.state.status, durable.state.summary);
       return;
     }
-    void notifyChannels(workspaceId, team.id, { kind: "run", title: `Brief · ${team.name}`, status, summary, agentName: lead.name, teamName: team.name, runId: run.id });
+    setOutcome(status, summary, true);
   };
-  const post = async (reply: Reply, author: { id: string; name: string }) => {
+  const readerStopped = () => isClosed() || Boolean(signal?.aborted);
+  const stopped = () => readerStopped() || durable.state !== null;
+  // The board's Stop can land in another process. Recheck its durable RUNNING state at work
+  // boundaries, without pretending an already-dispatched model request was interrupted.
+  const checkStopped = async () => {
+    if (durable.state) return true;
+    let current: BriefRunState | null;
+    try { current = await readBriefRunState(db, workspaceId, run.id); }
+    catch { throw new Error("Could not verify the stored brief state."); }
+    if (!current || current.status !== "RUNNING") durable.state = current ?? missingRun();
+    return stopped();
+  };
+  const requireRunning = async () => { if (await checkStopped()) throw new Error("The brief is no longer running."); };
+  const stopMetadata = () => ({
+    incomplete: true,
+    ...(durable.state?.status === "CANCELLED" || (!durable.state && readerStopped()) ? { stopped: true } : {}),
+    ...(durable.state ? { runTerminalStatus: durable.state.status } : {}),
+  });
+  const postEvidence = async (reply: Reply, author: { id: string; name: string }) => {
     const row = await postToChannel(workspaceId, team.id, "assistant", { ...reply, metadata: { ...reply.metadata, briefId, runId: run.id } }, author);
     send({ type: "post", post: row });
     return row;
   };
+  const post = async (reply: Reply, author: { id: string; name: string }) => {
+    await requireRunning();
+    return postEvidence(reply, author);
+  };
   const leadSeat = { id: lead.id, name: lead.name };
-  // A reader who leaves is polled between steps and aborts any unary call already in flight.
-  const stopped = () => isClosed() || Boolean(signal?.aborted);
   const summons: { peer: Peer; question: string; answer: string }[] = [];
-  let routed = false;
-  /** The reader's stop: what already landed stays, nothing new starts, and the channel says why. */
+  let routed = false, reportRequested = false, stopRecorded = false;
+  /** Preserve known evidence and the actual terminal outcome without starting another request. */
   const stopBrief = async () => {
+    if (stopRecorded) return;
+    stopRecorded = true;
+    // The reader may have left before we observed a durable state. Never write a stop notice
+    // against an unknown run just to explain a disconnected browser.
+    if (!durable.state) {
+      try { await checkStopped(); }
+      catch { await finishRunForBrief("CANCELLED", "The reader stopped; durable state could not be read."); return; }
+    }
+    if (durable.state?.status === "UNKNOWN" || durable.state?.status === "COMPLETED") { setOutcome(durable.state.status, durable.state.summary); return; }
     const gathered = summons.map(s => s.peer.name);
-    const content = gathered.length
-      ? `The brief was stopped before the report was written. ${gathered.length} teammate post${gathered.length === 1 ? "" : "s"} above (${gathered.join(", ")}) are what was gathered; no further seat was asked.`
-      : routed
-        ? "The brief was stopped before any teammate answered. No report was written."
-        : "The brief was stopped before any seat was asked. No model call was made.";
-    await post({ content, kind: "channel_gap", metadata: { stopped: true, summons: gathered } }, leadSeat);
-    await step("Stopped by the reader", `${gathered.length} post(s) gathered`);
-    await audit(workspaceId, lead.id, "brief.stopped", "Stopped by the reader; work already posted stays.");
-    await finishRunForBrief("CANCELLED", "The reader stopped the brief.");
+    const reason = durable.state ? "The stored brief is no longer running (" + durable.state.status + ")." : "The reader stopped the brief.";
+    const observed = gathered.length
+      ? gathered.length + " teammate post(s) are recorded above (" + gathered.join(", ") + ")."
+      : "No teammate answer is recorded.";
+    const reportNote = reportRequested ? " A dispatched report request may have finished; no completed report was posted." : " No completed report was posted.";
+    try {
+      await postEvidence({ content: reason + " " + observed + reportNote + " No further model call will start from this pass.", kind: "channel_gap", metadata: { ...stopMetadata(), summons: gathered } }, leadSeat);
+      await step(durable.state ? "Stored brief stopped" : "Stopped by the reader", gathered.length + " post(s) gathered");
+      await audit(workspaceId, lead.id, "brief.stopped", reason + " Work already posted stays.");
+    } finally {
+      await finishRunForBrief("CANCELLED", reason);
+    }
   };
 
   try {
+    await requireRunning();
     const profile = resolveForAgent(lead.provider, loadProfiles());
     send({ type: "start", provider: profile.name, label: profile.label, model: profile.model, runId: run.id, teamId: team.id });
     await step("Brief received", `${lead.name} leads ${team.name}`);
@@ -136,15 +177,17 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
       await finishRunForBrief("WAITING_FOR_TOOL", "The daily model budget stopped the brief before the report was written.");
     };
 
-    if (stopped()) { await stopBrief(); return outcome; }
+    await requireRunning();
 
     for (let hop = 0; hop < ceiling && remaining.length; hop++) {
-      if (stopped()) { await stopBrief(); return outcome; }
+      await requireRunning();
       if (await overQuota(workspaceId, profile)) { await stopShort(remaining); return outcome; }
+      await requireRunning();
       // A failed teammate supplied no routing context. A later hop can still try an unasked seat.
       const question = briefConsultQuestion(asked, summons);
       routed = true;
-      let decision = await routeDecision(question, remaining, profile, workspaceId, { consult: true, handoff: false, approval: false, build: false }, signal);
+      let decision = await routeDecision(question, remaining, profile, workspaceId, { consult: true, handoff: false, approval: false, build: false }, signal, [], requireRunning);
+      await requireRunning();
       if (decision.action === "none" && hop === 0) {
         const named = mentionConsult(asked, remaining, lead.id);
         if (named) decision = { action: "consult", agent: named.agent, question: named.question };
@@ -154,67 +197,115 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
       const question2 = decision.question;
       const peerProfile = resolveForAgent(peer.provider, loadProfiles());
       if (await overQuota(workspaceId, peerProfile)) { await stopShort(remaining); return outcome; }
-      if (stopped()) { await stopBrief(); return outcome; }
+      await requireRunning();
+      await step(peer.name + " selected", question2.slice(0, 200));
+      await requireRunning();
       send({ type: "consult", from: lead.name, to: peer.name, role: peer.role, question: question2 });
-      await step(`${peer.name} asked`, question2.slice(0, 200));
+      if (stopped()) { await stopBrief(); return outcome; }
       let answer = "";
       try {
         // A summons answers the question it was asked: it does not run a chain of its own, so
         // one brief stays inside the calls it planned no matter how the peer is configured.
-        answer = await consultPeer(workspaceId, leadSeat, peer, question2, { depth: NO_SUB_CONSULT, visited: [lead.id, ...summons.map(s => s.peer.id), peer.id], send: () => {}, signal });
+        answer = await consultPeer(workspaceId, leadSeat, peer, question2, { depth: NO_SUB_CONSULT, visited: [lead.id, ...summons.map(s => s.peer.id), peer.id], send: () => {}, signal, beforeRequest: requireRunning });
       } catch {
         // A stop is not a gap in the org's answer, and it must not be stored as one.
-        if (stopped()) { await stopBrief(); return outcome; }
+        if (await checkStopped()) { await stopBrief(); return outcome; }
         await post({ content: ["Asked " + peer.name + ": " + question2, peer.name + " did not answer. Nothing from that seat is part of this report."].join(NL), kind: "channel_gap", metadata: { askedPeer: peer.name, failed: true } }, leadSeat);
         await step(peer.name + " did not answer", "No teammate response was received.");
         remaining = remaining.filter(p => p.id !== peer.id);
         continue;
       }
-      const row = await post({ content: answer, kind: "channel_post", metadata: { question: question2, askedBy: lead.name, provider: peerProfile.name, model: peerProfile.model } }, { id: peer.id, name: peer.name });
+      // If stop landed during the call, the observed answer is still evidence, not a new call.
+      const afterStop = await checkStopped();
+      if (durable.state?.status === "UNKNOWN" || durable.state?.status === "COMPLETED") { await stopBrief(); return outcome; }
+      const row = await postEvidence({ content: answer, kind: "channel_post", metadata: { question: question2, askedBy: lead.name, provider: peerProfile.name, model: peerProfile.model, ...(afterStop ? { ...stopMetadata(), observedAfterStop: true } : {}) } }, { id: peer.id, name: peer.name });
       await db.insert(delegations).values({ workspaceId, messageId: row.id, fromAgentId: lead.id, toAgentId: peer.id, question: question2, answer, model: peerProfile.model, inputTokens: estimateTokens(question2), outputTokens: estimateTokens(answer) });
       summons.push({ peer, question: question2, answer });
       remaining = remaining.filter(p => p.id !== peer.id);
+      if (afterStop || await checkStopped()) { await stopBrief(); return outcome; }
     }
 
+    await requireRunning();
     if (await overQuota(workspaceId, profile)) { await stopWithoutReport(); return outcome; }
     let messages: ModelMessage[] = chat;
     for (const s of summons) messages = integrateMessages(messages, s.peer, s.question, s.answer);
-    if (stopped()) { await stopBrief(); return outcome; }
-
+    await requireRunning();
+    const reportProvider = { provider: profile.name, model: profile.model };
+    const reportContext = { usedPeers: summons.map(s => s.peer.name), ...(memory.provenance.count ? { memory: memory.provenance } : {}) };
+    const retainStoppedReport = async (text: string) => {
+      if (!text.trim() || durable.state?.status === "UNKNOWN" || durable.state?.status === "COMPLETED") { await stopBrief(); return; }
+      try {
+        await postEvidence({ content: text.trim(), kind: "message", metadata: { ...reportProvider, ...reportContext, ...stopMetadata(), observedAfterStop: true } }, leadSeat);
+        await step("Report retained after stop", "Observed report text was stored as partial, not a completed synthesis.");
+      } finally {
+        await finishRunForBrief("CANCELLED", "The brief stopped while the report was in flight; observed text was retained as partial.");
+      }
+    };
     const received = await receiveBriefReport({
-      request: () => requestCompletion({ profile, messages, maxTokens: tokenBudgetFor(caps), stream: true, timeoutMs: streamTimeoutMs(), signal }),
+      request: async () => {
+        await requireRunning();
+        reportRequested = true;
+        return requestCompletion({ profile, messages, maxTokens: tokenBudgetFor(caps), stream: true, timeoutMs: streamTimeoutMs(), signal });
+      },
       onText: text => send({ type: "delta", text }),
       stopped,
       inputTokens: estimateTokens(messages.map(m => m.content).join("")),
-      metadata: { provider: profile.name, model: profile.model },
-      partialContext: { usedPeers: summons.map(s => s.peer.name), ...(memory.provenance.count ? { memory: memory.provenance } : {}) },
+      metadata: reportProvider,
+      partialContext: reportContext,
       recordUsage: (input, output, exact) => recordUsage(workspaceId, profile.name, input, output, exact),
       persistInterrupted: async ({ reply, status, summary }) => {
-        await post(reply, leadSeat);
+        if (await checkStopped()) {
+          if (reply.metadata.incomplete) await retainStoppedReport(reply.content);
+          else await stopBrief();
+          return;
+        }
+        // Partial text is evidence even if a stop races this post; no successful report is claimed.
+        if (reply.metadata.incomplete) await postEvidence(reply, leadSeat);
+        else await post(reply, leadSeat);
         await finishRunForBrief(status, summary);
       },
     });
     if (!received) return outcome;
     const { text: answer, finish } = received;
+    if (await checkStopped()) { await retainStoppedReport(answer); return outcome; }
     const cleaned = parseTurn(answer.trim());
     const finalText = (cleaned.text || (cleaned.consult ? `I asked ${cleaned.consult.agent}: ${cleaned.consult.question}` : "")).trim();
     if (!finalText) throw new Error("Provider returned no text");
     // The report line names the posts it stands on, so the stored row is self-describing.
     const report = summarisePost({ author: lead.name, used: summons.map(s => s.peer.name) });
     const truncated = finish === "length";
-    await post({
-      content: `${report.content}${NL}${NL}${finalText}`,
+    const reply: Reply = {
+      content: report.content + NL + NL + finalText,
       kind: "channel_summary",
-      metadata: { ...report.metadata, provider: profile.name, model: profile.model, ...(memory.provenance.count ? { memory: memory.provenance } : {}), ...(truncated ? { incomplete: true, truncated: true } : {}) },
-    }, leadSeat);
-    // The run's summary is printed on the activity board, so it carries the answer, never the
-    // reasoning block a model wrapped around it.
+      metadata: { ...report.metadata, ...reportProvider, ...(memory.provenance.count ? { memory: memory.provenance } : {}), ...(truncated ? { incomplete: true, truncated: true } : {}) },
+    };
+    // A completed status and its successful synthesis must land together. If a board Stop
+    // wins the exact RUNNING predicate, retain the observed answer without a completed claim.
     const said = splitReasoning(finalText).rest.trim();
-    await step("Report posted", `${said.length} characters from ${profile.model}`);
-    await finishRunForBrief("COMPLETED", said ? plainLine(said) : "The lead wrote reasoning and no answer followed. The channel keeps exactly what it produced.");
+    const summary = said ? plainLine(said) : "The lead wrote reasoning and no answer followed. The channel keeps exactly what it produced.";
+    if (await checkStopped()) { await retainStoppedReport(answer); return outcome; }
+    let committed: Awaited<ReturnType<typeof commitBriefReport>>;
+    try {
+      committed = await commitBriefReport(db, { workspaceId, runId: run.id, teamId: team.id, briefId, author: leadSeat, reply, summary, stepDetail: said.length + " characters from " + profile.model });
+    } catch {
+      // If the transaction's result was uncertain, consult the durable row rather than duplicating
+      // a possibly committed report. A genuine stop still preserves the observed text as partial.
+      if (await checkStopped()) { await retainStoppedReport(answer); return outcome; }
+      throw new Error("The final brief report could not be stored.");
+    }
+    if (!committed) {
+      const current = await readBriefRunState(db, workspaceId, run.id);
+      durable.state = current && current.status !== "RUNNING" ? current : missingRun();
+      await retainStoppedReport(answer);
+      return outcome;
+    }
+    setOutcome("COMPLETED", summary, true);
+    try { send({ type: "post", post: committed }); } catch { /* the committed report remains on record */ }
   } catch (error) {
     // The abort is the reader's own action, not a blank in the org's work to report as a failure.
     if (stopped()) { await stopBrief(); return outcome; }
+    // A terminal board state may have landed while the in-flight call failed.
+    try { if (await checkStopped()) { await stopBrief(); return outcome; } } catch { /* DB read failure: no further model work starts. */ }
     const why = error instanceof Error ? error.message : "unknown error";
     console.error("Org brief failed", team.name, why);
     try {
