@@ -69,13 +69,13 @@ type Skill = { id: string; scope: string; teamId: string | null; agentId: string
 type SlackConnection = { id: string; kind: string; name: string; externalId: string; allowedSenders: string[]; teamId: string | null; enabled: boolean; lastEventAt: string | null; createdAt: string };
 type JobRow = { id: string; kind: string; subjectId: string | null; status: string; stalled: boolean; attempts: number; maxAttempts: number; runAt: string; lastError: string | null; createdAt: string };
 type DigestRow = { id: string; cadence: string; channelId: string | null; enabled: boolean; lastSentAt: string | null; nextSendAt: string | null };
-type InboxRow = { id: string; agentId: string; slug: string; token: string; enabled: boolean; allowedSenders: string[]; lastInboundAt: string | null; createdAt: string };
+type InboxRow = { id: string; agentId: string; slug: string; token: string | null; enabled: boolean; allowedSenders: string[]; lastInboundAt: string | null; createdAt: string };
 type SuiteRun = { id: string; suiteId: string; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; trigger: string; startedAt: string; finishedAt: string | null; expectedTaskCount?: number | null; availableTaskCount?: number | null; gateThreshold?: number | null; gateRequireComplete?: boolean | null; gateVerdict?: string | null };
 type Seat = { name: string; role: string; instructions: string; reportsTo: string | null };
 type Delegation = { id: string; messageId: string | null; fromAgentId: string; toAgentId: string; question: string; answer: string; model: string; inputTokens: number; outputTokens: number; createdAt: string };
 type BoardEvent = { id: string; agentId: string | null; type: string; detail: string; createdAt: string };
 /** The target is a credential, so the board sends its host and inbound token only, never the URL. */
-type Channel = { id: string; teamId: string | null; name: string; kind: string; targetHost: string; token: string; enabled: boolean; lastDeliveryAt: string | null; lastStatus: string | null; lastError: string | null; delivered: number; failed: number; lastInboundAt: string | null; createdAt: string };
+type Channel = { id: string; teamId: string | null; name: string; kind: string; targetHost: string; token: string | null; enabled: boolean; lastDeliveryAt: string | null; lastStatus: string | null; lastError: string | null; delivered: number; failed: number; lastInboundAt: string | null; createdAt: string };
 type ChannelDelivery = { id: string; channelId: string; direction: string; event: string; status: string; detail: string; runId: string | null; createdAt: string };
 type EvalTask = { id: string; agentId: string; name: string; prompt: string; expected: string; createdAt: string };
 type EvalResultRow = { id: string; taskId: string; agentId: string; runId: string | null; status: string; score: number; detail: string; durationMs: number; createdAt: string };
@@ -2695,7 +2695,7 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
         <label className="caps-label">Inbox (spec 55)</label>
         {inbox
           ? <div className="stack">
-              <div className="field"><label>Inbound webhook</label><div className="code"><div className="code-bar"><span className="code-lang">POST {inbox.slug}@inbox</span><CopyBtn text={`${origin}/api/inbox/${inbox.token}`} label="Copy URL" /></div><pre><code>{origin}/api/inbox/{inbox.token}</code></pre></div><span className="hint">Point an inbound-parse provider (or any automation) here with {"{"} from, subject, text, messageId {"}"}. The reply runs through the same path as chat.</span></div>
+              <div className="field"><label>Inbound webhook</label>{inbox.token ? <><div className="code"><div className="code-bar"><span className="code-lang">POST {inbox.slug}@inbox</span><CopyBtn text={`${origin}/api/inbox/${inbox.token}`} label="Copy URL" /></div><pre><code>{origin}/api/inbox/{inbox.token}</code></pre></div><span className="hint">Point an inbound-parse provider (or any automation) here with {"{"} from, subject, text, messageId {"}"}. The reply runs through the same path as chat.</span></> : <span className="hint">The inbound URL is available to authorized workspace operators and owners.</span>}</div>
               <div className="field"><label>Allowed senders<span className="mono">comma-separated · empty = nobody inbound</span></label><input value={inboxSenders} onChange={e => setInboxSenders(e.target.value)} placeholder="owner@example.com" /></div>
               <div className="row-actions">
                 <button className="ghost" type="button" disabled={busy} onClick={() => act("updateInbox", { inboxId: inbox.id, enabled: !inbox.enabled }, inbox.enabled ? "Inbox paused" : "Inbox resumed")}>{inbox.enabled ? "Pause" : "Resume"}</button>

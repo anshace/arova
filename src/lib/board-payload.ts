@@ -1,6 +1,7 @@
 import { and, desc, eq, getTableColumns, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { cookies } from "next/headers";
 import { db } from "@/db";
-import { agentInboxes, agents, approvals, attentionItems, channelConnections, channelDeliveries, channels, connections, credentials, delegations, digests, evalResults, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, schedulerHeartbeats, skillVersions, skills, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces } from "@/db/schema";
+import { agents, approvals, attentionItems, channelConnections, channelDeliveries, connections, credentials, delegations, digests, evalResults, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, schedulerHeartbeats, skillVersions, skills, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { redactTarget } from "@/lib/channels";
 import { WORKER_STALE_MS, workerIsStale } from "@/lib/jobs";
@@ -16,7 +17,8 @@ import { listAuthenticatedWorkspaces } from "@/lib/auth-restore-lifecycle";
 import { suitePassRate } from "@/lib/suite";
 import { summariseEvalTotals } from "@/lib/evals";
 import { dailyCallLimit, num, usageToday } from "@/lib/budget";
-import { maxDelegations } from "@/lib/board-core";
+import { cookieName, maxDelegations } from "@/lib/board-core";
+import { boardChannelRows, boardInboxRows, inboundTokenForBoard, mayRevealInboundCredentials } from "@/lib/board-inbound-credentials";
 import { costUsd, parsePricing } from "@/lib/cost";
 import { effectiveApprovalStatus } from "@/lib/approval-state";
 import { realActionableApprovalAt } from "@/lib/approval-query";
@@ -32,6 +34,14 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     .from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
   if (!record) throw new Error("Workspace not found.");
   const workspace = record.workspace;
+  const actor = requestActor === undefined ? await readActor() : requestActor;
+  const requireSignin = process.env.REQUIRE_SIGNIN === "1";
+  // For demo access, require the actual matching workspace cookie; an unbound/null actor alone
+  // never grants credentials. A previously bound actor is rechecked only if initially eligible.
+  const demoWorkspaceId = !actor && !requireSignin ? (await cookies()).get(cookieName)?.value ?? null : null;
+  const initiallyEligible = mayRevealInboundCredentials(workspaceId, actor, actor, requireSignin, demoWorkspaceId);
+  const activeActor = initiallyEligible && requestActor !== undefined ? await readActor() : actor;
+  const revealInboundCredentials = mayRevealInboundCredentials(workspaceId, actor, activeActor, requireSignin, demoWorkspaceId);
   const profiles = loadProfiles();
   // All approval displays and aggregates use one database-clock snapshot. Expiry is a view state, not a write.
   const approvalNow = new Date(record.approvalClockMs);
@@ -56,7 +66,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     db.select().from(memories).where(eq(memories.workspaceId, workspaceId)).orderBy(desc(memories.createdAt)),
     db.select().from(triggers).where(eq(triggers.workspaceId, workspaceId)).orderBy(desc(triggers.createdAt)),
     db.select().from(schedulerHeartbeats),
-    db.select().from(channels).where(eq(channels.workspaceId, workspaceId)).orderBy(desc(channels.createdAt)),
+    boardChannelRows(db, workspaceId, revealInboundCredentials),
     db.select().from(channelDeliveries).where(eq(channelDeliveries.workspaceId, workspaceId)).orderBy(desc(channelDeliveries.createdAt)).limit(40),
     db.select().from(evalTasks).where(eq(evalTasks.workspaceId, workspaceId)).orderBy(desc(evalTasks.createdAt)),
     db.select().from(evalResults).where(eq(evalResults.workspaceId, workspaceId)).orderBy(desc(evalResults.createdAt)).limit(100),
@@ -103,7 +113,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     db.select({ id: channelConnections.id, kind: channelConnections.kind, name: channelConnections.name, externalId: channelConnections.externalId, allowedSenders: channelConnections.allowedSenders, teamId: channelConnections.teamId, enabled: channelConnections.enabled, lastEventAt: channelConnections.lastEventAt, createdAt: channelConnections.createdAt }).from(channelConnections).where(eq(channelConnections.workspaceId, workspaceId)).orderBy(desc(channelConnections.createdAt)),
     db.select().from(digests).where(eq(digests.workspaceId, workspaceId)).orderBy(desc(digests.createdAt)),
     db.select().from(suiteRuns).where(eq(suiteRuns.workspaceId, workspaceId)).orderBy(desc(suiteRuns.startedAt)).limit(120),
-    db.select().from(agentInboxes).where(eq(agentInboxes.workspaceId, workspaceId)).orderBy(desc(agentInboxes.createdAt)),
+    boardInboxRows(db, workspaceId, revealInboundCredentials),
   ]);
   const olderMessages = messagePage.length > MESSAGE_WINDOW;
   const messageList = (olderMessages ? messagePage.slice(0, MESSAGE_WINDOW) : messagePage).reverse();
@@ -141,7 +151,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     triggers: triggerList.map(t => ({ ...t, tokenPreview: t.tokenPreview || null, token: undefined })),
     // The target is a credential, so the browser gets its host and never its path or query.
     channels: channelList.map(c => ({
-      id: c.id, teamId: c.teamId, name: c.name, kind: c.kind, targetHost: redactTarget(c.target), token: c.token,
+      id: c.id, teamId: c.teamId, name: c.name, kind: c.kind, targetHost: redactTarget(c.target), token: inboundTokenForBoard(c.token, revealInboundCredentials),
       enabled: c.enabled, lastDeliveryAt: c.lastDeliveryAt?.toISOString() ?? null, lastStatus: c.lastStatus,
       lastError: c.lastError, delivered: c.delivered, failed: c.failed, lastInboundAt: c.lastInboundAt?.toISOString() ?? null,
       createdAt: c.createdAt.toISOString(),
@@ -228,9 +238,9 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     digest: digestList.map(d => ({ id: d.id, cadence: d.cadence, channelId: d.channelId, enabled: d.enabled, lastSentAt: d.lastSentAt?.toISOString() ?? null, nextSendAt: d.nextSendAt?.toISOString() ?? null })),
     // Spec 45 — the reliability ops loop: every suite run is a point; the trend and the revision
     // rate are read from this sequence, not from the suite's latest-counts row.
-    // Spec 55 — per-seat inbound identity: the token is the address, so the board (which already
-    // holds channel tokens) can render the copyable webhook URL.
-    inboxes: inboxList.map(i => ({ id: i.id, agentId: i.agentId, slug: i.slug, token: i.token, enabled: i.enabled, allowedSenders: i.allowedSenders, lastInboundAt: i.lastInboundAt?.toISOString() ?? null, createdAt: i.createdAt.toISOString() })),
+    // Inbound tokens are bearer credentials; only an authorized writer can receive a usable URL.
+    // Viewer payloads retain inbox status and configuration without its credential.
+    inboxes: inboxList.map(i => ({ id: i.id, agentId: i.agentId, slug: i.slug, token: inboundTokenForBoard(i.token, revealInboundCredentials), enabled: i.enabled, allowedSenders: i.allowedSenders, lastInboundAt: i.lastInboundAt?.toISOString() ?? null, createdAt: i.createdAt.toISOString() })),
     suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, expectedTaskCount: h.expectedTaskCount, availableTaskCount: h.availableTaskCount, gateThreshold: h.gateThreshold, gateRequireComplete: h.gateRequireComplete, gateVerdict: h.gateVerdict, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
     toolPolicy: { allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS).length, credentialKeyConfigured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY) },
     // Spec 46 — the usage rows priced where the env declares a price; unpriced providers carry
@@ -247,14 +257,13 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     })(),
     // Names only: what the sign-in screen would build itself from, and what a half-configured
     // provider is missing. A secret never appears here — this whole payload goes to the browser.
-    auth: (() => { const d = loadAuthProviders(process.env); return { providers: d.providers.map(p => ({ name: p.name, label: p.label })), incomplete: d.incomplete, requireSignin: process.env.REQUIRE_SIGNIN === "1" }; })(),
+    auth: (() => { const d = loadAuthProviders(process.env); return { providers: d.providers.map(p => ({ name: p.name, label: p.label })), incomplete: d.incomplete, requireSignin }; })(),
     // Who the request is, and — for the owner — who else is in. The people list carries no tokens,
     // no issuers' raw subjects beyond an opaque id, and reaches only the member whose role is owner.
     identity: await (async () => {
-      const actor = requestActor === undefined ? await readActor() : requestActor;
       // A late stream must not combine the old tenant board with identity/role from a changed session.
       if (!actor || actor.workspaceId !== workspaceId) return { signedIn: null, people: [], workspaces: [] };
-      const memberWorkspaces = process.env.REQUIRE_SIGNIN === "1" ? await listAuthenticatedWorkspaces(db, actor) : [];
+      const memberWorkspaces = requireSignin ? await listAuthenticatedWorkspaces(db, actor) : [];
       const people = actor.role === "owner" ? (await listPeople(workspaceId)).map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, addedAt: p.addedAt.toISOString(), lastSeenAt: p.lastSeenAt?.toISOString() ?? null, sessions: p.sessions })) : [];
       return { signedIn: { name: actor.name, email: actor.email, role: actor.role }, people, workspaces: memberWorkspaces };
     })(),
