@@ -76,3 +76,8 @@ jobs:
             test ! -e node_modules/eslint
             test ! -e node_modules/drizzle-kit
           '
+          docker run --rm --network none \
+            -e DATABASE_URL=postgresql://fixture:fixture@127.0.0.1:1/arova_doctor \
+            --entrypoint npm "$runtime" run --silent doctor -- --env-only --json |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["kind"] == "arova-installation-doctor" and r["scope"] == "configuration-only" and r["runtimeVerified"] is False and r["blockers"] == 0'
+          echo "PASS configuration-only Doctor runs from the production image without network"
