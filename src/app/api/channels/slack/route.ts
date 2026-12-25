@@ -1,14 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { db } from "@/db";
-import { channelConnections, channelEvents } from "@/db/schema";
-import { parseAppMention, senderAllowed, verifySlackSignature } from "@/lib/channels/slack";
+import { channelConnections, channelEvents, teams } from "@/db/schema";
+import { parseAppMention, senderAllowed } from "@/lib/channels/slack";
+import { selectVerifiedSlackConnection, SLACK_CONNECTION_CANDIDATE_LIMIT } from "@/lib/channels/slack-connection-selection";
 import { decryptSecret } from "@/lib/credentials";
 import { enqueueJob } from "@/lib/work-queue";
 import { parseSignedJsonObject, readSignedBody } from "@/lib/channels/signed-body";
 
 export const dynamic = "force-dynamic";
+
+function unverifiedConnection() {
+  return NextResponse.json({ error: "The request signature did not verify." }, { status: 401, headers: { "Cache-Control": "no-store" } });
+}
 
 /**
  * Spec 21b — the Slack Events API ingress. Every request is untrusted until its signature verifies
@@ -25,26 +30,28 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "The body is not valid JSON." }, { status: 400 });
   }
 
-  // Slack's url_verification handshake answers before anything else, but still only for a signed body.
-  const [candidate] = payload.team_id
-    ? await db.select().from(channelConnections).where(and(eq(channelConnections.kind, "slack"), eq(channelConnections.externalId, String(payload.team_id)))).limit(1)
-    : [];
-  if (!candidate || !candidate.enabled) return NextResponse.json({ error: "No enabled Slack connection is mapped to this workspace id." }, { status: 404 });
-
-  let signingSecret = "";
-  let botToken = "";
-  try {
-    const sealed = JSON.parse(decryptSecret(candidate.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)) as { botToken?: string; signingSecret?: string };
-    signingSecret = sealed.signingSecret ?? "";
-    botToken = sealed.botToken ?? "";
-  } catch {
-    return NextResponse.json({ error: "The connection's credentials could not be opened." }, { status: 500 });
-  }
-  const verified = verifySlackSignature(signingSecret, {
+  const headers = {
     timestamp: request.headers.get("x-slack-request-timestamp"),
     signature: request.headers.get("x-slack-signature"),
-  }, body.bytes, Date.now());
-  if (!verified) return NextResponse.json({ error: "The request signature did not verify." }, { status: 401 });
+  };
+  if (!headers.timestamp || !headers.signature || typeof payload.team_id !== "string" || !payload.team_id) return unverifiedConnection();
+
+  // A provider workspace id can map to several configured apps. Read one past the cap
+  // and authenticate exactly one enabled connection; never accept a truncated match.
+  let candidates: (typeof channelConnections.$inferSelect)[];
+  try {
+    candidates = await db.select().from(channelConnections)
+      .where(and(eq(channelConnections.kind, "slack"), eq(channelConnections.externalId, payload.team_id), eq(channelConnections.enabled, true)))
+      .orderBy(asc(channelConnections.id)).limit(SLACK_CONNECTION_CANDIDATE_LIMIT + 1);
+  } catch {
+    return NextResponse.json({ error: "Slack ingress is temporarily unavailable." }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const candidate = selectVerifiedSlackConnection(candidates, headers, body.bytes, Date.now(), connection => {
+    const sealed: unknown = JSON.parse(decryptSecret(connection.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY));
+    if (!sealed || typeof sealed !== "object" || !("signingSecret" in sealed)) return null;
+    return typeof sealed.signingSecret === "string" ? sealed.signingSecret : null;
+  });
+  if (!candidate) return unverifiedConnection();
 
   if (payload.type === "url_verification" && typeof payload.challenge === "string") {
     return NextResponse.json({ challenge: payload.challenge });
@@ -53,6 +60,9 @@ export async function POST(request: NextRequest) {
   const mention = parseAppMention(payload);
   if (!mention) return NextResponse.json({ ok: true, ignored: true });
   if (!candidate.teamId) return NextResponse.json({ ok: true, refused: "The connection maps to no organisation yet." });
+  const [team] = await db.select({ id: teams.id }).from(teams)
+    .where(and(eq(teams.id, candidate.teamId), eq(teams.workspaceId, candidate.workspaceId))).limit(1);
+  if (!team) return NextResponse.json({ ok: true, refused: "The connection maps to no organisation yet." });
 
   // Idempotency by event id: the unique insert is the claim, so a redelivered webhook is a
   // no-op even if the first delivery's brief is still queued.
@@ -63,7 +73,7 @@ export async function POST(request: NextRequest) {
     .returning({ id: channelEvents.id });
   if (!claimed) return NextResponse.json({ ok: true, duplicate: true });
 
-  if (!senderAllowed(candidate.allowedSenders, mention.userId)) {
+  if (!Array.isArray(candidate.allowedSenders) || !candidate.allowedSenders.every(sender => typeof sender === "string") || !senderAllowed(candidate.allowedSenders, mention.userId)) {
     await db.update(channelEvents).set({ status: "REFUSED" }).where(eq(channelEvents.id, claimed.id));
     return NextResponse.json({ ok: true, refused: "The sender is not on this connection's allow-list." });
   }

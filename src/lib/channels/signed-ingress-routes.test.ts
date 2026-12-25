@@ -12,13 +12,13 @@ const db = {
   select() {
     return { from(table: Table) {
       const name = getTableName(table);
-      return { where() { return { async limit() {
+      return { where() { const query = { async limit() {
         fixture.reads.push(name);
         if (name === "channels") return [{ id: EMAIL_ID, kind: "email", token: SECRET, workspaceId: "fixture-workspace", teamId: "fixture-team", name: "fixture", credentialLabel: null, enabled: true }];
         if (name === "teams") return [{ id: "fixture-team" }];
         if (name === "channel_connections") return [{ id: "fixture-connection", kind: "slack", enabled: true, envelope: "synthetic-envelope" }];
         throw new Error("unexpected fixture table");
-      } }; } };
+      } }; return { ...query, orderBy() { return query; } }; } };
     } };
   },
   insert() { fixture.writes++; throw new Error("unexpected write"); },
