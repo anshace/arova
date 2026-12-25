@@ -11,7 +11,8 @@ import { loadProfiles, modelSelections, type ProviderProfile } from "@/lib/model
 import { normaliseCapabilities, unavailableReason } from "@/lib/tools";
 import { alwaysOn, cronState, driverState, schedulerIntervalSeconds, workerEnabled } from "@/lib/worker-config";
 import { loadAuthProviders } from "@/lib/auth-providers";
-import { listPeople, readActor } from "@/lib/auth-sessions";
+import { listPeople, readActor, type Actor } from "@/lib/auth-sessions";
+import { listAuthenticatedWorkspaces } from "@/lib/auth-restore-lifecycle";
 import { suitePassRate } from "@/lib/suite";
 import { summariseEvalTotals } from "@/lib/evals";
 import { dailyCallLimit, num, usageToday } from "@/lib/budget";
@@ -26,7 +27,7 @@ function publicProfiles(profiles: ProviderProfile[]) {
 }
 
 /** The board payload: one read of everything the workbench renders. No request state lives here. */
-export async function board(workspaceId: string) {
+export async function board(workspaceId: string, requestActor?: Actor | null) {
   const [record] = await db.select({ workspace: workspaces, approvalClockMs: sql<number>`(extract(epoch from statement_timestamp()) * 1000)::float8` })
     .from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
   if (!record) throw new Error("Workspace not found.");
@@ -230,7 +231,7 @@ export async function board(workspaceId: string) {
     // Spec 55 — per-seat inbound identity: the token is the address, so the board (which already
     // holds channel tokens) can render the copyable webhook URL.
     inboxes: inboxList.map(i => ({ id: i.id, agentId: i.agentId, slug: i.slug, token: i.token, enabled: i.enabled, allowedSenders: i.allowedSenders, lastInboundAt: i.lastInboundAt?.toISOString() ?? null, createdAt: i.createdAt.toISOString() })),
-    suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
+    suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, expectedTaskCount: h.expectedTaskCount, availableTaskCount: h.availableTaskCount, gateThreshold: h.gateThreshold, gateRequireComplete: h.gateRequireComplete, gateVerdict: h.gateVerdict, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
     toolPolicy: { allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS).length, credentialKeyConfigured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY) },
     // Spec 46 — the usage rows priced where the env declares a price; unpriced providers carry
     // null, and the UI says so instead of implying free work.
@@ -246,14 +247,16 @@ export async function board(workspaceId: string) {
     })(),
     // Names only: what the sign-in screen would build itself from, and what a half-configured
     // provider is missing. A secret never appears here — this whole payload goes to the browser.
-    auth: (() => { const d = loadAuthProviders(process.env); return { providers: d.providers.map(p => ({ name: p.name, label: p.label })), incomplete: d.incomplete }; })(),
+    auth: (() => { const d = loadAuthProviders(process.env); return { providers: d.providers.map(p => ({ name: p.name, label: p.label })), incomplete: d.incomplete, requireSignin: process.env.REQUIRE_SIGNIN === "1" }; })(),
     // Who the request is, and — for the owner — who else is in. The people list carries no tokens,
     // no issuers' raw subjects beyond an opaque id, and reaches only the member whose role is owner.
     identity: await (async () => {
-      const actor = await readActor();
-      if (!actor) return { signedIn: null, people: [] as { id: string; name: string; email: string; role: string; addedAt: string; lastSeenAt: string | null; sessions: number }[] };
+      const actor = requestActor === undefined ? await readActor() : requestActor;
+      // A late stream must not combine the old tenant board with identity/role from a changed session.
+      if (!actor || actor.workspaceId !== workspaceId) return { signedIn: null, people: [], workspaces: [] };
+      const memberWorkspaces = process.env.REQUIRE_SIGNIN === "1" ? await listAuthenticatedWorkspaces(db, actor) : [];
       const people = actor.role === "owner" ? (await listPeople(workspaceId)).map(p => ({ id: p.id, name: p.name, email: p.email, role: p.role, addedAt: p.addedAt.toISOString(), lastSeenAt: p.lastSeenAt?.toISOString() ?? null, sessions: p.sessions })) : [];
-      return { signedIn: { name: actor.name, email: actor.email, role: actor.role }, people };
+      return { signedIn: { name: actor.name, email: actor.email, role: actor.role }, people, workspaces: memberWorkspaces };
     })(),
   };
 }

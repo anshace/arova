@@ -78,3 +78,22 @@ test("partial perfect score, errored count and ceiling are rendered as incomplet
   assert.match(text, /latest run incomplete \(100% of 1 scored\).*1 errored.*stopped at ceiling/);
   assert.doesNotMatch(text, /Eval drift:|full pass/i);
 });
+
+test("new stored intended count makes otherwise perfect COMPLETE subset visibly missing", () => {
+  const evalEvidence = collectEvalDigestEvidence([
+    { suiteId: "suite", status: "COMPLETE", passed: 1, failed: 0, skipped: 0, errored: 0, expectedTaskCount: 2, availableTaskCount: 1 },
+  ], new Map([["suite", "Missing task suite"]]), "0.9");
+  const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
+  assert.match(text, /latest run incomplete \(100% of 1 scored\).*1\/2 intended scored.*1 missing.*0 unstarted/);
+  assert.match(text, /Legacy history may lack original task totals/);
+});
+
+test("digest distinguishes historical recorded failed gate from today's lower threshold", () => {
+  const evalEvidence = collectEvalDigestEvidence([
+    { suiteId: "suite", status: "COMPLETE", passed: 4, failed: 1, skipped: 0, errored: 0, expectedTaskCount: 5, availableTaskCount: 5, trigger: "ci", gateThreshold: 0.9, gateRequireComplete: true, gateVerdict: "FAIL" },
+  ], new Map([["suite", "Stored gate fixture"]]), "0.5");
+  const text = renderDigest("Fixture", facts({ evalEvidence }), new Date("2026-11-23T08:00:00Z"));
+  assert.match(text, /Stored gate fixture: recorded strict CI gate \(threshold 0.9\): FAIL/);
+  assert.match(text, /Drift uses the current threshold, not a stored gate verdict/);
+  assert.doesNotMatch(text, /Eval drift:|Everything the ladder watches is quiet/);
+});

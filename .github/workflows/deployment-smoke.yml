@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/deployment-smoke.yml"
       - "scripts/deployment-smoke.sh"
+      - "scripts/fixtures/**"
       - ".dockerignore"
       - "deploy/**"
       - "drizzle/**"
@@ -28,6 +29,7 @@ on:
     paths:
       - ".github/workflows/deployment-smoke.yml"
       - "scripts/deployment-smoke.sh"
+      - "scripts/fixtures/**"
       - ".dockerignore"
       - "deploy/**"
       - "drizzle/**"

@@ -6,6 +6,7 @@
 import { config as loadEnv } from "dotenv";
 import { assessEvalGate, evalGateThreshold, parseEvalGateArgs, summariseEvalGate, type EvalGateAssessment, type EvalGateOptions } from "../src/lib/eval-gate-config.ts";
 import type { SuiteCounts, SuiteStatus } from "../src/lib/suite.ts";
+import { buildSuiteRunHistoryValues } from "../src/lib/suite-history.ts";
 
 const HELP = "Usage: npm run evals -- [--suite <name>] [--require-complete] [--help]\n"
   + "Runs stored eval suites against their configured model, records history, and reports scored pass rate and coverage.\n"
@@ -39,6 +40,7 @@ async function runGate(options: EvalGateOptions, threshold: number): Promise<num
     const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, suite.workspaceId), eq(evalTasks.agentId, suite.agentId))))
       .filter(t => suite.taskIds.includes(t.id))
       .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
+    const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
     const startedAt = new Date();
     let counts: SuiteCounts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
     let status: SuiteStatus = "COMPLETE";
@@ -54,13 +56,14 @@ async function runGate(options: EvalGateOptions, threshold: number): Promise<num
       counts = outcome.counts;
       status = outcome.status;
     }
-    await db.insert(suiteRuns).values({ workspaceId: suite.workspaceId, suiteId: suite.id, status, ...counts, trigger: "ci", startedAt, finishedAt: new Date() });
-    const result = assessEvalGate({ status, counts, expectedTasks: suite.taskIds.length, threshold, requireComplete: options.requireComplete });
+    const result = assessEvalGate({ status, counts, expectedTasks: expectedTaskCount, threshold, requireComplete: options.requireComplete });
+    await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId: suite.workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, trigger: "ci", gateThreshold: threshold, gateRequireComplete: options.requireComplete, startedAt, finishedAt: new Date() }));
     assessments.push(result);
     const rate = result.passRate === null ? "unscored" : `${Math.round(result.passRate * 100)}%`;
-    const unstarted = Math.max(0, result.expectedTasks - result.scored - counts.skipped - counts.errored);
+    const missing = expectedTaskCount - availableTaskCount;
+    const unstarted = Math.max(0, availableTaskCount - result.scored - counts.skipped - counts.errored);
     const gate = result.thresholdMet === null ? "not measured" : result.thresholdMet ? "met" : "below threshold";
-    console.log(`eval-gate: "${suite.name}" ${status} · ${counts.passed}/${result.scored} passed (${rate}) · coverage ${result.scored}/${result.expectedTasks} scored · ${counts.skipped} skipped · ${counts.errored} errored · ${unstarted} unstarted/missing · ${counts.modelCalls} call(s) · gate ≥ ${Math.round(threshold * 100)}% ${gate} · evidence ${result.evidence} → ${result.verdict}`);
+    console.log(`eval-gate: "${suite.name}" ${status} · ${counts.passed}/${result.scored} passed (${rate}) · coverage ${result.scored}/${result.expectedTasks} scored · ${counts.skipped} skipped · ${counts.errored} errored · ${missing} missing · ${unstarted} unstarted · ${counts.modelCalls} call(s) · gate ≥ ${Math.round(threshold * 100)}% ${gate} · evidence ${result.evidence} → ${result.verdict}`);
   }
   const summary = summariseEvalGate(assessments, options.requireComplete);
   const message = `eval-gate: ${summary.complete} complete, ${summary.partial} partial, ${summary.noEvidence} without scored evidence, ${summary.failed} failed gate policy.`;

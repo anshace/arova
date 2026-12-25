@@ -4,7 +4,7 @@ import { delegations, runs, runSteps, teams } from "@/db/schema";
 import { estimateTokens, loadProfiles, requestCompletion, resolveForAgent, type ModelMessage } from "@/lib/model-gateway";
 import { allowsAction, normaliseCapabilities, resolveTools, tokenBudgetFor } from "@/lib/tools";
 import { mentionConsult, parseTurn, resolvePeer } from "@/lib/orchestration";
-import { budgetStopRow, noReportStopRow, summarisePost, summonCeiling } from "@/lib/channel";
+import { briefConsultQuestion, budgetStopRow, noReportStopRow, summarisePost, summonCeiling } from "@/lib/channel";
 import { splitReasoning } from "@/lib/markdown";
 import { audit } from "@/lib/audit";
 import { finishRun } from "@/lib/run-contract";
@@ -141,8 +141,8 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
     for (let hop = 0; hop < ceiling && remaining.length; hop++) {
       if (stopped()) { await stopBrief(); return outcome; }
       if (await overQuota(workspaceId, profile)) { await stopShort(remaining); return outcome; }
-      // A second pass sees what the first teammate already said, so it must earn a new name.
-      const question = hop === 0 ? asked : `${asked}${NL}${NL}Already gathered from ${summons.map(s => s.peer.name).join(" and ")}: ${summons[summons.length - 1].answer.slice(0, 600)}${NL}Consult again only if another seat's judgement is genuinely still missing.`;
+      // A failed teammate supplied no routing context. A later hop can still try an unasked seat.
+      const question = briefConsultQuestion(asked, summons);
       routed = true;
       let decision = await routeDecision(question, remaining, profile, workspaceId, { consult: true, handoff: false, approval: false, build: false }, signal);
       if (decision.action === "none" && hop === 0) {
@@ -162,12 +162,11 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
         // A summons answers the question it was asked: it does not run a chain of its own, so
         // one brief stays inside the calls it planned no matter how the peer is configured.
         answer = await consultPeer(workspaceId, leadSeat, peer, question2, { depth: NO_SUB_CONSULT, visited: [lead.id, ...summons.map(s => s.peer.id), peer.id], send: () => {}, signal });
-      } catch (error) {
+      } catch {
         // A stop is not a gap in the org's answer, and it must not be stored as one.
         if (stopped()) { await stopBrief(); return outcome; }
-        const why = error instanceof Error ? error.message : "the teammate call failed";
-        await post({ content: `Asked ${peer.name}: ${question2}${NL}${peer.name} did not answer (${why}). Nothing from that seat is part of this report.`, kind: "channel_gap", metadata: { askedPeer: peer.name, failed: true } }, leadSeat);
-        await step(`${peer.name} did not answer`, why.slice(0, 200));
+        await post({ content: ["Asked " + peer.name + ": " + question2, peer.name + " did not answer. Nothing from that seat is part of this report."].join(NL), kind: "channel_gap", metadata: { askedPeer: peer.name, failed: true } }, leadSeat);
+        await step(peer.name + " did not answer", "No teammate response was received.");
         remaining = remaining.filter(p => p.id !== peer.id);
         continue;
       }

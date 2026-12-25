@@ -44,12 +44,14 @@ restore=(env "AROVA_ATTACHMENTS_DIR=$restore_dir" docker compose -p "$restore_pr
   -f deploy/docker-compose.yml -f deploy/docker-compose.attachments.yml)
 env_created=0
 restore_created=0
+restore_image_tag="$restore_project-app"
+restore_image_id=""
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   set +e
-  local down_rc=0 restore_down_rc=0
+  local down_rc=0 restore_down_rc=0 alias_rc=0 current_alias_id
   if (( restore_created )); then
     if (( rc != 0 )); then
       "${restore[@]}" ps -a
@@ -57,6 +59,19 @@ cleanup() {
     fi
     "${restore[@]}" down --volumes --remove-orphans --timeout 10
     restore_down_rc=$?
+  fi
+  # Untag only the unique alias created from the verified source image by this run. Never
+  # delete by image ID or remove a tag that now points to a different artifact.
+  if (( restore_down_rc == 0 )) && [[ -n "$restore_image_id" ]]; then
+    current_alias_id="$(docker image inspect --format '{{.Id}}' "$restore_image_tag" 2>/dev/null)"
+    if [[ "$current_alias_id" == "$restore_image_id" ]]; then
+      docker image rm "$restore_image_tag"
+      alias_rc=$?
+    else
+      echo "deployment smoke: recovery image alias changed; refusing to remove it" >&2
+      alias_rc=1
+    fi
+    if (( restore_down_rc == 0 && alias_rc != 0 )); then restore_down_rc=$alias_rc; fi
   fi
   if (( env_created )); then
     if (( rc != 0 )); then
@@ -244,9 +259,28 @@ SQL
 )"
 [[ "$restored" == t ]] || fail "restored DB records, attachment metadata or inactive queue differ"
 
-# Build is cached from the same checkout; use the restored project's image and bind, a
-# fixed synthetic DSN to its *empty-target* database, and explicit one-off commands.
-"${restore[@]}" build app
+# Reuse the exact app artifact that passed the source deployment smoke. Building a second
+# project could fetch dependencies again and would test a different image rather than recovery
+# with the known image. Derive and verify the unique project tags before creating an alias.
+source_image_tag="$project-app"
+source_images="$("${stack[@]}" config --images app)"
+target_images="$("${restore[@]}" config --images app)"
+grep -Fxq "$source_image_tag" <<< "$source_images" || fail "source image name was not project-scoped"
+grep -Fxq "$restore_image_tag" <<< "$target_images" || fail "recovery image name was not project-scoped"
+source_app_id="$("${stack[@]}" ps -a -q app)"
+[[ "$source_app_id" =~ ^[0-9a-f]+$ ]] || fail "source app container identity missing"
+source_image_id="$(docker inspect --format '{{.Image}}' "$source_app_id")"
+[[ "$source_image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "source app image identity missing"
+[[ "$(docker image inspect --format '{{.Id}}' "$source_image_tag")" == "$source_image_id" ]] ||
+  fail "source app image tag differs from its running artifact"
+existing_alias="$(docker image ls -q --filter "reference=$restore_image_tag")" || fail "could not check recovery image alias"
+[[ -z "$existing_alias" ]] || fail "recovery image alias already exists"
+docker image tag "$source_image_id" "$restore_image_tag"
+restore_image_id="$source_image_id"
+[[ "$(docker image inspect --format '{{.Id}}' "$restore_image_tag")" == "$restore_image_id" ]] ||
+  fail "recovery image alias differs from verified source artifact"
+echo "PASS recovery uses the exact verified source application image"
+# Fixed synthetic target DSN, explicit one-off commands, and --pull never below.
 restore_run=("${restore[@]}" run --rm --no-deps --pull never -T
   -e 'DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_restore_fixture'
   -e SCHEDULER_WORKER=off --entrypoint node app)
@@ -267,3 +301,127 @@ cmp -s "$backup_dir/attachments/$workspace/$file_id" "$file" || fail "source att
   sha256sum -c SHA256SUMS
 )
 echo "PASS database archive and attachment checksum verified after restore to separate storage"
+
+# Worker startup must check the whole application schema, not only the Compose DB health tables.
+# These checks execute the real worker entry in a one-off container against *only* the disposable
+# recovery project. There is no provider configuration or supported runnable job kind.
+assert_worker_schema_refused() {
+  local target=$1 output rc
+  set +e
+  output="$(timeout --kill-after=5s 30s "${restore[@]}" run --rm --no-deps --pull never -T \
+    -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$target" \
+    -e SCHEDULER_WORKER=off --entrypoint node app \
+    --import ./scripts/worker-hooks.mjs src/worker/index.ts 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" != 1 || "$output" != *"Queue worker startup refused: database schema is not ready."* ||
+        "$output" == *"polling every"* || "$output" == *"claimed "* ||
+        "$output" == *"postgresql://"* || "$output" == *"arova_smoke_fixture"* ]]; then
+    printf '%s\n' "$output" | tail -n 30 >&2
+    fail "queue worker did not refuse incomplete schema without leaking connection details"
+  fi
+}
+"${restore[@]}" exec -T db createdb -U arova --template=template0 arova_worker_empty_fixture
+assert_worker_schema_refused arova_worker_empty_fixture
+
+# Simulate an old schema (a required non-DB-health column absent). A synthetic unrecognized kind
+# would be claimable if intake started; it cannot call a provider. No original source rows change.
+job=ca000000-0000-4000-8000-000000000005
+restoresql -v workspace="$workspace" -v job="$job" <<'SQL'
+BEGIN;
+ALTER TABLE public.eval_suites RENAME COLUMN name TO smoke_held_name;
+UPDATE public.workspaces SET paused_at = NULL WHERE id = :'workspace'::uuid;
+INSERT INTO public.jobs (id, workspace_id, kind, status)
+VALUES (:'job'::uuid, :'workspace'::uuid, 'schema_smoke_no_action', 'QUEUED');
+COMMIT;
+SQL
+assert_worker_schema_refused arova_restore_fixture
+[[ "$(restoresql -Atqc 'SELECT count(*) FROM public.worker_heartbeats')" == 0 ]] ||
+  fail "worker advertised presence on incomplete schema"
+[[ "$(restoresql -Atqc "SELECT count(*) FROM public.jobs WHERE id = '$job' AND status = 'QUEUED' AND attempts = 0 AND worker_id IS NULL AND lease_until IS NULL")" == 1 ]] ||
+  fail "worker claimed work on incomplete schema"
+# Revert only our synthetic missing-column fixture. Validate schema readiness again without
+# consuming the test job or starting the restored scheduler or queue worker service.
+restoresql -v workspace="$workspace" -v job="$job" <<'SQL'
+BEGIN;
+ALTER TABLE public.eval_suites RENAME COLUMN smoke_held_name TO name;
+UPDATE public.workspaces SET paused_at = now() WHERE id = :'workspace'::uuid;
+DELETE FROM public.jobs WHERE id = :'job'::uuid AND kind = 'schema_smoke_no_action';
+COMMIT;
+SQL
+"${restore_run[@]}" --input-type=module -e '
+  import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
+  if (!await checkDatabaseSchema(AbortSignal.timeout(2500))) process.exitCode = 1;
+' || fail "readiness did not recover after restoring required schema column"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "schema guard started a long-running writer"
+echo "PASS worker refused empty and incomplete schemas before heartbeat or job claim; restored schema is ready"
+
+# Suite-history migration: the already collision-checked recovery project is entirely disposable.
+# Build a true 0009 database, archive it, restore into a NEW empty named database, and migrate only
+# that clone. No application writer or model runs on either migration fixture.
+legacy_eval_db=arova_eval_legacy_fixture
+upgrade_eval_db=arova_eval_upgrade_fixture
+evalsql() {
+  local target=$1; shift
+  [[ "$target" == "$legacy_eval_db" || "$target" == "$upgrade_eval_db" ]] || fail "unexpected eval fixture database"
+  "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db \
+    psql -X -v ON_ERROR_STOP=1 -U arova -d "$target" "$@"
+}
+evalschema() {
+  local target=$1 expected=$2
+  [[ "$target" == "$legacy_eval_db" || "$target" == "$upgrade_eval_db" ]] || fail "unexpected eval readiness target"
+  "${restore[@]}" run --rm --no-deps --pull never -T \
+    -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$target" \
+    -e SCHEDULER_WORKER=off --entrypoint node app --input-type=module -e '
+      import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
+      const expected = process.argv[1] === "true";
+      if ((await checkDatabaseSchema(AbortSignal.timeout(2500))) !== expected) process.exitCode = 1;
+    ' "$expected"
+}
+fresh_evidence="$(dbsql -Atqc "SELECT
+  (SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='suite_runs' AND is_nullable='YES'
+   AND column_name IN ('expected_task_count','available_task_count','gate_threshold','gate_require_complete','gate_verdict')) = 5
+  AND (SELECT count(*) FROM pg_constraint WHERE conrelid='public.suite_runs'::regclass AND convalidated
+   AND conname IN ('suite_runs_coverage_counts_check','suite_runs_gate_evidence_check')) = 2")"
+[[ "$fresh_evidence" == t ]] || fail "fresh suite history evidence schema or constraints missing"
+"${restore[@]}" exec -T db createdb -U arova --template=template0 "$legacy_eval_db"
+legacy_eval_files=(drizzle/000[0-9]_*.sql)
+[[ "${#legacy_eval_files[@]}" == 10 ]] || fail "unexpected legacy eval baseline files"
+{
+  for sql_file in "${legacy_eval_files[@]}"; do
+    [[ -f "$sql_file" ]] || fail "legacy baseline file missing"
+    cat "$sql_file"
+    printf '\n'
+  done
+} | evalsql "$legacy_eval_db" --single-transaction -f -
+evalsql "$legacy_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-legacy.sql
+evalschema "$legacy_eval_db" false || fail "new schema readiness incorrectly accepted legacy eval database"
+assert_worker_schema_refused "$legacy_eval_db"
+"${restore[@]}" exec -T db pg_dump -U arova -d "$legacy_eval_db" --format=custom > "$backup_dir/eval-legacy.dump"
+[[ -s "$backup_dir/eval-legacy.dump" ]] || fail "legacy eval archive empty"
+(
+  cd "$backup_dir"
+  sha256sum eval-legacy.dump > EVAL-SHA256SUMS
+  sha256sum -c EVAL-SHA256SUMS
+)
+"${restore[@]}" exec -T db createdb -U arova --template=template0 "$upgrade_eval_db"
+[[ "$(evalsql "$upgrade_eval_db" -Atqc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")" == 0 ]] || fail "eval upgrade clone not empty"
+"${restore[@]}" exec -T db pg_restore -U arova -d "$upgrade_eval_db" --exit-on-error --single-transaction --no-owner --no-privileges < "$backup_dir/eval-legacy.dump"
+evalschema "$upgrade_eval_db" false || fail "restored legacy eval clone unexpectedly ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0010_eval_run_evidence.sql
+evalschema "$upgrade_eval_db" true || fail "migrated eval schema not ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-upgraded.sql
+legacy_unchanged="$(evalsql "$legacy_eval_db" -Atqc "SELECT
+  (SELECT count(*) FROM public.suite_runs)=1
+  AND EXISTS (SELECT 1 FROM public.suite_runs WHERE passed=1 AND failed=1 AND skipped=1 AND errored=0 AND model_calls=2)
+  AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='suite_runs'
+    AND column_name IN ('expected_task_count','available_task_count','gate_threshold','gate_require_complete','gate_verdict'))
+  AND (SELECT count(*) FROM public.jobs)=0 AND (SELECT count(*) FROM public.worker_heartbeats)=0")"
+[[ "$legacy_unchanged" == t ]] || fail "legacy eval source database changed"
+[[ "$(evalsql "$upgrade_eval_db" -Atqc "SELECT (SELECT count(*) FROM public.jobs)=0 AND (SELECT count(*) FROM public.worker_heartbeats)=0")" == t ]] || fail "eval migration fixture unexpectedly ran work"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "eval migration fixture started an application writer"
+(
+  cd "$backup_dir"
+  sha256sum -c EVAL-SHA256SUMS
+)
+echo "PASS fresh eval evidence, archive-restored legacy upgrade, readiness, history and rollback writer compatibility"

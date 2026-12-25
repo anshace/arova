@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { agents, approvals, delegations, messages } from "@/db/schema";
-import { completionMessage, completionText, estimateTokens, loadProfiles, readSseText, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
+import { completionMessage, completionText, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
 import { loadSearchProfile } from "@/lib/web-search";
 import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, type ToolExecution } from "@/lib/tool-loop";
 import { ORG_SYSTEM, buildPeerPrompt, decollide, extractJsonObject, extractRoster, fallbackRoster, isOrgIntent, isTeamIntent, mentionConsult, parseRouting, parseTurn, resolvePeer, routingPrompt, type Roster, type Routing } from "@/lib/orchestration";
@@ -18,6 +18,8 @@ import { argumentsHash, decideToolCall, parseAllowlist, approvalExpiry } from "@
 import { MODEL_ACTION_APPROVAL_TARGET } from "@/lib/approval-hash-version";
 import { workerEnabled, schedulerIntervalSeconds } from "@/lib/worker-config";
 import { detectRoutineRequest } from "@/lib/routine-intent";
+import { receiveChatCompletion } from "@/lib/chat-stream";
+import { receiveUnaryHandoff } from "@/lib/handoff-reply";
 import { board } from "@/lib/board-payload";
 import { chatMessages, failureReply, maxDelegations, MEMORY_SYSTEM, notifyChannels, peersOf, quotaReply, readAttachments, recentTurns, recallMemories, requestTimeoutMs, requireBudget, savedSkillsBlock, vaultAuthorization, QuotaExceeded, streamTimeoutMs, type ChatAgent, type Peer, type Reply, type Turn } from "@/lib/board-core";
 
@@ -179,13 +181,13 @@ export async function planReply(workspaceId: string, agent: ChatAgent, history: 
  * actually granted, so removing a capability in the UI removes the option from the model
  * rather than asking the model politely to ignore a tool it still has.
  */
-export async function routeDecision(question: string, peers: Peer[], profile: ProviderProfile, workspaceId: string, allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }, signal?: AbortSignal): Promise<Routing> {
+export async function routeDecision(question: string, peers: Peer[], profile: ProviderProfile, workspaceId: string, allowed: { consult: boolean; handoff: boolean; approval: boolean; build: boolean }, signal?: AbortSignal, handoffPeers: Peer[] = []): Promise<Routing> {
   if (!allowed.consult && !allowed.handoff && !allowed.approval && !allowed.build) return { action: "none" };
   try {
     await requireBudget(workspaceId, profile);
     const response = await requestCompletion({
       profile,
-      messages: [{ role: "system", content: "You are a router. Reply with only the JSON object requested. No prose, no explanation." }, { role: "user", content: routingPrompt(question, peers, allowed) }],
+      messages: [{ role: "system", content: "You are a router. Reply with only the JSON object requested. No prose, no explanation." }, { role: "user", content: routingPrompt(question, peers, allowed, handoffPeers) }],
       maxTokens: 1600,
       stream: false,
       timeoutMs: requestTimeoutMs(),
@@ -427,7 +429,11 @@ export async function buildReply(workspaceId: string, agent: ChatAgent, history:
   if (plan.kind === "reply") return plan.reply;
   try {
     const asked = history[history.length - 1]?.content ?? "";
-    const decision = await routeDecision(asked, plan.consultPeers, plan.profile, workspaceId, plan.allowed);
+    let decision = await routeDecision(asked, plan.consultPeers, plan.profile, workspaceId, plan.allowed, undefined, plan.handoffPeers);
+    if (decision.action === "none" && plan.allowed.consult) {
+      const named = mentionConsult(asked, plan.consultPeers, agent.id);
+      if (named) decision = { action: "consult", agent: named.agent, question: named.question };
+    }
     // The unary path must reach the same decisions the streaming path can, or the same message
     // behaves differently depending on which client asked.
     if (decision.action === "build" && plan.allowed.build && decision.org) {
@@ -436,6 +442,31 @@ export async function buildReply(workspaceId: string, agent: ChatAgent, history:
     }
     if (decision.action === "approval" && plan.allowed.approval) {
       return approvalReply(workspaceId, agent, decision.title ?? "Action needs your approval", decision.detail ?? `${agent.name} did not describe what it wanted to do.`);
+    }
+    // A non-stream turn honours the same existing allowlist as a streamed handoff. Only the
+    // explicitly eligible target's plain model reply runs; no target tools or recursive handoff.
+    if (decision.action === "handoff" && plan.allowed.handoff) {
+      const target = resolvePeer(decision.agent ?? "", plan.handoffPeers, agent.id);
+      if (target) {
+        const reason = decision.reason ?? "the asker judged it their call";
+        const targetProfile = resolveForAgent(target.provider, loadProfiles());
+        const metadata = { provider: targetProfile.name, model: targetProfile.model, authoredBy: target.id, authoredByName: target.name, handoffFrom: agent.name, reason };
+        if (!targetProfile.configured) return {
+          content: agent.name + " handed this to " + target.name + ", but " + targetProfile.label + " is not configured on this server, so no answer was produced.",
+          kind: "message", metadata: { ...metadata, unconfigured: true },
+        };
+        await requireBudget(workspaceId, targetProfile);
+        const handoffChat = [
+          { role: "system", content: agent.name + " handed this turn to you. Their reason: " + reason },
+          ...chatMessages(target, history, targetProfile, [], undefined, undefined, false, await savedSkillsBlock(workspaceId, target)),
+        ];
+        return await receiveUnaryHandoff({
+          request: () => requestCompletion({ profile: targetProfile, messages: handoffChat, maxTokens: tokenBudgetFor(normaliseCapabilities(target.capabilities)), stream: false, timeoutMs: requestTimeoutMs() }),
+          inputTokens: estimateTokens(handoffChat.map(m => m.content).join("")),
+          metadata,
+          recordUsage: (input, output, exact) => recordUsage(workspaceId, targetProfile.name, input, output, exact),
+        });
+      }
     }
     const peer = decision.action === "consult" ? resolvePeer(decision.agent ?? "", plan.consultPeers, agent.id) : null;
     let chat: ModelMessage[] = plan.chat;
@@ -485,7 +516,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
     start(controller) {
       const send = (payload: Record<string, unknown>) => {
         if (closed) return;
-        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)); } catch { closed = true; }
+        try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)); } catch { leave(); }
       };
 
       void (async () => {
@@ -502,13 +533,12 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
 
           profile = plan.profile;
           send({ type: "start", provider: profile.name, label: profile.label, model: profile.model });
-          let answer = "", finish = "", streamedUsage: { input: number; output: number } | null = null, handedUsage: { input: number; output: number } | null = null;
           // A handoff is billed to whoever actually answered, not to the agent that was addressed.
           const persist = async (reply: Reply, chargedTo: string = profile!.name, counted?: { input: number; output: number } | null, record = true) => {
             const [row] = await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...reply }).returning();
             if (record) await recordUsage(workspaceId, chargedTo, counted?.input ?? plan.inputTokens, counted?.output ?? estimateTokens(reply.content), Boolean(counted));
             send({ type: "reply", reply });
-            if ((reply.kind === "message" || !reply.kind) && !reply.metadata.incomplete) await maybeProposeMemories(workspaceId, agent, asked, reply.content);
+            if ((reply.kind === "message" || !reply.kind) && !reply.metadata.incomplete && !reply.metadata.unconfigured) await maybeProposeMemories(workspaceId, agent, asked, reply.content);
             return row;
           };
           // A tool-loop reply exists only when the loop finishes, so a reader who leaves gets no
@@ -517,7 +547,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
 
           // Route first, answer second: whatever the agent is granted decides what can happen.
           const asked = history[history.length - 1]?.content ?? "";
-          let decision = await routeDecision(asked, plan.consultPeers, profile, workspaceId, plan.allowed, stop.signal);
+          let decision = await routeDecision(asked, plan.consultPeers, profile, workspaceId, plan.allowed, stop.signal, plan.handoffPeers);
           // A reasoning router can spend its whole budget thinking and emit no JSON. Naming one
           // teammate in the message is unambiguous, so that route does not depend on the model.
           if (decision.action === "none" && plan.allowed.consult) {
@@ -549,38 +579,32 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
                 { role: "system", content: `${agent.name} handed this turn to you. Their reason: ${reason}` },
                 ...chatMessages(target, history, targetProfile, [], undefined, undefined, false, await savedSkillsBlock(workspaceId, target)),
               ];
+              const handoffMetadata = { provider: targetProfile.name, model: targetProfile.model, authoredBy: target.id, authoredByName: target.name, handoffFrom: agent.name, reason };
+              let answer = "", finish = "";
               if (targetProfile.configured) {
                 if (await overQuota(workspaceId, targetProfile)) {
                   await persist(quotaReply(targetProfile), targetProfile.name, null, false);
                   return;
                 }
-                let handed: Awaited<ReturnType<typeof readSseText>>;
-                try {
-                  const hResponse = await requestCompletion({ profile: targetProfile, messages: handoffChat, maxTokens: tokenBudgetFor(normaliseCapabilities(target.capabilities)), stream: true, timeoutMs: streamTimeoutMs(), signal: stop.signal });
-                  handed = await readSseText(hResponse, text => send({ type: "delta", text }), () => closed);
-                } catch (error) {
-                  if (closed) {
-                    await audit(workspaceId, agent.id, "chat.stopped", `Stopped during a handoff to ${target.name}; no answer was stored.`);
-                    return;
-                  }
-                  await persist(failureReply(targetProfile, error), targetProfile.name, null, false);
-                  return;
-                }
-                answer = handed.text; finish = handed.finish; handedUsage = handed.usage;
-                // A reader that went away makes readSseText return early, not throw. A partial answer
-                // is stored as incomplete/stopped; with no text there is nothing to store at all.
-                if (closed) {
-                  if (answer.trim()) await persist({ content: answer.trim(), kind: "message", metadata: { provider: targetProfile.name, model: targetProfile.model, authoredBy: target.id, authoredByName: target.name, handoffFrom: agent.name, incomplete: true, stopped: true } });
-                  else await audit(workspaceId, agent.id, "chat.stopped", `Stopped during a handoff to ${target.name} before any text arrived; no answer was stored.`);
-                  return;
-                }
+                const received = await receiveChatCompletion({
+                  request: () => requestCompletion({ profile: targetProfile, messages: handoffChat, maxTokens: tokenBudgetFor(normaliseCapabilities(target.capabilities)), stream: true, timeoutMs: streamTimeoutMs(), signal: stop.signal }),
+                  onText: text => send({ type: "delta", text }),
+                  stopped: () => closed,
+                  inputTokens: estimateTokens(handoffChat.map(m => m.content).join("")),
+                  metadata: handoffMetadata,
+                  recordUsage: (input, output, exact) => recordUsage(workspaceId, targetProfile.name, input, output, exact),
+                  persistInterrupted: reply => persist(reply, targetProfile.name, null, false),
+                  noteStopped: () => audit(workspaceId, agent.id, "chat.stopped", "Stopped during a handoff to " + target.name + " before any reply text arrived; no answer was stored."),
+                });
+                if (!received) return;
+                answer = received.text; finish = received.finish;
               }
               // "Not configured" is true only when the target really has no key. An empty or stopped
               // reply is a different event and is named as one, never blamed on the wrong cause.
               const text = targetProfile.configured
                 ? answer.trim() || `${target.name} received the handoff, but ${targetProfile.label} returned no text. Nothing further was sent.`
                 : `${agent.name} handed this to ${target.name}, but ${targetProfile.label} is not configured on this server, so no answer was produced.`;
-              const row = await persist({ content: text, kind: targetProfile.configured && !answer.trim() ? "provider_error" : "message", metadata: { provider: targetProfile.name, model: targetProfile.model, authoredBy: target.id, authoredByName: target.name, handoffFrom: agent.name, reason, ...(targetProfile.configured ? {} : { unconfigured: true }), ...(finish === "length" ? { incomplete: true, truncated: true } : {}) } }, targetProfile.name, handedUsage, Boolean(handedUsage));
+              const row = await persist({ content: text, kind: targetProfile.configured && !answer.trim() ? "provider_error" : "message", metadata: { ...handoffMetadata, ...(targetProfile.configured ? {} : { unconfigured: true }), ...(finish === "length" ? { incomplete: true, truncated: true } : {}) } }, targetProfile.name, null, false);
               await db.insert(delegations).values({ workspaceId, messageId: row.id, fromAgentId: agent.id, toAgentId: target.id, mode: "handoff", question: asked.slice(0, 2000), answer: answer.trim(), model: targetProfile.model, inputTokens: estimateTokens(asked), outputTokens: estimateTokens(answer) });
               return;
             }
@@ -624,27 +648,26 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
             await persist(quotaReply(profile), profile.name, null, false);
             return;
           }
-          const response = await requestCompletion({
-            profile,
-            messages: finalMessages,
-            maxTokens: tokenBudgetFor(plan.caps),
-            stream: true,
-            timeoutMs: streamTimeoutMs(),
-            signal: stop.signal,
+          const replyMetadata = { provider: profile.name, model: profile.model, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}), ...(plan.memory.count ? { memory: plan.memory } : {}) };
+          const received = await receiveChatCompletion({
+            request: () => requestCompletion({
+              profile: plan.profile,
+              messages: finalMessages,
+              maxTokens: tokenBudgetFor(plan.caps),
+              stream: true,
+              timeoutMs: streamTimeoutMs(),
+              signal: stop.signal,
+            }),
+            onText: text => send({ type: "delta", text }),
+            stopped: () => closed,
+            inputTokens: estimateTokens(finalMessages.map(m => m.content).join("")),
+            metadata: replyMetadata,
+            recordUsage: (input, output, exact) => recordUsage(workspaceId, plan.profile.name, input, output, exact),
+            persistInterrupted: reply => persist(reply, plan.profile.name, null, false),
+            noteStopped: () => audit(workspaceId, agent.id, "chat.stopped", "Stopped before any reply text arrived; no answer was stored."),
           });
-          try {
-            const streamed = await readSseText(response, text => send({ type: "delta", text }), () => closed);
-            answer = streamed.text; finish = streamed.finish; streamedUsage = streamed.usage;
-          } catch (error) {
-            await persist(answer.trim()
-              ? { content: answer.trim(), kind: "message", metadata: { provider: profile.name, model: profile.model, incomplete: true, detail: error instanceof Error ? error.message : "stream error" } }
-              : failureReply(profile, error));
-            return;
-          }
-          if (closed && answer.trim()) {
-            await persist({ content: answer.trim(), kind: "message", metadata: { provider: profile.name, model: profile.model, incomplete: true, stopped: true, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}) } });
-            return;
-          }
+          if (!received) return;
+          const { text: answer, finish } = received;
           // "length" is the provider saying it stopped because the output budget ran out.
           // That budget is ours (effort / maxTokens), so the row must not read as a finished answer.
           const truncated = finish === "length";
@@ -654,7 +677,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           const cleaned = parseTurn(answer.trim());
           const finalText = (cleaned.text || (cleaned.consult ? `I asked ${cleaned.consult.agent}: ${cleaned.consult.question}` : "")).trim();
           if (!finalText) throw new Error("Provider returned no text");
-          const row = await persist({ content: finalText, kind: "message", metadata: { provider: profile.name, model: profile.model, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}), ...(plan.memory.count ? { memory: plan.memory } : {}), ...(truncated ? { incomplete: true, truncated: true } : {}) } }, profile.name, streamedUsage);
+          const row = await persist({ content: finalText, kind: "message", metadata: { ...replyMetadata, ...(truncated ? { incomplete: true, truncated: true } : {}) } }, profile.name, null, false);
           if (hop) await db.insert(delegations).values({ workspaceId, messageId: row.id, fromAgentId: agent.id, toAgentId: hop.peer.id, question: hop.question, answer: hop.answer, model: profile.model, inputTokens: estimateTokens(hop.question), outputTokens: estimateTokens(hop.answer) });
         } catch (error) {
           if (closed) {
