@@ -16,6 +16,7 @@ loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
+import { claimJobSql } from "@/worker/claim";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
 import { checkDatabaseSchema, createReadinessProbe } from "@/lib/schema-readiness";
@@ -69,31 +70,8 @@ const toJob = (r: RawJob): JobRow => ({
   createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
-/**
- * The claim: one UPDATE, one locked subquery. `SKIP LOCKED` means two workers racing for the same
- * job each lock a different row or walk away empty. Only QUEUED and RETRYING rows may be claimed;
- * an expired RUNNING lease could already have performed an external action, so it is not reclaimed.
- * A paused workspace's
- * jobs wait: the join on `paused_at IS NULL` is the pause, not a flag check in this loop.
- */
-const claimSql = sql`
-  UPDATE jobs SET
-    status = 'RUNNING',
-    attempts = jobs.attempts + 1,
-    worker_id = ${workerId},
-    lease_until = now() + make_interval(secs => ${leaseMs / 1000}),
-    updated_at = now()
-  WHERE jobs.id = (
-    SELECT jobs.id FROM jobs
-    JOIN workspaces ON workspaces.id = jobs.workspace_id AND workspaces.paused_at IS NULL
-    WHERE jobs.status IN ('QUEUED', 'RETRYING')
-      AND jobs.run_at <= now()
-      AND (jobs.lease_until IS NULL OR jobs.lease_until < now())
-    ORDER BY jobs.run_at ASC
-    LIMIT 1
-    FOR UPDATE OF jobs SKIP LOCKED
-  )
-  RETURNING jobs.*`;
+/** One atomic claim SQL statement; workspace pause is serialized with job admission. */
+const claimSql = claimJobSql(workerId, leaseMs);
 
 async function heartbeat() {
   await db.insert(workerHeartbeats).values({ id: workerId, pid: process.pid, lastSeenAt: new Date() })
