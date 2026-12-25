@@ -1370,7 +1370,7 @@ export default function Workbench() {
                     return <div className="propose">
                       <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
                       {pending && approval ? <span className="propose-actions"><button className="ghost" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected")}>Reject</button><button className="primary" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent.")}>Approve</button></span>
-                        : <span className="hint">{approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
+                        : <span className="hint">{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
                     </div>;
                   })() : null}
                   {m.kind === "routine_proposal" && <div className="propose">

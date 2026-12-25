@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { argumentsHash, approvalExpiry, assertFetchableUrl, decideToolCall, hashToken, tokenPreview, tokenVerdict, canPropose, parseAllowlist, truncateOutput, UNATTENDED_CAP } from "./policy.ts";
+import { argumentsHash, approvalExpiry, assertFetchableUrl, decideToolCall, hashToken, tokenPreview, tokenVerdict, verifyModelApprovalBinding, canPropose, parseAllowlist, truncateOutput, UNATTENDED_CAP } from "./policy.ts";
 
 /**
  * Spec 26g/26 (2026-10-25 amendments) — the approval token's rules, kept pure: an approval authorizes
@@ -14,7 +14,53 @@ test("argumentsHash is stable for the same arguments and differs for any change"
   assert.equal(h, argumentsHash({ method: "POST", target: "https://example.com/api" }), "key order must not change the hash");
   assert.notEqual(h, argumentsHash({ ...a, method: "GET" }));
   assert.notEqual(h, argumentsHash({ ...a, target: "https://example.com/api/" }));
-  assert.equal(h.length, 64, "sha-256 hex");
+  assert.match(h, /^v2:[0-9a-f]{64}$/, "versioned sha-256 hex");
+});
+
+test("old replacer-array collision is reproduced, but every nested value is now bound", () => {
+  const one = { payload: { selection: [{ value: "fixture-one" }], options: { limit: 1 } } };
+  const two = { payload: { selection: [{ value: "fixture-two" }], options: { limit: 9 } } };
+  const legacy = (value: object) => JSON.stringify(value, Object.keys(value).sort());
+  assert.equal(legacy(one), legacy(two), "baseline drops nested keys");
+  assert.notEqual(argumentsHash(one), argumentsHash(two));
+  assert.equal(argumentsHash(one), argumentsHash({ payload: { options: { limit: 1 }, selection: [{ value: "fixture-one" }] } }));
+  assert.notEqual(argumentsHash(one), argumentsHash({ payload: { selection: [{ value: "fixture-one" }], options: { limit: 1, extra: null } } }));
+});
+
+test("canonical primitives and ordered arrays are not coerced or collapsed", () => {
+  const values = [null, "null", true, "true", false, 0, -0, "0", 1, "1", "", {}, [], [1, 2], [2, 1], "é", "e\u0301"];
+  assert.equal(new Set(values.map(argumentsHash)).size, values.length);
+  assert.equal(argumentsHash([{ b: 2, a: 1 }, { z: { d: 4, c: 3 } }]), argumentsHash([{ a: 1, b: 2 }, { z: { c: 3, d: 4 } }]));
+  assert.notEqual(argumentsHash([{ a: 1 }, { z: 2 }]), argumentsHash([{ z: 2 }, { a: 1 }]));
+  assert.notEqual(argumentsHash(JSON.parse('{"__proto__":{"flag":true}}')), argumentsHash({}));
+});
+
+test("non-JSON inputs fail before a hash or side effect and never disclose raw content", () => {
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+  const sparse = new Array(1);
+  const extra = Object.assign([1], { extra: "fixture" });
+  const arraySubclass = Object.setPrototypeOf([1], Object.create(Array.prototype));
+  let getterCalled = false;
+  const accessor = Object.defineProperty({}, "value", { enumerable: true, get() { getterCalled = true; return "fixture"; } });
+  for (const invalid of [undefined, { a: undefined }, NaN, Infinity, BigInt(1), new Date(), cycle, sparse, extra, arraySubclass, accessor]) {
+    assert.throws(() => argumentsHash(invalid), { message: "Approval/tool arguments must be plain JSON values." });
+  }
+  assert.equal(getterCalled, false);
+});
+
+test("legacy and unknown versions never authorize a token; current content binding must match", () => {
+  const now = new Date("2026-10-25T12:00:00Z");
+  const current = argumentsHash({ title: "Fixture proposal", detail: "Synthetic detail" });
+  const row = { title: "Fixture proposal", detail: "Synthetic detail", target: "model_action", argumentsHash: current };
+  assert.equal(verifyModelApprovalBinding(row), true);
+  for (const invalid of [{ ...row, detail: "Other" }, { ...row, title: "Other" }, { ...row, target: "other" }, { ...row, argumentsHash: "a".repeat(64) }]) assert.equal(verifyModelApprovalBinding(invalid), false);
+  for (const legacy of ["a".repeat(64), "", "v1:" + "b".repeat(64), "v3:" + "c".repeat(64), current + "\n"]) {
+    const token = { expiresAt: "2026-10-25T12:10:00Z", consumedAt: null, argumentsHash: legacy, target: "t" };
+    assert.deepEqual(tokenVerdict(token, { hash: legacy, target: "t", now }), { ok: false, reason: "reapproval" });
+    assert.deepEqual(tokenVerdict(token, { hash: current, target: "t", now }), { ok: false, reason: "reapproval" });
+  }
+  assert.deepEqual(tokenVerdict({ expiresAt: "invalid", consumedAt: null, argumentsHash: current, target: "t" }, { hash: current, target: "t", now }), { ok: false, reason: "expired" });
 });
 
 test("an unattended approval expires in ten minutes; an interactive one lives one session", () => {
@@ -38,12 +84,13 @@ test("a token is consumable exactly once, before expiry, for the matching hash a
 });
 
 test("the refusal names the reason, never a bare false", () => {
-  const token = { expiresAt: "2026-10-25T12:10:00Z", consumedAt: "2026-10-25T12:01:00Z" as string | null, argumentsHash: "h", target: "t" };
+  const current = argumentsHash({ a: 1 });
+  const token = { expiresAt: "2026-10-25T12:10:00Z", consumedAt: "2026-10-25T12:01:00Z" as string | null, argumentsHash: current, target: "t" };
   const reason = (t: typeof token, use: { hash: string; target: string; now: Date }) => { const v = tokenVerdict(t, use); return v.ok ? "ok" : v.reason; };
-  assert.equal(reason(token, { hash: "h", target: "t", now: new Date("2026-10-25T12:02:00Z") }), "consumed");
-  assert.equal(reason({ ...token, consumedAt: null }, { hash: "h", target: "t", now: new Date("2026-10-25T12:11:00Z") }), "expired");
-  assert.equal(reason({ ...token, consumedAt: null }, { hash: "other", target: "t", now: new Date("2026-10-25T12:02:00Z") }), "arguments");
-  assert.equal(reason({ ...token, consumedAt: null }, { hash: "h", target: "other", now: new Date("2026-10-25T12:02:00Z") }), "target");
+  assert.equal(reason(token, { hash: current, target: "t", now: new Date("2026-10-25T12:02:00Z") }), "consumed");
+  assert.equal(reason({ ...token, consumedAt: null }, { hash: current, target: "t", now: new Date("2026-10-25T12:11:00Z") }), "expired");
+  assert.equal(reason({ ...token, consumedAt: null }, { hash: argumentsHash({ a: 2 }), target: "t", now: new Date("2026-10-25T12:02:00Z") }), "arguments");
+  assert.equal(reason({ ...token, consumedAt: null }, { hash: current, target: "other", now: new Date("2026-10-25T12:02:00Z") }), "target");
 });
 
 test("the autonomy dial: unattended work always plays by the standard rules, whatever the dial says", () => {

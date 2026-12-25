@@ -15,6 +15,7 @@ import { overQuota, recordUsage } from "@/lib/budget";
 import { toolCalls } from "@/db/schema";
 import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments, type McpTool } from "@/lib/mcp";
 import { argumentsHash, decideToolCall, parseAllowlist, approvalExpiry } from "@/lib/policy";
+import { MODEL_ACTION_APPROVAL_TARGET } from "@/lib/approval-hash-version";
 import { workerEnabled, schedulerIntervalSeconds } from "@/lib/worker-config";
 import { board } from "@/lib/board-payload";
 import { chatMessages, failureReply, maxDelegations, MEMORY_SYSTEM, notifyChannels, peersOf, quotaReply, readAttachments, recentTurns, recallMemories, requestTimeoutMs, requireBudget, savedSkillsBlock, vaultAuthorization, QuotaExceeded, streamTimeoutMs, type ChatAgent, type Peer, type Reply, type Turn } from "@/lib/board-core";
@@ -273,7 +274,7 @@ export async function approvalReply(workspaceId: string, agent: ChatAgent, title
   }
   // Spec 40 — the approval is a token: bound to exactly this ask, expiring so a stale card never
   // decides. The verdict rules live in policy.ts and are tested there; this is the binding.
-  const [approval] = await db.insert(approvals).values({ workspaceId, agentId: agent.id, title, detail, risk: "WRITE", argumentsHash: argumentsHash({ title, detail }), target: "model_action", expiresAt: approvalExpiry(new Date(), false) }).returning();
+  const [approval] = await db.insert(approvals).values({ workspaceId, agentId: agent.id, title, detail, risk: "WRITE", argumentsHash: argumentsHash({ title, detail }), target: MODEL_ACTION_APPROVAL_TARGET, expiresAt: approvalExpiry(new Date(), false) }).returning();
   await audit(workspaceId, agent.id, "approval.requested", title);
   void notifyChannels(workspaceId, agent.teamId, { kind: "approval", title, status: "PENDING", summary: detail, agentName: agent.name, approvalId: approval.id });
   // Spec 56 — the phone is the other half of the approval surface: a pending decision pushes to

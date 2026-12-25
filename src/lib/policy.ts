@@ -4,10 +4,61 @@
  * meaning: one action, expiring, bound to exact arguments, never reusable.
  */
 import { createHash } from "node:crypto";
+import { ARGUMENTS_HASH_VERSION, isCurrentArgumentsHash, MODEL_ACTION_APPROVAL_TARGET } from "./approval-hash-version.ts";
 
-/** A stable digest of exactly what was approved. Key order is normalised so an equal object hashes equal. */
+/**
+ * Canonical JSON, not a replacer-array whitelist (which silently discarded nested keys).
+ * Only plain JSON data is bindable. Refusing non-JSON values avoids lossy coercions, getters,
+ * toJSON hooks, sparse arrays and cycles; the refusal never includes the input.
+ */
+const invalidArguments = () => new Error("Approval/tool arguments must be plain JSON values.");
+function canonicalJson(value: unknown, ancestors = new Set<object>(), depth = 0): string {
+  if (depth > 128) throw invalidArguments();
+  if (value === null) return "null";
+  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw invalidArguments();
+    return Object.is(value, -0) ? "-0" : JSON.stringify(value);
+  }
+  if (typeof value !== "object" || ancestors.has(value)) throw invalidArguments();
+  ancestors.add(value);
+  try {
+    if (Object.getOwnPropertySymbols(value).length) throw invalidArguments();
+    if (Array.isArray(value)) {
+      // Dense JSON arrays are ordered. Do not equate a missing element or extra property with null.
+      if (Object.getPrototypeOf(value) !== Array.prototype || Object.keys(value).length !== value.length || Object.getOwnPropertyNames(value).length !== value.length + 1) throw invalidArguments();
+      const elements: string[] = [];
+      for (let index = 0; index < value.length; index++) {
+        const entry = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!entry?.enumerable || !("value" in entry)) throw invalidArguments();
+        elements.push(canonicalJson(entry.value, ancestors, depth + 1));
+      }
+      return `[${elements.join(",")}]`;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) throw invalidArguments();
+    const keys = Object.keys(value).sort();
+    if (Object.getOwnPropertyNames(value).length !== keys.length) throw invalidArguments();
+    return `{${keys.map(key => {
+      const entry = Object.getOwnPropertyDescriptor(value, key);
+      if (!entry || !("value" in entry)) throw invalidArguments();
+      return `${JSON.stringify(key)}:${canonicalJson(entry.value, ancestors, depth + 1)}`;
+    }).join(",")}}`;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/** The prefix and digest domain distinguish new, complete bindings from legacy weak digests. */
 export function argumentsHash(args: unknown): string {
-  return createHash("sha256").update(JSON.stringify(args, Object.keys((args ?? {}) as object).sort?.() || [])).digest("hex");
+  const digest = createHash("sha256").update(`arova-arguments-${ARGUMENTS_HASH_VERSION}\0`).update(canonicalJson(args)).digest("hex");
+  return `${ARGUMENTS_HASH_VERSION}:${digest}`;
+}
+
+/** The only currently implemented approval producer binds the stored request title and detail. */
+export function verifyModelApprovalBinding(approval: { argumentsHash: string; target: string; title: string; detail: string }): boolean {
+  return isCurrentArgumentsHash(approval.argumentsHash) && approval.target === MODEL_ACTION_APPROVAL_TARGET
+    && approval.argumentsHash === argumentsHash({ title: approval.title, detail: approval.detail });
 }
 
 /** Bearer credentials are stored as a digest and compared as a digest: a database read must never
@@ -33,11 +84,12 @@ export function approvalExpiry(now: Date, interactive: boolean): Date {
 
 export type TokenShape = { expiresAt: string | Date; consumedAt: string | Date | null; argumentsHash: string; target: string };
 
-/** The refusal always names its reason: consumed | expired | arguments | target. */
-export function tokenVerdict(token: TokenShape, use: { hash: string; target: string; now: Date }): { ok: true } | { ok: false; reason: "consumed" | "expired" | "arguments" | "target" } {
+/** The refusal always names its reason, including a legacy digest that requires reapproval. */
+export function tokenVerdict(token: TokenShape, use: { hash: string; target: string; now: Date }): { ok: true } | { ok: false; reason: "consumed" | "expired" | "reapproval" | "arguments" | "target" } {
   if (token.consumedAt) return { ok: false, reason: "consumed" };
   const expires = typeof token.expiresAt === "string" ? new Date(token.expiresAt) : token.expiresAt;
-  if (expires.getTime() <= use.now.getTime()) return { ok: false, reason: "expired" };
+  if (!Number.isFinite(expires.getTime()) || !Number.isFinite(use.now.getTime()) || expires.getTime() <= use.now.getTime()) return { ok: false, reason: "expired" };
+  if (!isCurrentArgumentsHash(token.argumentsHash) || !isCurrentArgumentsHash(use.hash)) return { ok: false, reason: "reapproval" };
   if (token.argumentsHash !== use.hash) return { ok: false, reason: "arguments" };
   if (token.target !== use.target) return { ok: false, reason: "target" };
   return { ok: true };
