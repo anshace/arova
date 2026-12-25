@@ -15,6 +15,7 @@ import { MAX_MEMBERS, decollideOrg, normaliseOrg } from "@/lib/org";
 import { nextRunAt, routineNextRunAt } from "@/lib/scheduler";
 import { schedulerIntervalSeconds, workerEnabled } from "@/lib/worker-config";
 import { removePerson, setPersonRole, type Actor } from "@/lib/auth-sessions";
+import { MEMBER_ROLES } from "@/lib/auth-membership";
 import { runSandboxCommand } from "@/lib/sandbox-run";
 import { webFetch } from "@/lib/web-fetch";
 import { runLocalTool } from "@/lib/local-tools";
@@ -730,11 +731,11 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
   } else if (action === "removePerson") {
     const input = z.object({ userId: uuid }).parse(body);
     if (!actor || actor.role !== "owner") throw new Error("Only the owner can remove people.");
-    if (input.userId === actor.userId) throw new Error("You cannot remove yourself. Promote another owner first.");
-    const outcome = await removePerson(workspaceId, input.userId);
+    if (input.userId === actor.userId) throw new Error("You cannot remove your own membership. Another owner must remove it.");
+    const outcome = await removePerson(workspaceId, actor, input.userId);
     if (!outcome.ok) throw new Error(outcome.error ?? "That person could not be removed.");
   } else if (action === "setPersonRole") {
-    const input = z.object({ userId: uuid, role: z.enum(["owner", "member"]) }).parse(body);
+    const input = z.object({ userId: uuid, role: z.enum(MEMBER_ROLES) }).parse(body);
     if (!actor) throw new Error("Sign in first.");
     const outcome = await setPersonRole(workspaceId, actor, input.userId, input.role);
     if (!outcome.ok) throw new Error(outcome.error ?? "That role could not be set.");

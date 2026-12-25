@@ -3,13 +3,15 @@ import { and, asc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { db } from "../db/index.ts";
 import { events, memberships, sessions, workspaces } from "../db/schema.ts";
 import { hashSessionToken } from "./auth-admission.ts";
+import { lockMembershipMutations, membershipLockBusy } from "./auth-membership-lock.ts";
+import { MEMBER_ROLES } from "./auth-membership.ts";
 
 type Database = Pick<typeof db, "transaction">;
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Source = { userId: string; workspaceId: string };
 type Refusal = { ok: false; status: 400 | 403 | 409; error: string };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ROLES = ["owner", "operator", "member", "viewer"];
+const ROLES = [...MEMBER_ROLES];
 
 /** The caller supplies an already verified current actor. Scope the list by that user's active
  * memberships, never a destination supplied by the browser; if the source was revoked, return none. */
@@ -100,12 +102,13 @@ export async function switchAuthenticatedWorkspace(database: Database, source: S
   if (!UUID.test(targetWorkspaceId)) return { ok: false, status: 400, error: "Select a valid workspace." };
   try {
     return await database.transaction(async (tx): Promise<SwitchResult> => {
+      await lockMembershipMutations(tx);
       const [session] = await lockSession(tx, rawToken, source);
       if (!session) return denied();
       const active = await lockMemberships(tx, source.userId, [...new Set([source.workspaceId, targetWorkspaceId])]);
       const current = active.find(row => row.workspaceId === source.workspaceId);
       const target = active.find(row => row.workspaceId === targetWorkspaceId);
-      if (!current || !target || !ROLES.includes(current.role) || !ROLES.includes(target.role)) return denied();
+      if (!current || !target || !ROLES.some(role => role === current.role) || !ROLES.some(role => role === target.role)) return denied();
       if (source.workspaceId === targetWorkspaceId) return { ok: true, workspaceId: targetWorkspaceId, unchanged: true };
 
       const token = randomBytes(32).toString("base64url");
@@ -117,6 +120,7 @@ export async function switchAuthenticatedWorkspace(database: Database, source: S
     });
   } catch (error) {
     if (error instanceof SessionChanged) return { ok: false, status: 409, error: "Your session changed or expired. Sign in and retry." };
+    if (membershipLockBusy(error)) return { ok: false, status: 409, error: "Workspace membership is busy. Wait a moment and try again." };
     throw error;
   }
 }

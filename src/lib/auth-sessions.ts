@@ -8,7 +8,7 @@
  * reads re-check membership instead of trusting the session row that already exists.
  */
 
-import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { cookies } from "next/headers";
 import { db } from "@/db";
 import { events, memberships, sessions, users } from "@/db/schema";
@@ -17,6 +17,7 @@ import { loadAuthProviders, type AuthProvider } from "./auth-providers.ts";
 import type { MemberRole } from "./auth-membership.ts";
 import { loadEnrollmentPolicy, verifiedEnrollmentEmail } from "./auth-enrollment.ts";
 import { hashSessionToken, persistVerifiedSignIn } from "./auth-admission.ts";
+import { governWorkspaceMembership } from "./auth-member-governance.ts";
 
 export const sessionCookie = "arova_session";
 export const flowCookie = "arova_oauth";
@@ -117,26 +118,13 @@ export async function listPeople(workspaceId: string) {
   return rows.map(r => ({ ...r, sessions: sessionsBy.get(r.id) ?? 0 }));
 }
 
-/** Removing a person ends their live sessions; the next read of theirs comes back anonymous. */
-export async function removePerson(workspaceId: string, userId: string): Promise<{ ok: boolean; error?: string }> {
-  const [target] = await db.select().from(memberships).where(and(eq(memberships.workspaceId, workspaceId), eq(memberships.userId, userId), isNull(memberships.removedAt))).limit(1);
-  if (!target) return { ok: false, error: "That person is not a member of this workspace." };
-  if (target.role === "owner") {
-    const [{ count }] = await db.select({ count: sql<number>`count(*)::int` }).from(memberships).where(and(eq(memberships.workspaceId, workspaceId), eq(memberships.role, "owner"), isNull(memberships.removedAt)));
-    if (count <= 1) return { ok: false, error: "The last owner cannot be removed. Promote someone else first." };
-  }
-  await db.update(memberships).set({ removedAt: new Date() }).where(eq(memberships.id, target.id));
-  await db.delete(sessions).where(inArray(sessions.id, (await db.select({ id: sessions.id }).from(sessions).where(and(eq(sessions.workspaceId, workspaceId), eq(sessions.userId, userId)))).map(r => r.id)));
-  await db.insert(events).values({ workspaceId, agentId: null, type: "person.removed", detail: "A person was removed and their sessions ended" });
-  return { ok: true };
+/** The governance transaction rechecks this exact signed-in actor and preserves the last owner. */
+export async function removePerson(workspaceId: string, actor: Actor, userId: string): Promise<{ ok: boolean; error?: string }> {
+  const token = (await cookies()).get(sessionCookie)?.value;
+  return governWorkspaceMembership(db, workspaceId, actor, token, { kind: "remove", userId });
 }
 
-export async function setPersonRole(workspaceId: string, actor: Actor, userId: string, role: "owner" | "operator" | "viewer" | "member"): Promise<{ ok: boolean; error?: string }> {
-  if (actor.role !== "owner") return { ok: false, error: "Only the owner can change roles." };
-  const [target] = await db.select().from(memberships).where(and(eq(memberships.workspaceId, workspaceId), eq(memberships.userId, userId), isNull(memberships.removedAt))).limit(1);
-  if (!target) return { ok: false, error: "That person is not a member of this workspace." };
-  if (target.role === role) return { ok: true };
-  await db.update(memberships).set({ role }).where(eq(memberships.id, target.id));
-  await db.insert(events).values({ workspaceId, agentId: null, type: "person.role", detail: `${role}` });
-  return { ok: true };
+export async function setPersonRole(workspaceId: string, actor: Actor, userId: string, role: MemberRole): Promise<{ ok: boolean; error?: string }> {
+  const token = (await cookies()).get(sessionCookie)?.value;
+  return governWorkspaceMembership(db, workspaceId, actor, token, { kind: "role", userId, role });
 }

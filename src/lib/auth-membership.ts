@@ -2,7 +2,8 @@
  * missing membership: signing in again must never undo the owner's removal decision. */
 import { canBootstrapOwner, canEnrollOperator, type EnrollmentAttempt } from "./auth-enrollment.ts";
 
-export type MemberRole = "owner" | "operator" | "viewer" | "member";
+export const MEMBER_ROLES = ["owner", "operator", "viewer", "member"] as const;
+export type MemberRole = (typeof MEMBER_ROLES)[number];
 type ExistingMembership = { role: string; removedAt: Date | null };
 type Admission = { ok: true; role: MemberRole; write: "insert" | "promote" | "none" } | { ok: false; error: string };
 
