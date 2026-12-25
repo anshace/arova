@@ -323,6 +323,28 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
   return { text: answer, finish, usage };
 }
 
+export type UnaryCompletionInput = {
+  /** Resolves only to a successful unary model completion response. */
+  request: () => Promise<Response>;
+  inputTokens: number;
+  recordUsage: (input: number, output: number, exact: boolean) => Promise<unknown>;
+};
+
+/** Account for an observed completion response even when the body is unreadable or empty.
+ * A rejected request is not a completed model call; no usage or raw exception is invented. */
+export async function receiveUnaryCompletion(input: UnaryCompletionInput): Promise<{ status: "completed" | "failed"; text: string; finish: string }> {
+  let response: Response;
+  try { response = await input.request(); } catch { return { status: "failed", text: "", finish: "" }; }
+  let body: unknown = null;
+  try { body = await response.json(); } catch { /* No usable provider body. */ }
+  let text = "";
+  try { text = completionText(body); } catch { /* No usable assistant text. */ }
+  const counted = usageFromJson(body);
+  await input.recordUsage(counted?.input ?? input.inputTokens, counted?.output ?? estimateTokens(text), Boolean(counted));
+  const rawFinish = (body as { choices?: { finish_reason?: unknown }[] } | null)?.choices?.[0]?.finish_reason;
+  return { status: text ? "completed" : "failed", text, finish: typeof rawFinish === "string" ? rawFinish : "" };
+}
+
 export type CompletionStreamInput = {
   /** Resolves only to a successful completion response; the caller's abort reaches this request. */
   request: () => Promise<Response>;

@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { agents, approvals, delegations, messages } from "@/db/schema";
-import { completionMessage, completionText, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
+import { completionMessage, completionText, estimateTokens, loadProfiles, receiveUnaryCompletion, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
 import { loadSearchProfile } from "@/lib/web-search";
 import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, type ToolExecution } from "@/lib/tool-loop";
 import { ORG_SYSTEM, buildPeerPrompt, decollide, extractJsonObject, extractRoster, fallbackRoster, isOrgIntent, isTeamIntent, mentionConsult, parseRouting, parseTurn, resolvePeer, routingPrompt, type Roster, type Routing } from "@/lib/orchestration";
@@ -20,6 +20,7 @@ import { workerEnabled, schedulerIntervalSeconds } from "@/lib/worker-config";
 import { detectRoutineRequest } from "@/lib/routine-intent";
 import { receiveChatCompletion } from "@/lib/chat-stream";
 import { receiveUnaryHandoff } from "@/lib/handoff-reply";
+import { attemptConsultation, consultationFailureMessages, consultationNotice, UNANSWERED_CONSULTATION_REQUEST, withConsultationFailure, type ConsultFailure } from "@/lib/consultation";
 import { board } from "@/lib/board-payload";
 import { chatMessages, failureReply, maxDelegations, MEMORY_SYSTEM, notifyChannels, peersOf, quotaReply, readAttachments, recentTurns, recallMemories, requestTimeoutMs, requireBudget, savedSkillsBlock, vaultAuthorization, QuotaExceeded, streamTimeoutMs, type ChatAgent, type Peer, type Reply, type Turn } from "@/lib/board-core";
 
@@ -244,12 +245,14 @@ export async function consultPeer(
     }
   }
   await requireBudget(workspaceId, profile);
-  const response = await requestCompletion({ profile, messages: [{ role: "system", content: buildPeerPrompt({ name: peer.name, role: peer.role, instructions: peer.instructions }, question, asker.name) + gathered }], maxTokens: 700, stream: false, timeoutMs: requestTimeoutMs(), signal: chain.signal });
-  const body = await response.json();
-  const answer = completionText(body);
-  const counted = usageFromJson(body);
-  await recordUsage(workspaceId, profile.name, counted?.input ?? estimateTokens(question), counted?.output ?? estimateTokens(answer), Boolean(counted));
-  return answer;
+  const prompt = buildPeerPrompt({ name: peer.name, role: peer.role, instructions: peer.instructions }, question, asker.name) + gathered;
+  const result = await receiveUnaryCompletion({
+    request: () => requestCompletion({ profile, messages: [{ role: "system", content: prompt }], maxTokens: 700, stream: false, timeoutMs: requestTimeoutMs(), signal: chain.signal }),
+    inputTokens: estimateTokens(prompt),
+    recordUsage: (input, output, exact) => recordUsage(workspaceId, profile.name, input, output, exact),
+  });
+  if (result.status === "failed") throw new Error("The teammate did not return a usable answer.");
+  return result.text;
 }
 
 /** The peer's answer arrives as context the asking agent must weigh, not text to copy. */
@@ -427,6 +430,7 @@ async function maybeProposeMemories(workspaceId: string, agent: ChatAgent, asked
 export async function buildReply(workspaceId: string, agent: ChatAgent, history: Turn[]): Promise<Reply> {
   const plan = await planReply(workspaceId, agent, history);
   if (plan.kind === "reply") return plan.reply;
+  let consultFailure: ConsultFailure | null = null;
   try {
     const asked = history[history.length - 1]?.content ?? "";
     let decision = await routeDecision(asked, plan.consultPeers, plan.profile, workspaceId, plan.allowed, undefined, plan.handoffPeers);
@@ -472,25 +476,38 @@ export async function buildReply(workspaceId: string, agent: ChatAgent, history:
     let chat: ModelMessage[] = plan.chat;
     let hop: { peer: Peer; question: string; answer: string } | null = null;
     if (peer && decision.action === "consult" && decision.question) {
-      hop = { peer, question: decision.question, answer: await consultPeer(workspaceId, agent, peer, decision.question, { depth: 1, visited: [agent.id, peer.id], send: () => {} }) };
-      chat = integrateMessages(plan.chat, peer, hop.question, hop.answer);
+      const question = decision.question;
+      const consultation = await attemptConsultation({
+        name: peer.name, question,
+        request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, visited: [agent.id, peer.id], send: () => {} }),
+      });
+      if (consultation.status === "answered") {
+        hop = { peer, question, answer: consultation.answer };
+        chat = integrateMessages(plan.chat, peer, hop.question, hop.answer);
+      } else if (consultation.status === "unavailable") {
+        consultFailure = consultation.failure;
+        chat = consultationFailureMessages(plan.chat, consultFailure);
+      }
     }
     if (plan.toolLoop && plan.tools.length) {
       const result = await runAgentToolLoop(workspaceId, agent, plan, chat, () => {});
-      return { content: result.content, kind: "message", metadata: toolLoopMetadata(result, plan.profile, hop, plan.memory) };
+      return withConsultationFailure({ content: result.content, kind: "message", metadata: toolLoopMetadata(result, plan.profile, hop, plan.memory) }, consultFailure);
     }
     await requireBudget(workspaceId, plan.profile);
     const response = await requestCompletion({ profile: plan.profile, messages: chat, maxTokens: tokenBudgetFor(plan.caps), stream: false, timeoutMs: requestTimeoutMs() });
     const replyBody = await response.json();
     const rawContent = completionText(replyBody);
     const counted = usageFromJson(replyBody);
-    await recordUsage(workspaceId, plan.profile.name, counted?.input ?? plan.inputTokens, counted?.output ?? estimateTokens(rawContent), Boolean(counted));
+    await recordUsage(workspaceId, plan.profile.name, counted?.input ?? estimateTokens(chat.map(m => m.content).join("")), counted?.output ?? estimateTokens(rawContent), Boolean(counted));
     const stripped = parseTurn(rawContent);
+    if (consultFailure && stripped.consult && !stripped.text.trim()) {
+      return withConsultationFailure({ content: UNANSWERED_CONSULTATION_REQUEST, kind: "provider_error", metadata: { provider: plan.profile.name, model: plan.profile.model } }, consultFailure);
+    }
     const content = stripped.text || (stripped.consult ? `I asked ${stripped.consult.agent}: ${stripped.consult.question}` : rawContent);
-    return { content, kind: "message", metadata: { provider: plan.profile.name, model: plan.profile.model, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}), ...(plan.memory.count ? { memory: plan.memory } : {}) } };
+    return withConsultationFailure({ content, kind: "message", metadata: { provider: plan.profile.name, model: plan.profile.model, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}), ...(plan.memory.count ? { memory: plan.memory } : {}) } }, consultFailure);
   } catch (error) {
-    if (error instanceof QuotaExceeded) return quotaReply(error.profile);
-    return failureReply(plan.profile, error);
+    if (error instanceof QuotaExceeded) return withConsultationFailure(quotaReply(error.profile), consultFailure);
+    return withConsultationFailure(failureReply(plan.profile, error), consultFailure);
   }
 }
 
@@ -521,6 +538,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
 
       void (async () => {
         let profile: ProviderProfile | null = null;
+        let consultFailure: ConsultFailure | null = null;
         try {
           const history = await recentTurns(workspaceId, agentId);
           const plan = await planReply(workspaceId, agent, history);
@@ -535,9 +553,10 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           send({ type: "start", provider: profile.name, label: profile.label, model: profile.model });
           // A handoff is billed to whoever actually answered, not to the agent that was addressed.
           const persist = async (reply: Reply, chargedTo: string = profile!.name, counted?: { input: number; output: number } | null, record = true) => {
-            const [row] = await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...reply }).returning();
+            const presented = withConsultationFailure(reply, consultFailure);
+            const [row] = await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...presented }).returning();
             if (record) await recordUsage(workspaceId, chargedTo, counted?.input ?? plan.inputTokens, counted?.output ?? estimateTokens(reply.content), Boolean(counted));
-            send({ type: "reply", reply });
+            send({ type: "reply", reply: presented });
             if ((reply.kind === "message" || !reply.kind) && !reply.metadata.incomplete && !reply.metadata.unconfigured) await maybeProposeMemories(workspaceId, agent, asked, reply.content);
             return row;
           };
@@ -614,10 +633,21 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           let hop: { peer: Peer; question: string; answer: string } | null = null;
           if (peer && decision.action === "consult" && decision.question) {
             send({ type: "consult", from: agent.name, to: peer.name, role: peer.role, question: decision.question });
-            hop = { peer, question: decision.question, answer: await consultPeer(workspaceId, agent, peer, decision.question, { depth: 1, visited: [agent.id, peer.id], send: () => {}, signal: stop.signal }) };
+            const question = decision.question;
+            const consultation = await attemptConsultation({
+              name: peer.name, question,
+              request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, visited: [agent.id, peer.id], send: () => {}, signal: stop.signal }),
+              stopped: () => closed,
+            });
+            if (consultation.status === "stopped") {
+              await audit(workspaceId, agent.id, "chat.stopped", "Stopped during consultation; no lead reply was started.");
+              return;
+            }
+            if (consultation.status === "answered") hop = { peer, question, answer: consultation.answer };
+            else consultFailure = consultation.failure;
           }
 
-          const finalMessages = hop ? integrateMessages(plan.chat, hop.peer, hop.question, hop.answer) : plan.chat;
+          const finalMessages = hop ? integrateMessages(plan.chat, hop.peer, hop.question, hop.answer) : consultationFailureMessages(plan.chat, consultFailure);
           if (plan.toolLoop && plan.tools.length) {
             try {
               const result = await runAgentToolLoop(workspaceId, agent, plan, finalMessages, send, { signal: stop.signal, shouldStop: () => closed });
@@ -626,8 +656,9 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
                 return;
               }
               if (!result.content.trim()) throw new Error("The tool loop returned no text.");
-              send({ type: "delta", text: result.content });
-              await persist({ content: result.content, kind: "message", metadata: toolLoopMetadata(result, profile, hop, plan.memory) }, profile.name, null, false);
+              const reply = { content: result.content, kind: "message", metadata: toolLoopMetadata(result, profile, hop, plan.memory) };
+              send({ type: "delta", text: withConsultationFailure(reply, consultFailure).content });
+              await persist(reply, profile.name, null, false);
               return;
             } catch (error) {
               // The abort is the reader's own action, not a provider failure worth storing.
@@ -648,6 +679,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
             await persist(quotaReply(profile), profile.name, null, false);
             return;
           }
+          let noticeStreamed = false;
           const replyMetadata = { provider: profile.name, model: profile.model, ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}), ...(plan.memory.count ? { memory: plan.memory } : {}) };
           const received = await receiveChatCompletion({
             request: () => requestCompletion({
@@ -658,7 +690,13 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
               timeoutMs: streamTimeoutMs(),
               signal: stop.signal,
             }),
-            onText: text => send({ type: "delta", text }),
+            onText: text => {
+              if (consultFailure && !noticeStreamed) {
+                noticeStreamed = true;
+                send({ type: "delta", text: consultationNotice(consultFailure) + "\n\n" });
+              }
+              send({ type: "delta", text });
+            },
             stopped: () => closed,
             inputTokens: estimateTokens(finalMessages.map(m => m.content).join("")),
             metadata: replyMetadata,
@@ -675,6 +713,10 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
           // Belt and braces: if a model still emits a directive, show what it said around it
           // rather than a raw JSON blob.
           const cleaned = parseTurn(answer.trim());
+          if (consultFailure && cleaned.consult && !cleaned.text.trim()) {
+            await persist({ content: UNANSWERED_CONSULTATION_REQUEST, kind: "provider_error", metadata: replyMetadata }, profile.name, null, false);
+            return;
+          }
           const finalText = (cleaned.text || (cleaned.consult ? `I asked ${cleaned.consult.agent}: ${cleaned.consult.question}` : "")).trim();
           if (!finalText) throw new Error("Provider returned no text");
           const row = await persist({ content: finalText, kind: "message", metadata: { ...replyMetadata, ...(truncated ? { incomplete: true, truncated: true } : {}) } }, profile.name, null, false);
@@ -684,7 +726,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
             // A reader who left mid-flight caused the abort; storing "provider error" would blame
             // the model for the human's own Stop.
           } else if (profile) {
-            const notice = failureReply(profile, error);
+            const notice = withConsultationFailure(failureReply(profile, error), consultFailure);
             await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...notice });
             send({ type: "reply", reply: notice });
           } else {
