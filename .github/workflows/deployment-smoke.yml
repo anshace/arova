@@ -27,6 +27,7 @@ on:
       - "src/lib/attachment-integrity.ts"
       - "src/lib/queue-heartbeat.ts"
       - "src/lib/queue-worker-config.ts"
+      - "src/lib/retention-policy.ts"
       - "src/worker/**"
       - "scripts/attachments-check.ts"
       - "scripts/worker-*.mjs"

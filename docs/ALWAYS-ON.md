@@ -215,6 +215,14 @@ or retention deletion, with the setting name and supported range. Valid configur
 numbers are preserved, not silently clamped. Per-workspace retention settings still override
 the environment fallback; an expired running lease remains an uncertainty signal, never automatic replay.
 
+**Workspace retention:** blank fields (`NULL` in storage) inherit the deployment's configured
+retention days; explicitly enter `0` to keep that category forever even when the deployment
+has a positive retention default. Positive whole days override the deployment independently
+for events and usage. Existing `NULL` settings are unchanged; review old blank settings if you
+expected keep-forever on a server with positive environment defaults. No schema migration or
+retention sweep is needed to save an override. A running worker applies the stored policy on its
+normal sweep; deleted records cannot be recovered without a backup.
+
 ## Honest limits
 
 * **Authentication:** OIDC accounts, revocable sessions and workspace memberships exist. Set
