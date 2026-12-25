@@ -317,6 +317,13 @@ export default function Workbench() {
   const suiteSetupWarning = suiteCallCeilingWarning(suiteForm.taskIds.length, suiteForm.callCeiling);
   const [researchId, setResearchId] = useState<string | null>(null);
   const [researchForm, setResearchForm] = useState({ name: "", question: "", agentId: "", teamId: "" });
+  const [researchSaveFailed, setResearchSaveFailed] = useState(false);
+  const researchSaveTicket = useRef(0);
+  const dismissResearch = () => {
+    researchSaveTicket.current += 1;
+    setResearchSaveFailed(false);
+    setDialog(null);
+  };
   const [goalForm, setGoalForm] = useState({ title: "", description: "", successCriteria: "", cadence: "Every day at 8:00 AM" });
   const [watchForm, setWatchForm] = useState({ title: "", url: "", condition: "changed", comparator: "", cadence: "Every hour", goalId: "" });
   const [watchForGoal, setWatchForGoal] = useState<string | null>(null);
@@ -2397,20 +2404,28 @@ export default function Workbench() {
       </form>
     </AccessibleDialog>}
 
-    {dialog && dialog !== "agent" && dialog !== "routine" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
-      {dialog === "research" && <form className="dialog" onSubmit={async e => {
+    {dialog === "research" && <AccessibleDialog labelledBy="create-research-title" onDismiss={dismissResearch}>
+      <form aria-busy={busy || undefined} onSubmit={async e => {
         e.preventDefault();
+        if (busy || !researchForm.name.trim()) return;
+        const ticket = ++researchSaveTicket.current;
+        setResearchSaveFailed(false);
         const r = await act("createResearchProject", { name: researchForm.name, question: researchForm.question, ...(researchForm.agentId ? { agentId: researchForm.agentId } : {}), ...(researchForm.teamId ? { teamId: researchForm.teamId } : {}) }, "Research project created");
-        if (r) { setDialog(null); setResearchId(String((r as { projectId?: string }).projectId ?? "")); setPane("research"); setResearchForm({ name: "", question: "", agentId: "", teamId: "" }); }
+        if (ticket !== researchSaveTicket.current) return;
+        if (r) { dismissResearch(); setResearchId(String((r as { projectId?: string }).projectId ?? "")); setPane("research"); setResearchForm({ name: "", question: "", agentId: "", teamId: "" }); }
+        else setResearchSaveFailed(true);
       }}>
-        <div className="dialog-top"><span className="mark"><BookOpen size={14} /></span><h2>New research project</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="rs-name">Name</label><input id="rs-name" maxLength={80} placeholder="Q4 pricing" value={researchForm.name} onChange={e => setResearchForm({ ...researchForm, name: e.target.value })} /></div>
+        <div className="dialog-top"><span className="mark"><BookOpen size={14} /></span><h2 id="create-research-title">New research project</h2><button type="button" className="icon-btn x" onClick={dismissResearch} aria-label="Close"><X size={15} /></button></div>
+        <div className="field"><label htmlFor="rs-name">Name</label><input id="rs-name" required data-dialog-initial-focus maxLength={80} placeholder="Q4 pricing" value={researchForm.name} onChange={e => setResearchForm({ ...researchForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="rs-q">Question</label><textarea id="rs-q" rows={3} maxLength={1000} placeholder="What do competitors charge per seat, and what is included?" value={researchForm.question} onChange={e => setResearchForm({ ...researchForm, question: e.target.value })} /></div>
         <div className="field"><label htmlFor="rs-agent">Seat (optional)</label><select id="rs-agent" value={researchForm.agentId} onChange={e => setResearchForm({ ...researchForm, agentId: e.target.value })}><option value="">Unassigned</option>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
         <div className="field"><label htmlFor="rs-team">Organisation (optional)</label><select id="rs-team" value={researchForm.teamId} onChange={e => setResearchForm({ ...researchForm, teamId: e.target.value })}><option value="">None</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={busy || !researchForm.name.trim()}>Create project</button></div>
-      </form>}
+        {researchSaveFailed && <p className="hint" role="alert">Could not confirm creation. Your entries are still here; check the project list before trying again.</p>}
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissResearch}>Cancel</button><button className="primary" type="submit" disabled={busy || !researchForm.name.trim()}>Create project</button></div>
+      </form>
+    </AccessibleDialog>}
 
+    {dialog && dialog !== "agent" && dialog !== "routine" && dialog !== "research" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
       {dialog === "team" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createEmptyTeam", teamForm, `${teamForm.name} created`); if (r) { setDialog(null); setOrgTab("teams"); setOrgSel(String((r as { teamId?: string }).teamId ?? "")); setPane("org"); setTeamForm({ name: "", brief: "" }); } }}>
         <div className="dialog-top"><span className="mark"><Network size={14} /></span><h2>New team</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="field"><label htmlFor="tn">Team name</label><input id="tn" required maxLength={60} placeholder="Growth" value={teamForm.name} onChange={e => setTeamForm({ ...teamForm, name: e.target.value })} /></div>
