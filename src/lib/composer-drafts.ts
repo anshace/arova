@@ -51,6 +51,17 @@ export function updateComposerDraft(session: DraftSession, address: DraftAddress
   return { ...session, drafts };
 }
 
+/** Remove only the queued reference; this does not remove server-stored bytes or sent messages. */
+export function removeComposerAttachment(draft: ComposerDraft, id: string): ComposerDraft {
+  if (!draft.files.some(file => file.id === id)) return draft;
+  return { ...draft, files: draft.files.filter(file => file.id !== id) };
+}
+
+/** resendFromMessage accepts text, not attachment refs. Do not silently discard queued files. */
+export function branchBlocksAttachments(draft: ComposerDraft): boolean {
+  return !!draft.branching && draft.files.length > 0;
+}
+
 /** On failure, recover the submitted draft if the user has not already started another.
  * Never overwrite a new draft typed while the previous request was running. */
 export function recoverComposerDraft(current: ComposerDraft, submitted: ComposerDraft): ComposerDraft {

@@ -24,7 +24,7 @@ import { authenticatedRestoreAvailability } from "@/lib/restore-availability";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
-import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
+import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, removeComposerAttachment, branchBlocksAttachments, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
 import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
 import { newLiveTurn, liveTurnInSession, liveTurnForConversation, updateLiveTurn, invalidateTurnRequest, sameEpoch, hasStoredPending, type LiveTurn, type TurnOrigin, type TurnRequest } from "@/lib/live-turn";
 
@@ -245,6 +245,7 @@ export default function Workbench() {
     : !pane ? addressFor("agent", activeSeatId) : null;
   const activeDraft = readComposerDraft(draftSession, draftAddress);
   const { text: draft, files: pendingFiles, branching } = activeDraft;
+  const branchAttachmentsBlocked = branchBlocksAttachments(activeDraft);
   const updateDraftAt = (address: DraftAddress | null, update: (current: ComposerDraft) => ComposerDraft) =>
     setDraftSession(session => updateComposerDraft(session, address, update));
   const setDraft = (next: string | ((current: string) => string)) =>
@@ -992,6 +993,10 @@ export default function Workbench() {
     e.preventDefault();
     const content = draft.trim();
     if (!content || busy || turnRequest.current || agent?.status !== "ACTIVE" || !draftAddress) return;
+    if (branchAttachmentsBlocked) {
+      setToast("Re-asks cannot include attachments. Remove the files or send as a new message.");
+      return;
+    }
     const address = draftAddress;
     const submitted = activeDraft;
     updateDraftAt(address, emptyComposerDraft);
@@ -2076,19 +2081,32 @@ export default function Workbench() {
       {!pane && agent && <>
         {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Answering below" : "Latest reply"}</button>}
         <form className="composer" onSubmit={submit} style={hue}>
-          {branching && <div className="composer-files"><span className="chip waiting"><i />Re-asking earlier message</span><button type="button" className="ghost" onClick={() => updateDraftAt(draftAddress, current => ({ ...current, branching: null }))}>Send as new message</button></div>}
-          {pendingFiles.length > 0 && <div className="composer-files">{pendingFiles.map(f => <span className="chip waiting" key={f.id} style={{ marginRight: 6 }}><i />{f.name} · {Math.round(f.size / 1024)} KB</span>)}</div>}
+          {branching && <div className="composer-files">
+            <span className="chip waiting"><i />Re-asking earlier message</span>
+            <button type="button" className="ghost" onClick={() => updateDraftAt(draftAddress, current => ({ ...current, branching: null }))}>Send as new message</button>
+            <span className="composer-file-hint" id="branch-attachments-hint" role={branchAttachmentsBlocked ? "status" : undefined}>A re-ask cannot include attachments.{branchAttachmentsBlocked ? " Remove the queued files or choose Send as new message." : " Choose Send as new message to attach files."}</span>
+          </div>}
+          {pendingFiles.length > 0 && <div className="composer-files" role="group" aria-label="Queued attachments">{pendingFiles.map(f => <span className="attachment-chip" key={f.id}>
+            <span>{f.name} · {Math.round(f.size / 1024)} KB</span>
+            <button className="attachment-remove" type="button" aria-label={`Remove ${f.name} from draft`} title="Remove from this draft" onClick={e => {
+              const button = e.currentTarget;
+              const buttons = [...(button.closest(".composer-files")?.querySelectorAll<HTMLButtonElement>(".attachment-remove") ?? [])];
+              const next = buttons[buttons.indexOf(button) + 1] ?? buttons[buttons.indexOf(button) - 1] ?? button.form?.querySelector<HTMLTextAreaElement>("textarea:not(:disabled)") ?? sheetRef.current;
+              updateDraftAt(draftAddress, current => removeComposerAttachment(current, f.id));
+              next?.focus({ preventScroll: true });
+            }}><X size={14} aria-hidden="true" /></button>
+          </span>)}</div>}
           <div className="composer-box">
-            <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`}
+            <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`} aria-describedby={branching ? "branch-attachments-hint" : undefined}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
             {activeTurn
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button>
               : <>
-                <button className="icon-btn" type="button" title="Attach files (images for a vision model, text for the prompt)" disabled={busy} onClick={() => document.getElementById("composer-files-input")?.click()}><Plus size={15} /></button>
+                <button className="icon-btn" type="button" title={branching ? "Re-asks cannot include attachments. Choose Send as new message." : "Attach files (images for a vision model, text for the prompt)"} disabled={busy || !!branching} onClick={() => document.getElementById("composer-files-input")?.click()}><Plus size={15} /></button>
                 <button className="icon-btn" type="button" title="Dictate — the transcript lands in the draft box for review" disabled={busy} onClick={() => void toggleDictation()}>{dictating ? <Square size={15} fill="currentColor" /> : <Mic size={15} />}</button>
-                <input id="composer-files-input" type="file" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/csv,application/xml" onChange={e => { void pickFiles(e.target.files); e.target.value = ""; }} />
-                <button className="send" type="submit" disabled={busy || !draft.trim() || agent.status !== "ACTIVE"} aria-label="Send message"><ArrowRight size={17} /></button>
+                <input id="composer-files-input" type="file" multiple hidden disabled={!!branching} accept="image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/csv,application/xml" onChange={e => { void pickFiles(e.target.files); e.target.value = ""; }} />
+                <button className="send" type="submit" disabled={busy || branchAttachmentsBlocked || !draft.trim() || agent.status !== "ACTIVE"} aria-label="Send message"><ArrowRight size={17} /></button>
               </>}
           </div>
           <div className="composer-bar">
