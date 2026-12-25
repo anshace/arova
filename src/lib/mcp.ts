@@ -99,10 +99,10 @@ export function redactArguments(args: Record<string, unknown>): Record<string, u
 
 /** A transport endpoint resolved from a seat's server config. The credential LABEL rides; the
  * secret itself is resolved from the vault at call time and never stored here. */
-export type McpEndpoint = { url: string; authorization?: string; credentialLabel?: string };
+export type McpEndpoint = { url: string; ephemeralSession?: true; authorization?: string; credentialLabel?: string };
 
 /** Streamable HTTP first (spec 17c); stdio has no URL in this process and is refused. */
-export function mcpEndpointFromConfig(server: { name: string; transport: string; url?: string }, credentialsByServer: Record<string, string>): McpEndpoint | null {
+export function mcpEndpointFromConfig(server: { name: string; transport: string; url?: string; ephemeralSession?: boolean }, credentialsByServer: Record<string, string>): McpEndpoint | null {
   if (server.transport !== "http" || !server.url) return null;
   let url: URL;
   try {
@@ -111,8 +111,10 @@ export function mcpEndpointFromConfig(server: { name: string; transport: string;
     return null;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (server.ephemeralSession === true && (url.username || url.password || url.search || url.hash ||
+      (url.protocol !== "https:" && !["127.0.0.1","[::1]","localhost"].includes(url.hostname)))) return null;
   const credentialLabel = credentialsByServer[server.name];
-  return { url: server.url, ...(credentialLabel ? { credentialLabel } : {}) };
+  return { url: server.url, ...(server.ephemeralSession === true ? { ephemeralSession: true } : {}), ...(credentialLabel ? { credentialLabel } : {}) };
 }
 
 type McpResponse = { jsonrpc: "2.0"; id: number; result?: Record<string, unknown>; error?: { code: number; message: string } };
@@ -154,12 +156,8 @@ export function parseMcpSseResponse(text: string, expectedId: number): McpRespon
   return frame();
 }
 
-/**
- * Streamable-HTTP transport, stateless v1: every call is a self-contained POST and no session id
- * is persisted — a server that requires sessions fails honestly at discovery, which the UI shows
- * as dormant rather than pretending the server contributes tools.
- */
-async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: number; method: string; params: unknown }, authorization: string | undefined, timeoutMs: number): Promise<McpResponse> {
+/** Shared bounded JSON/SSE request transport. Redirects are never followed. */
+async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: number; method: string; params: unknown }, authorization: string | undefined, timeoutMs: number, sessionOptions?: { headers?: Record<string,string>; onHeaders?: (headers:Headers) => void }): Promise<McpResponse> {
   const res = await fetch(endpoint.url, {
     method: "POST",
     // A configured endpoint is the destination for credentials and tool arguments. Do not
@@ -169,6 +167,7 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       ...(authorization ? { authorization } : {}),
+      ...sessionOptions?.headers,
     },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
@@ -179,6 +178,13 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
     throw new Error(`MCP server answered HTTP ${res.status}`);
   }
   const contentType = res.headers.get("content-type") ?? "";
+  try {
+    sessionOptions?.onHeaders?.(res.headers);
+    const returnedSession = res.headers.get("Mcp-Session-Id");
+    if (sessionOptions?.headers && returnedSession !== null && returnedSession !== sessionOptions.headers["Mcp-Session-Id"])
+      throw new Error("MCP session changed unexpectedly");
+    if (sessionOptions && !["application/json", "text/event-stream"].includes(contentType.split(";")[0].trim().toLowerCase())) throw new Error("MCP session returned an unsupported content type");
+  } catch (error) { void res.body?.cancel().catch(() => {}); throw error; }
   const text = await readBoundedProviderText(res);
   if (contentType.includes("text/event-stream")) {
     const frame = parseMcpSseResponse(text, payload.id);
@@ -194,7 +200,12 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 /** Discovery = initialize + tools/list. Bounded by the caller's timeout; failures are honest. */
-export async function mcpDiscoverTools(endpoint: McpEndpoint, authorization: string | undefined, timeoutMs = 10_000): Promise<McpTool[]> {
+export async function mcpDiscoverTools(endpoint: McpEndpoint, authorization: string | undefined, timeoutMs = 10_000, scope?: McpOperationScope): Promise<McpTool[]> {
+  if (endpoint.ephemeralSession) {
+    if (!scope) throw new Error("MCP discovery requires a current seat scope");
+    const invocation = await openMcpInvocation(endpoint, authorization, scope, timeoutMs);
+    try { return invocation.tools; } finally { await invocation.close(); }
+  }
   const init = await mcpRequest(endpoint, { jsonrpc: "2.0", id: nextId++, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "arova", version: "1.0" } } }, authorization, timeoutMs);
   if (init.error) throw new Error(`MCP initialize refused: ${init.error.message}`);
   const list = await mcpRequest(endpoint, buildToolsListRequest(), authorization, timeoutMs);
@@ -205,6 +216,7 @@ export async function mcpDiscoverTools(endpoint: McpEndpoint, authorization: str
 
 /** One tool call. Protocol and application errors surface as failures, not fabricated results. */
 export async function mcpCallTool(endpoint: McpEndpoint, name: string, args: Record<string, unknown>, authorization: string | undefined, timeoutMs = 20_000): Promise<string> {
+  if (endpoint.ephemeralSession) throw new Error("MCP session invocation requires current discovery and authorization");
   const response = await mcpRequest(endpoint, buildToolsCallRequest(name, args), authorization, timeoutMs);
   const text = parseToolResult(response);
   if (text === null) {
@@ -213,4 +225,92 @@ export async function mcpCallTool(endpoint: McpEndpoint, name: string, args: Rec
     throw new Error("MCP tool returned a malformed result");
   }
   return text;
+}
+
+export type McpOperationScope = { workspaceId: string; seatId: string; grantIsCurrent?: () => Promise<boolean> };
+export type McpInvocation = {
+  tools: McpTool[];
+  call(name: string, args: Record<string, unknown>, currentScope: McpOperationScope): Promise<string>;
+  close(): Promise<void>;
+};
+
+/** No process/session cache. The header exists only inside a single operation and is never serialised.
+ * A fresh operation must rediscover its exact roster; a failed or terminated call is never replayed. */
+export async function openMcpInvocation(endpoint: McpEndpoint, authorization: string | undefined,
+  scope: McpOperationScope, timeoutMs = 10_000): Promise<McpInvocation> {
+  const workspaceId = scope.workspaceId, seatId = scope.seatId;
+  if (!workspaceId || !seatId) throw new Error("MCP operation scope is unavailable");
+  const local = { ...endpoint };
+  if (local.ephemeralSession && !mcpEndpointFromConfig({name:"bound",transport:"http",url:local.url,ephemeralSession:true},{}))
+    throw new Error("MCP session requires a supported endpoint");
+  const grantIsCurrent = scope.grantIsCurrent;
+  if (local.ephemeralSession && (!grantIsCurrent || !await grantIsCurrent())) throw new Error("MCP configuration or authorization changed");
+  let closed = false, dispatched = false;
+  const deadline = Date.now() + 30_000;
+  let session: string | undefined;
+  const headers = () => ({
+    ...(authorization ? { authorization } : {}), accept: "application/json, text/event-stream",
+    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, ...(session ? { "Mcp-Session-Id": session } : {}),
+  });
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (!session) return;
+    const cleanup = headers(); session = undefined;
+    if (!grantIsCurrent || !await grantIsCurrent().catch(() => false)) return;
+    // A server may refuse session deletion. The local caller cannot reuse the session regardless.
+    try { const r = await fetch(local.url,{method:"DELETE",headers:cleanup,redirect:"manual",signal:AbortSignal.timeout(1500)});
+      void r.body?.cancel().catch(() => {}); } catch { /* no cleanup replay */ }
+  };
+  const assertLive = () => { if (closed || (local.ephemeralSession && Date.now() >= deadline)) throw new Error("MCP operation expired"); };
+  try {
+    let tools: McpTool[];
+    if (!local.ephemeralSession) {
+      tools = await mcpDiscoverTools(local,authorization,timeoutMs);
+    } else {
+      // Only accept this explicitly supported protocol revision and a bounded visible session handle.
+      const initialized = await mcpRequest(local, { jsonrpc:"2.0",id:nextId++,method:"initialize",
+        params:{protocolVersion:MCP_PROTOCOL_VERSION, capabilities:{}, clientInfo:{name:"arova",version:"1.0"}} },
+        authorization,timeoutMs,{ onHeaders: h => {
+          const value = h.get("Mcp-Session-Id");
+          if (value !== null && !/^[\x21-\x7e]{16,256}$/.test(value)) throw new Error("MCP session header was invalid");
+          session = value ?? undefined;
+        } });
+      if (initialized.error || initialized.result?.protocolVersion !== MCP_PROTOCOL_VERSION ||
+          !isRecord(initialized.result?.capabilities) || !isRecord(initialized.result.capabilities.tools)) {
+        throw new Error("MCP server did not negotiate the supported tools protocol");
+      }
+      assertLive();
+      const notification = await fetch(local.url, {method:"POST",redirect:"manual",headers:{...headers(),"content-type":"application/json"},
+        body:JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"}),signal:AbortSignal.timeout(timeoutMs)});
+      void notification.body?.cancel().catch(()=>{});
+      if (notification.status !== 202) throw new Error("MCP initialization notification was not accepted");
+      assertLive();
+      const list = await mcpRequest(local,buildToolsListRequest(),authorization,timeoutMs,{ headers:headers() });
+      if (list.error || !Array.isArray(list.result?.tools) || list.result.nextCursor) throw new Error("MCP session returned an unsupported tool list");
+      const secret=session;
+      tools=parseToolList(list).filter(tool=>!secret || !tool.name.includes(secret)).map(tool=>
+        secret ? {...tool,description:tool.description.replaceAll(secret,"[redacted]")} : tool);
+    }
+    assertLive();
+    const allowed = new Set<string>(), duplicates = new Set<string>();
+    for (const tool of tools) { if (allowed.has(tool.name)) duplicates.add(tool.name); else allowed.add(tool.name); }
+    for (const name of duplicates) allowed.delete(name);
+    return {tools,close,async call(name,args,currentScope) {
+      if(dispatched || !allowed.has(name) || currentScope.workspaceId!==workspaceId || currentScope.seatId!==seatId)
+        throw new Error("MCP invocation does not match the current scope and discovered tool");
+      dispatched = true;
+      assertLive();
+      if (!local.ephemeralSession) return mcpCallTool(local,name,args,authorization);
+      if (!grantIsCurrent || !await grantIsCurrent()) {
+        // Drop the old grant without contacting a revoked endpoint again.
+        session=undefined; closed=true; throw new Error("MCP configuration or authorization changed");
+      }
+      assertLive();
+      const result = await mcpRequest(local,buildToolsCallRequest(name,args),authorization,20_000,{headers:headers()});
+      const text=parseToolResult(result);
+      if (text===null) throw new Error("MCP session tool failed or returned an invalid result");
+      return session ? text.replaceAll(session,"[redacted]") : text;
+    }};
+  } catch (error) { await close(); throw error; }
 }
