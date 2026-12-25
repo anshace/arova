@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runSuiteTasks, suitePassRate } from "./suite.ts";
+import { runSuiteTasks, suiteCallCeilingWarning, suitePassRate } from "./suite.ts";
 
 test("a suite stops at the call ceiling without starting the next task", async () => {
   const started: string[] = [];
@@ -45,4 +45,13 @@ test("a zero ceiling starts nothing", async () => {
   assert.equal(calls, 0);
   assert.equal(result.status, "STOPPED_AT_CEILING");
   assert.equal(result.counts.modelCalls, 0);
+});
+
+test("call-ceiling setup warning identifies impossible full scored coverage without promising success", () => {
+  assert.equal(suiteCallCeilingWarning(0, 1), null);
+  assert.equal(suiteCallCeilingWarning(10, 10), null);
+  assert.equal(suiteCallCeilingWarning(10, 50), null);
+  assert.match(suiteCallCeilingWarning(10, 9) ?? "", /10 tasks and a 9-call ceiling.*at least 10/);
+  assert.match(suiteCallCeilingWarning(2, 1.9) ?? "", /2 tasks and a 1-call ceiling/);
+  assert.match(suiteCallCeilingWarning(51, 50) ?? "", /at most 50 tasks.*smaller suites/);
 });

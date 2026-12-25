@@ -4,6 +4,7 @@
  */
 import { loadAuthProviders } from "./auth-providers.ts";
 import { enrollmentDiagnostics } from "./auth-enrollment.ts";
+import { evalGateThreshold } from "./eval-gate-config.ts";
 import { hasCredentialKey } from "./credentials.ts";
 import { apiKeyFor, loadProfiles, type Env } from "./model-gateway.ts";
 import { loadSearchProfile } from "./web-search.ts";
@@ -88,6 +89,7 @@ export function installationPreflight(env: Env): DoctorReport {
   const checks: SetupItem[] = [
     { id: "database", state: dbState, blocker: dbState !== configured, nextCheck: "Set DATABASE_URL for a dedicated PostgreSQL database; then run db:check and verify its schema separately." },
     { id: "model", state: modelState, blocker: false, nextCheck: "Configure a built-in or custom Chat Completions profile; verify a harmless provider-backed reply." },
+    { id: "eval-gate", state: evalGateThreshold(env.EVAL_GATE_MIN_PASS) === null ? "incomplete" : configured, blocker: false, nextCheck: "Set EVAL_GATE_MIN_PASS to a fraction from 0 to 1 (default 0.9). Run npm run evals -- --require-complete against an intended test installation; Doctor cannot verify suite coverage or model results." },
     { id: "sign-in", state: signInState, blocker: requiredSignIn && !usableSignInConfig, nextCheck: "Configure AUTH_PROVIDERS and the named OIDC client credentials/issuer; verify sign-in, membership and sign-out." },
     ...enrollmentChecks(env),
     { id: "vault", state: vaultState, blocker: false, nextCheck: "Use a 32-byte hexadecimal CREDENTIAL_ENCRYPTION_KEY shared by the app and delivery worker; test the intended integration." },

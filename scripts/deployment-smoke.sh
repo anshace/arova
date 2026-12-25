@@ -44,12 +44,14 @@ restore=(env "AROVA_ATTACHMENTS_DIR=$restore_dir" docker compose -p "$restore_pr
   -f deploy/docker-compose.yml -f deploy/docker-compose.attachments.yml)
 env_created=0
 restore_created=0
+restore_image_tag="$restore_project-app"
+restore_image_id=""
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   set +e
-  local down_rc=0 restore_down_rc=0
+  local down_rc=0 restore_down_rc=0 alias_rc=0 current_alias_id
   if (( restore_created )); then
     if (( rc != 0 )); then
       "${restore[@]}" ps -a
@@ -57,6 +59,19 @@ cleanup() {
     fi
     "${restore[@]}" down --volumes --remove-orphans --timeout 10
     restore_down_rc=$?
+  fi
+  # Untag only the unique alias created from the verified source image by this run. Never
+  # delete by image ID or remove a tag that now points to a different artifact.
+  if (( restore_down_rc == 0 )) && [[ -n "$restore_image_id" ]]; then
+    current_alias_id="$(docker image inspect --format '{{.Id}}' "$restore_image_tag" 2>/dev/null)"
+    if [[ "$current_alias_id" == "$restore_image_id" ]]; then
+      docker image rm "$restore_image_tag"
+      alias_rc=$?
+    else
+      echo "deployment smoke: recovery image alias changed; refusing to remove it" >&2
+      alias_rc=1
+    fi
+    if (( restore_down_rc == 0 && alias_rc != 0 )); then restore_down_rc=$alias_rc; fi
   fi
   if (( env_created )); then
     if (( rc != 0 )); then
@@ -244,9 +259,28 @@ SQL
 )"
 [[ "$restored" == t ]] || fail "restored DB records, attachment metadata or inactive queue differ"
 
-# Build is cached from the same checkout; use the restored project's image and bind, a
-# fixed synthetic DSN to its *empty-target* database, and explicit one-off commands.
-"${restore[@]}" build app
+# Reuse the exact app artifact that passed the source deployment smoke. Building a second
+# project could fetch dependencies again and would test a different image rather than recovery
+# with the known image. Derive and verify the unique project tags before creating an alias.
+source_image_tag="$project-app"
+source_images="$("${stack[@]}" config --images app)"
+target_images="$("${restore[@]}" config --images app)"
+grep -Fxq "$source_image_tag" <<< "$source_images" || fail "source image name was not project-scoped"
+grep -Fxq "$restore_image_tag" <<< "$target_images" || fail "recovery image name was not project-scoped"
+source_app_id="$("${stack[@]}" ps -a -q app)"
+[[ "$source_app_id" =~ ^[0-9a-f]+$ ]] || fail "source app container identity missing"
+source_image_id="$(docker inspect --format '{{.Image}}' "$source_app_id")"
+[[ "$source_image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "source app image identity missing"
+[[ "$(docker image inspect --format '{{.Id}}' "$source_image_tag")" == "$source_image_id" ]] ||
+  fail "source app image tag differs from its running artifact"
+existing_alias="$(docker image ls -q --filter "reference=$restore_image_tag")" || fail "could not check recovery image alias"
+[[ -z "$existing_alias" ]] || fail "recovery image alias already exists"
+docker image tag "$source_image_id" "$restore_image_tag"
+restore_image_id="$source_image_id"
+[[ "$(docker image inspect --format '{{.Id}}' "$restore_image_tag")" == "$restore_image_id" ]] ||
+  fail "recovery image alias differs from verified source artifact"
+echo "PASS recovery uses the exact verified source application image"
+# Fixed synthetic target DSN, explicit one-off commands, and --pull never below.
 restore_run=("${restore[@]}" run --rm --no-deps --pull never -T
   -e 'DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_restore_fixture'
   -e SCHEDULER_WORKER=off --entrypoint node app)

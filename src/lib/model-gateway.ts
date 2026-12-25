@@ -291,7 +291,8 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
  * leaving it open reads tokens nobody will see — while the text already received is kept, because
  * that is what the reader was shown.
  */
-export async function readSseText(response: Response, onText: (chunk: string) => void, shouldStop?: () => boolean): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null }> {
+export async function readSseText(response: Response, onText: (chunk: string) => void, shouldStop?: () => boolean,
+  onUsage?: (usage: { input: number; output: number }) => void): Promise<{ text: string; finish: string; usage: { input: number; output: number } | null }> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Provider returned an empty stream");
   const decoder = new TextDecoder();
@@ -307,7 +308,7 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
       const reason = finishReason(line);
       if (reason) finish = reason;
       const counted = usageFromSseLine(line);
-      if (counted) usage = counted;
+      if (counted) { usage = counted; onUsage?.(counted); }
       const delta = sseDelta(line);
       if (!delta) continue;
       answer += delta;
@@ -318,7 +319,7 @@ export async function readSseText(response: Response, onText: (chunk: string) =>
       break;
     }
   }
-  if (raw) { const tail = sseDelta(raw); if (tail) { answer += tail; onText(tail); } const t = finishReason(raw); if (t) finish = t; const u = usageFromSseLine(raw); if (u) usage = u; }
+  if (raw) { const tail = sseDelta(raw); if (tail) { answer += tail; onText(tail); } const t = finishReason(raw); if (t) finish = t; const u = usageFromSseLine(raw); if (u) { usage = u; onUsage?.(u); } }
   return { text: answer, finish, usage };
 }
 
