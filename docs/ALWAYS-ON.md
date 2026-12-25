@@ -162,8 +162,14 @@ token, then `POST /api/trigger` with `Authorization: Bearer <token>` and `{"text
 
 ## Honest limits
 
-* **Auth is still the cookie demo.** A workspace belongs to the browser cookie that created it. Don't expose a
-  public URL with real keys until sign-in is in place.
-* Routines run the agent against the model only. There is no browser, file or connector execution.
-* If the server is *off*, nothing fires. The control room will say so ("Was running, now silent") instead of
-  pretending.
+* **Authentication:** OIDC accounts, revocable sessions and workspace memberships exist. Set
+  `REQUIRE_SIGNIN=1` with a configured provider to require board sign-in. Verify sign-in, route protection
+  and removed-member isolation before public exposure; the anonymous cookie fallback is only a demo identity.
+* Routine execution runs the agent against the configured model; delivery channels can send its result.
+  The chat surface also supports bounded read-only tools and configured MCP reads. There is no unrestricted
+  model shell or graphical desktop. Saved configuration and accepted jobs are not evidence of completed work.
+* The clock and durable queue worker have separate heartbeats. Routine work can fall back to inline
+  execution; watches, digests, queued triggers/inboxes, delivery retries and scheduled suites wait for
+  the worker. A recent clock beat alone does not verify completion.
+* If the server is off and no outside clock can reach it, nothing new is claimed. The control room reports
+  stale/missing beats instead of claiming always-on execution. Review each real run/ledger outcome.

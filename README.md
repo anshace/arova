@@ -4,15 +4,41 @@ Arova is an agent workspace built with Next.js, PostgreSQL, Drizzle ORM, and Tai
 
 ## Run locally
 
-1. Copy `.env.example` to `.env.local` and set `DATABASE_URL` to a PostgreSQL database this project owns.
-2. Run `npm install` and `npx drizzle-kit push`.
-3. Run `npm run dev` and open `http://localhost:3000`.
+1. Use Node.js 24 and a dedicated PostgreSQL database. Copy `.env.example` to `.env.local` and set `DATABASE_URL` to that database. On the documented Windows development host, `npm run db:start` starts an already initialized local PostgreSQL 18 instance on port 5544; other hosts need their own provisioned database.
+2. Run `npm ci`, then `npm run db:check`. The check must confirm an empty or Arova-owned database before proceeding.
+3. For a **new, empty development database only**, run `npx drizzle-kit push` without `--force`. For an existing installation, follow the backup-first schema upgrade guidance in [Running Arova 24/7](docs/ALWAYS-ON.md).
+4. Run `npm run dev` and open `http://localhost:3000`.
 
 First visit creates an empty personal workspace. You add the first agent yourself, and every number on the overview is then something you did. Agent creation/editing/pausing/deletion, persisted chat, natural-language routine proposals, routine creation/toggling/deletion, manual run requests, run cancellation, approval decisions, timezone changes, and audit events are backed by PostgreSQL.
 
+## Installation checklist: configured is not verified
+
+Start with a private development workspace and enable only the integrations you need. A configured flag, a saved connection, or a selected provider means the prerequisites have been entered; it does **not** prove successful authentication, a reachable endpoint, or a completed action. The following checks use the real UI or entry points. Run network/delivery checks only against accounts and test destinations you control.
+
+| Capability | Setup prerequisite | Evidence that works |
+|---|---|---|
+| Database | `DATABASE_URL` points to a dedicated, initialized PostgreSQL database | `npm run db:check` reports ownership; `GET /api/health` checks connectivity; load a workspace to verify its schema works. Neither check alone proves a production migration is complete. |
+| Model chat | `XAI_API_KEY` or `OPENAI_API_KEY`, or a configured custom profile (see below) | Select a provider for a test agent, send a harmless prompt, and confirm the provider-backed answer and persisted thread. Local-mode replies are not model verification. |
+| Sign-in | `AUTH_PROVIDERS` and the named client credentials/issuer; use `REQUIRE_SIGNIN=1` to require sign-in to the board | Complete a real OIDC sign-in and sign-out; test the owner/operator/viewer permissions and removed-member denial in a test workspace. A sign-in button is not proof of a working identity provider. |
+| Routine clock and durable work | App remains running or an authenticated outside clock; run a separate durable worker (`npm run worker`, or the Compose `worker` profile described below) for queued work | Automations → 24/7 confirms a recent clock beat and live queue worker; observe one scheduled run through its terminal record. A beat alone does not mean the model call succeeded. |
+| Secret vault | A valid 64-hex-character `CREDENTIAL_ENCRYPTION_KEY` (32 bytes) | Save a temporary test credential; test the intended integration separately. A key-presence indicator is not a validity or decryption test. |
+| Public web search | `SEARCH_PROVIDER`, endpoint where required, provider key where required, and the seat's `web_fetch` grant/Tool loop | The answer includes actual search results and citable source URLs; no search result is fabricated by configuration alone. |
+| MCP | Per-seat streamable HTTP server URL and optional vault-label credential | Integrations → MCP → Discover tools shows the server's actual response. Test one harmless read tool and inspect its call record; discovery alone is not a tool execution. |
+| Delivery channels | Saved webhook/app/bot/SMTP settings with the appropriate credential, a valid vault key shared by app and worker for encrypted destinations, and a test destination | Send a test delivery explicitly; inspect the delivery ledger. For inbound workflows, check the accepted job/run and its recorded terminal outcome separately. |
+| Shell sandbox | `AROVA_SANDBOX_PROVIDER=local-os` or `wsl` plus the required host runtime | Run a harmless command in Integrations → Sandbox and inspect its result. Host-kernel isolation is not a public multi-tenant boundary. |
+| Push and microphone | Both `PUSH_VAPID_PUBLIC_KEY` and `PUSH_VAPID_PRIVATE_KEY`; separately `TRANSCRIBE_BASE_URL` and `TRANSCRIBE_API_KEY` for transcription | Enable a test browser subscription and observe a delivery; for microphone, obtain a transcript from a short test clip. Configuration alone verifies neither service. |
+
+Never paste real keys, vault entries, connection URLs with credentials, inbound tokens, or environment files into chat, logs, issue reports, or commits.
+
+### Sign-in configuration
+
+OIDC sign-in, workspace memberships and revocable sessions are implemented. Google is the built-in preset; another OIDC issuer is configured by naming it in `AUTH_PROVIDERS` and setting `<NAME>_CLIENT_ID`, `<NAME>_CLIENT_SECRET`, and `<NAME>_ISSUER` (HTTPS; issuer discovery is at runtime). For Google, set `AUTH_PROVIDERS=google`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`; its issuer is preset. Register your installation's exact `/api/auth/callback` URL with the identity provider.
+
+Set `REQUIRE_SIGNIN=1` only after arranging a valid identity provider, and use HTTPS in production. The board refuses anonymous access when sign-in is required. With sign-in enforcement off, the anonymous workspace cookie is a demo identity, not authenticated user access. Sign-in is distinct from granting access to Gmail, GitHub, Slack, or other account data.
+
 ## Running 24/7
 
-Routines fire while something is awake: the built-in worker (on by default, `SCHEDULER_WORKER=off` to disable) or an outside clock calling `POST /api/cron` with `Authorization: Bearer $CRON_SECRET`. Docker Compose, systemd and GitHub Actions files live in `deploy/` and `.github/workflows/`; the full guide is [docs/ALWAYS-ON.md](docs/ALWAYS-ON.md).
+A routine can fire from the built-in scheduler (`SCHEDULER_WORKER=off` disables it) or an outside clock calling `POST /api/cron` with `Authorization: Bearer $CRON_SECRET`. The clock claims due work; the separate durable queue worker (`npm run worker`) executes queued jobs. Routine execution may fall back to inline when no queue worker is live, but watches, digests, continuous evals, queued trigger/inbox jobs and delivery retries require a worker. The control room separates clock beats from worker heartbeats. On Compose, the queue service is opt-in with the `worker` profile; follow the schema, retention and upgrade checks before enabling it on an existing installation. See [Running Arova 24/7](docs/ALWAYS-ON.md) for exact activation and shutdown commands.
 
 ## Sample content (optional, and never automatic)
 
@@ -45,16 +71,15 @@ DAHL_MAX_CONTEXT=32000                            # optional: caps history per r
 1. `cp .env.example .env.local` if you have no `.env.local` yet. Next.js loads `.env.local` automatically and git keeps it out of commits.
 2. Open `.env.local` and append the four lines above with your real values.
 3. Restart the server — env vars are read at request time, but the running process captured the ones it started with. `npm run dev` picks them up on the next request; a production `npm start` needs a real restart.
-4. Open any agent → **Settings** → *Chat model*. The new provider is in the dropdown. If it is missing, `PROVIDERS` does not contain its name (check the spelling and that the prefix matches). If it shows "· not configured", the `<NAME>_API_KEY` is absent or misnamed.
-5. Select it, save, and send a message. Reply text should appear gradually, then stick after a page refresh.
-6. If the reply instead says the provider is not configured, run `node -e "console.log(Object.keys(process.env).filter(k=>k.includes('_API_KEY')))"` in the same shell you start the app from, and confirm your variable appears.
-7. A reply saying "I couldn't get an answer from …" is the saved failure diagnostic, and it quotes the upstream status. `401` means the key; `404` usually means `BASE_URL` already includes `/chat/completions` twice or the path root is wrong; a timeout means the endpoint never answered within `MODEL_TIMEOUT_MS`.
+4. Open any agent → **Settings** → *Chat model*. If the profile is missing, check `PROVIDERS` and the name/prefix. "Not configured" means a built-in profile lacks its key, or a custom profile lacks at least one of `<NAME>_BASE_URL`, `<NAME>_MODEL` and `<NAME>_API_KEY`.
+5. Select it, save, and send a harmless test prompt; confirm the reply states its provider and persists after refresh. The configured indicator checks local prerequisites only, not endpoint or credential validity.
+6. A saved provider failure names the upstream status where available. `401` commonly means authorization failed; `404` may mean the URL or model is wrong. A timeout means the request did not finish within the configured limit. Fix the configuration privately and restart before retrying; do not print or share keys.
 
-Keys never reach the browser: the board payload carries only `{name, label, model, configured}` per provider — no key, no base URL. Plain `http://` is allowed only for a trusted LAN endpoint; use https anywhere a key would cross a network.
+The model-profile board payload contains provider metadata, not the API key or base URL. Use HTTPS for remote endpoints. Plain HTTP is suitable only for controlled local development where you trust the connection.
 
-Without any configured provider, chat saves your message and returns an explicit local-mode notice. Routine proposals work with no key at all. The model is never given browser, connector, or computer tools.
+Without any configured provider, chat saves your message and returns an explicit local-mode notice. Routine proposals can work with no key. Chat can use the bounded read-only tool loop and per-seat MCP tools described below; there is no model-driven desktop, GUI, or host shell.
 
-This app uses xAI's currently supported Chat Completions endpoint for a shared adapter. xAI recommends its Responses API for new agentic capabilities; migrate before adding native search or code tools.
+The shared adapter uses Chat Completions. It does not imply support for every vendor-specific agent or Responses API feature.
 
 Project guidance and handoff live in `AGENTS.md`, `memory.md`, and `context/`, scaffolded from [project-context-system](https://github.com/AnshRoshan/project-context-system).
 
@@ -62,9 +87,9 @@ Project guidance and handoff live in `AGENTS.md`, `memory.md`, and `context/`, s
 
 Each agent has a **Capabilities** tab in its settings: which tools it holds, its permission mode, which teammates it may consult or hand off to, its effort and output budget, and any MCP servers it is configured with.
 
-The tool list is a registry, not a wish list. Eleven tools genuinely run today: the delegation and workspace tools (consult a teammate, hand off, propose a routine, request approval, propose an organisation, record org memory), four local tools (calculator, world clock, JSON transform, checksum), and one public `https` fetch behind an SSRF policy. Eight more are listed and greyed out with the reason they cannot run (no sandbox, no OAuth, no search provider, no MCP transport), and **granting one of those to an agent cannot make it exist**. Removing a capability also removes it from the routing decision the model is shown, so an agent that lost `handoff` cannot hand off even when you tell it to. With **Tool loop** off (the default), the model raises no tool calls: the local tools and fetch run when a person presses Run in Integrations → Local tools. With it on, the model may call the granted read-only tools itself — see below.
+The registry distinguishes implemented tools from unavailable ones. Delegation and workspace proposals, local calculation/clock/JSON/checksum, and public HTTPS fetch are implemented. Search and MCP depend on deployment/seat configuration; a grant alone does not create a connector or computer. Removing a grant restricts the tools exposed to the agent. With **Tool loop** off (the default), local tools and fetch run from the Integrations console; enabling it allows bounded model-selected read calls.
 
-`permissionMode: plan` lets an agent advise and delegate but refuses its write actions with a message naming the switch to change. MCP servers are stored and displayed honestly as "no transport wired" until a client exists.
+`permissionMode: plan` refuses the agent's write actions. For MCP, configure a trusted streamable HTTP endpoint in Agent → Capabilities, optionally pointing the credential field at a vault label (not a secret). Integrations → MCP discovers reachable servers and classifies their tools from server annotations. Unannotated tools are treated as writes; discovery is not proof the tool is safe. This is a stateless HTTP client; stdio and servers that require persistent MCP sessions are not supported. Both the person-triggered MCP path and model tool loop use the policy gateway; a call requiring approval is recorded/refused, not executed by approving a general chat request.
 
 ## Teams and delegation
 
@@ -74,13 +99,13 @@ Once agents share a team, the one answering you can consult a teammate. A separa
 
 A consulted answer costs three model calls — routing, the peer, then the integrating answer — so `MAX_DELEGATIONS` caps hops (default 1, `0` turns delegation off). Every call counts against the daily budget.
 
-Delegation is model-to-model. It is not a connector: no agent here can read your inbox, open a browser, or write to another system.
+Delegation itself is model-to-model; it does not confer access to accounts, a browser, or external systems. Separate connectors/channels and per-seat grants determine the actual available capabilities.
 
 ## Channels
 
-A finished routine or org brief, and a pending approval, can be posted to a **Slack incoming webhook** or any `https` endpoint. Configure one in **Integrations → Channels**. The target URL is a credential: it is stored server-side and the board only shows its host. Every attempt is recorded in the delivery ledger; a failed post is shown as `FAILED`, never as delivered.
+In Integrations → Channels, configure an HTTPS webhook, Slack or Teams webhook delivery, Telegram bot, or SMTP email delivery. Token/SMTP credentials can be stored in the AES-GCM vault. New generic, Slack and Teams webhook URLs are encrypted with a valid `CREDENTIAL_ENCRYPTION_KEY`; when `REQUIRE_SIGNIN=1`, new registrations refuse missing or malformed keys. The local demo without a key retains plaintext compatibility (a malformed supplied key still refuses), and previously saved plaintext URLs are **not** silently migrated. The app and delivery workers must use the same key. The board shows redacted targets, not decrypted URLs. Review [webhook credential storage and legacy migration](docs/CHANNEL-CREDENTIALS.md) before operating with real credentials. Test delivery explicitly to a controlled destination; the ledger records attempted delivery rather than claiming success on configuration.
 
-A channel attached to an organisation also accepts inbound work at its token URL (`POST /api/channels/<token>` with `{"text":"…"}` or a form field named `text`). The ask runs the same brief the browser runs, with a 60-second cooldown. A workspace-wide channel is outbound only. Delivery is retried on network errors and 5xx (two attempts by default); a 4xx is a refusal and is not repeated. Native Slack Events/Teams/Telegram/email adapters are not built yet; the generic contract is.
+An organisation's generic token URL (`POST /api/channels/<token>` with `{"text":"…"}` or a form field named `text`) runs the same brief as the browser with a 60-second cooldown. Workspace-wide channels are outbound only. Native Slack app mentions, Telegram ingress and normalized email ingress also exist; they need the corresponding app/bot/mail setup and queue worker. Teams delivery does not imply a native Teams inbound adapter. An agent's own Inbox is a tokenized inbound webhook, not a provisioned mailbox; its sender allow-list defaults to nobody. Inbound 202/queued is acceptance, not a completed answer. Delivery failures are logged, and retryable errors may be retried by the durable worker.
 
 ## Local OS sandbox (opt-in)
 
@@ -94,7 +119,7 @@ Set **`AROVA_SANDBOX_PROVIDER=local-os`** and install `@anthropic-ai/sandbox-run
 
 ## Tool loop and search
 
-Each agent has a **Tool loop** toggle in **Capabilities**. When on, the model may call the read-only tools it already holds — calculator, world clock, JSON transform, checksum, `web_fetch`, and `web_search` when a search provider is configured. It cannot call a shell, browser, connector or write tool, and every call is bounded (4 steps), counted and audited as `tool.called`.
+Each agent has a **Tool loop** toggle in **Capabilities**. When on, the model may call its granted read-only local tools, `web_fetch`, `web_search` when a search provider is configured, and eligible per-seat MCP reads. MCP write or external operations are refused by the loop. There is no model-driven shell or graphical browser. Loop steps are bounded, counted and audited.
 
 The answer arrives **after the loop finishes, not token-by-token**; the composer says so. The stored reply carries `toolsUsed` and numbered `sources`, and the thread renders a Sources line with real links.
 
@@ -115,7 +140,7 @@ SEARCH_ALLOW_LOCAL=1
 
 ## Evals
 
-**Automations → Evals** stores one task (seat + prompt + expected fragment) and scores an answer by case-insensitive substring. It is deliberately **not** an LLM judge: one call, one replayable check, no second opinion. A run with no configured provider or no daily budget is stored as `SKIPPED`, never as a pass. Each attempt is also a real run in the audit, so it appears in Runs and on the activity board. The harness measures one prompt at a time; it is not a benchmark suite.
+**Automations → Evals** scores prompts by case-insensitive expected-fragment checks (not an LLM judge). Tasks can be grouped into suites, including scheduled suites with call ceilings. `npm run evals` runs the regression gate against stored suites. Skipped attempts (for example, a missing provider or insufficient budget) are not passes; a gate that skipped all suites did not verify model quality. Use it as a reproducible smoke/regression harness, not a general capability benchmark.
 
 ## Agent registry
 
@@ -125,17 +150,11 @@ SEARCH_ALLOW_LOCAL=1
 
 ## Infrastructure boundaries
 
-- **Authentication:** The demo uses a random, HTTP-only workspace cookie for separation. This is **not production authentication**. Add Google/GitHub OAuth, authenticated user-to-workspace membership, CSRF protection, and session rotation before a public deployment.
-- **Tools:** The catalog is present, but OAuth providers are not configured. Connect buttons fail safely and do not pretend to connect accounts. The local tools and `web_fetch` are real; the model does not call them on its own.
-- **Channels:** A webhook target is a credential and is stored server-side. Delivery is best-effort with an 8 s timeout and a ledger row per attempt; a channel failure does not change the run's status. Inbound tokens are per channel and revocable by deleting the channel.
-- **Evals:** The scorer is a substring check, not a model judge. `SKIPPED` and `ERROR` are stored states and do not count as passes.
-- **Registry:** Read-only view over existing rows with exact SQL aggregates. No health score and no new write path.
-- **Scheduling:** Routines execute, and now on their own. A worker started with the server (`src/instrumentation.ts`) claims due routines every 30 s, and `/api/cron` lets any outside clock do the same. Each execution creates a real run with steps and posts the answer into that agent's thread, under the same daily model-call budget as chat. **Run now** executes immediately. A durable queue (`npm run worker`) takes the execution plane when one is live — enqueue, `FOR UPDATE SKIP LOCKED` claim, lease, retry with backoff, dead-letter — and the tick executes inline when none is, so nothing waits on an optional second process. The Automations → 24/7 control room shows live whether a worker or an outside clock is really ticking; if the server is off, nothing fires and the app says so. See [docs/ALWAYS-ON.md](docs/ALWAYS-ON.md).
-- **Runs:** Run Now and the scheduler both execute the agent and record the outcome. A run still cannot touch anything outside the workspace, because no browser, files or connectors exist here. Runs inserted by the seed script are labelled as sample activity and excluded from the overview counters.
-- **Computer:** `SandboxProvider` is defined in `src/lib/sandbox.ts`. The default `UnconfiguredSandboxProvider` rejects start and execute requests. The opt-in `LocalOsSandboxProvider` wraps shell commands with `@anthropic-ai/sandbox-runtime` and reports `graphical:false`; `browser()`/`stream()` refuse. A Docker/Playwright or hosted desktop provider remains the path to a GUI, stream, snapshot and takeover.
-- **Search and citations:** Search exists only when `SEARCH_PROVIDER`/`SEARCH_BASE_URL` (and a Brave key) are configured. The model can call it only with **Tool loop** on and `web_fetch` granted; the reply's Sources line names the URLs it actually used. Without a provider, `web_search` stays unavailable and no reply claims a source it did not fetch.
-- **Approvals:** A fresh workspace has no pending approvals; one exists only if you seeded sample content. Resolving an approval records a decision; it does not trigger an external write.
+- Anonymous workspace cookies are only demo identities; account sign-in does not grant external account access. Native Gmail, GitHub, Calendar and general Slack-account OAuth tools are still unavailable.
+- The shell sandbox is person-operated and shares a host kernel. Arova does not provide graphical desktop control, browser streams, snapshots or takeover. MCP trust and authorization depend on the configured server and policy gate.
+- A real run and its channel delivery have separate outcomes. Clock/worker heartbeats indicate recent activity, not completed work. Approval proposals expire after ten minutes; resolving a general chat approval records a single decision, not an automatically executed external write.
+- Sample rows are labelled. Skipped evals and unconfigured capabilities must never be mistaken for success.
 
 ## Operational checklist before production
 
-Add authenticated OAuth accounts, provider-specific connector adapters, sandbox isolation, encrypted secrets, action-level policy enforcement, usage quotas, provider contract tests, observability, backups, and deployment-specific security controls. Also: encrypt channel targets at rest or keep them in a secret manager, verify inbound channel tokens at the edge, and treat the eval harness as a smoke test, not a benchmark. (The durable scheduler/worker shipped 2026-10-01; hosting guidance is in docs/ALWAYS-ON.md.) Do not expose this demo directly as a multi-tenant public SaaS.
+The implemented pieces above are not proof of production readiness. Before public rollout, verify authenticated membership and route protections; isolate workspaces and secrets; audit the trust of every connector and inbound endpoint; test queue recovery, quotas and cancellations; verify the backup/restore of the database and attachment storage; and run the test suite, typecheck, production build and relevant live integration checks. Keep real credentials in protected configuration or the vault, with a separate protected encryption key. Explicitly migrate legacy plaintext webhook destinations and address existing inbound bearer-token storage before public rollout; new outbound encryption does not migrate old rows or historical backups. Record any unverified integration instead of showing it as live. Do not expose an unreviewed installation as a multi-tenant SaaS.
