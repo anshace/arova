@@ -1,3 +1,4 @@
+import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
 import { NextRequest, NextResponse } from "next/server";
 import { and, eq } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
@@ -39,7 +40,9 @@ export async function POST(request: NextRequest) {
   const [channel] = candidates;
   if (candidates.length !== 1 || !channel || !tokenMatches(secret, channel.token)) return unauthorized();
 
-  const payload = await request.json().catch(() => null) as { update_id?: number; message?: { chat?: { id?: number | string }; text?: string; from?: { id?: number } } } | null;
+  const admitted = await readTextWebhookBody(request);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The Telegram update exceeds 1 MiB." : "The Telegram update body is invalid." }, { status: admitted.status });
+  const payload = await admitted.reader.json().catch(() => null) as { update_id?: number; message?: { chat?: { id?: number | string }; text?: string; from?: { id?: number } } } | null;
   const chatId = payload?.message?.chat?.id;
   const validChatId = typeof chatId === "number" && Number.isSafeInteger(chatId) || typeof chatId === "string" && /^-?\d{1,20}$/.test(chatId);
   if (!payload || !validChatId) return NextResponse.json({ ok: true, ignored: true });
