@@ -30,12 +30,27 @@ export const inFlight = new Set<string>();
 export const liveRuns = new Set<string>();
 
 /**
- * Serialize a schedule mutation with a workspace pause. A short SHARE row lock lives only for
- * this UPDATE statement (never over an execution or provider call). If pause wins first, the
- * active-row predicate is rechecked and the occurrence cannot be anchored or claimed.
+ * Serialize a schedule mutation with a workspace pause. A short SHARE row lock lasts through the
+ * claim transaction (only the UPDATE statement for inline/anchor claims, also enqueue for queued
+ * occurrences), never over an execution or provider call. If pause wins first, the active-row
+ * predicate is rechecked and the occurrence cannot be anchored or claimed.
  */
 const activeWorkspaceAtClaim = (workspaceId: string) =>
   sql`exists (select 1 from ${workspaces} where ${workspaces.id} = ${workspaceId} and ${workspaces.pausedAt} is null for share)`;
+
+/** Only queued occurrences cross this boundary. Both schedule advancement and a durable
+ * job (new or the existing occurrence id) commit together. The active-workspace SHARE lock
+ * from the claim remains held through enqueue, so pause cannot interleave between them.
+ * Never put inline routine execution, a provider call or delivery in this transaction. */
+type ScheduleClaim = (executor: Pick<typeof db, "update">) => PromiseLike<unknown[]>;
+async function claimAndEnqueue(claim: ScheduleClaim, input: Parameters<typeof enqueueJob>[0]) {
+  return db.transaction(async tx => {
+    if (!(await claim(tx)).length) return null;
+    const enqueued = await enqueueJob(input, tx);
+    if (!enqueued.id) throw new Error("The claimed schedule's durable job was not confirmed.");
+    return enqueued;
+  });
+}
 
 /**
  * The scheduler tick. The in-process worker calls this too. A board read still claims due work
@@ -73,18 +88,20 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const next = nextRunAt(routine.schedule, routine.timezone || ws?.timezone || "UTC", now);
     const schedule = parseSchedule(routine.schedule);
     const missed = schedule && routine.nextRunAt ? missedIntervalMs(schedule, routine.nextRunAt, now) : false;
-    const [claimed] = await db.update(routines)
+    const claim = (executor: Pick<typeof db, "update">) => executor.update(routines)
       .set({ lastRunAt: now, nextRunAt: next, lastStatus: queueLive ? "QUEUED" : "RUNNING" })
       .where(and(eq(routines.id, routine.id), lte(routines.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
-    if (!claimed) continue;
     if (queueLive) {
       // The occurrence instant is the idempotency key: however many ticks race, one job row exists
       // for this exact scheduled slot. A RETRYING attempt is the queue's business, not the clock's.
-      const enqueued = await enqueueJob({ workspaceId, kind: "routine", subjectId: routine.id, payload: { routineId: routine.id }, idempotencyKey: occurrenceKey("routine", routine.id, dueAt ?? now), createdBy: "tick" });
-      if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
+      const enqueued = await claimAndEnqueue(claim, { workspaceId, kind: "routine", subjectId: routine.id, payload: { routineId: routine.id }, idempotencyKey: occurrenceKey("routine", routine.id, dueAt ?? now), createdBy: "tick" });
+      if (enqueued && !enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
       continue;
     }
+    // Inline execution retains its existing non-transactional claim and execution path.
+    const [claimed] = await claim(db);
+    if (!claimed) continue;
     inFlight.add(routine.id);
     started.push(executeRoutine(workspaceId, routine, now, claimed.nextRunAt, undefined, missed).catch(error => console.error("Routine failed", error instanceof Error ? error.message : "unknown error")).finally(() => inFlight.delete(routine.id)));
   }
@@ -97,13 +114,12 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   for (const watch of dueWatches) {
     const dueAt = watch.nextCheckAt;
     const nextCheck = nextRunAt(watch.cadence, ws?.timezone || "UTC", now);
-    const [claimedWatch] = await db.update(watches)
-      .set({ lastCheckedAt: now, nextCheckAt: nextCheck })
-      .where(and(eq(watches.id, watch.id), lte(watches.nextCheckAt, now), activeWorkspaceAtClaim(workspaceId)))
-      .returning();
-    if (!claimedWatch) continue;
-    const enqueued = await enqueueJob({ workspaceId, kind: "watch_check", subjectId: watch.id, payload: { watchId: watch.id }, idempotencyKey: occurrenceKey("watch_check", watch.id, dueAt ?? now), createdBy: "tick" });
-    if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
+    const enqueued = await claimAndEnqueue(
+      tx => tx.update(watches).set({ lastCheckedAt: now, nextCheckAt: nextCheck })
+        .where(and(eq(watches.id, watch.id), lte(watches.nextCheckAt, now), activeWorkspaceAtClaim(workspaceId))).returning(),
+      { workspaceId, kind: "watch_check", subjectId: watch.id, payload: { watchId: watch.id }, idempotencyKey: occurrenceKey("watch_check", watch.id, dueAt ?? now), createdBy: "tick" },
+    );
+    if (enqueued && !enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
   }
   // Spec 44 — due digests enqueue the same way (queue-only: a board read must not wait on one).
   const dueDigests = await db.select().from(digests)
@@ -112,13 +128,12 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   for (const digest of dueDigests) {
     const dueAt = digest.nextSendAt;
     const nextSend = nextRunAt(digest.cadence, ws?.timezone || "UTC", now);
-    const [claimedDigest] = await db.update(digests)
-      .set({ nextSendAt: nextSend })
-      .where(and(eq(digests.id, digest.id), lte(digests.nextSendAt, now), activeWorkspaceAtClaim(workspaceId)))
-      .returning();
-    if (!claimedDigest) continue;
-    const enqueued = await enqueueJob({ workspaceId, kind: "digest", subjectId: digest.id, payload: { digestId: digest.id }, idempotencyKey: occurrenceKey("digest", digest.id, dueAt ?? now), createdBy: "tick" });
-    if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
+    const enqueued = await claimAndEnqueue(
+      tx => tx.update(digests).set({ nextSendAt: nextSend })
+        .where(and(eq(digests.id, digest.id), lte(digests.nextSendAt, now), activeWorkspaceAtClaim(workspaceId))).returning(),
+      { workspaceId, kind: "digest", subjectId: digest.id, payload: { digestId: digest.id }, idempotencyKey: occurrenceKey("digest", digest.id, dueAt ?? now), createdBy: "tick" },
+    );
+    if (enqueued && !enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
   }
   // Spec 54 — due suites enqueue as durable eval jobs: continuous evals ride the same queue, the
   // same claim and the same honest SKIP the board and the CI gate use.
@@ -128,13 +143,12 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   for (const suite of dueSuites) {
     const dueAt = suite.nextRunAt;
     const next = nextRunAt(suite.cadence!, ws?.timezone || "UTC", now);
-    const [claimedSuite] = await db.update(evalSuites)
-      .set({ nextRunAt: next })
-      .where(and(eq(evalSuites.id, suite.id), lte(evalSuites.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
-      .returning();
-    if (!claimedSuite) continue;
-    const enqueued = await enqueueJob({ workspaceId, kind: "eval_suite", subjectId: suite.id, payload: { suiteId: suite.id }, idempotencyKey: occurrenceKey("eval_suite", suite.id, dueAt ?? now), createdBy: "tick" });
-    if (!enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
+    const enqueued = await claimAndEnqueue(
+      tx => tx.update(evalSuites).set({ nextRunAt: next })
+        .where(and(eq(evalSuites.id, suite.id), lte(evalSuites.nextRunAt, now), activeWorkspaceAtClaim(workspaceId))).returning(),
+      { workspaceId, kind: "eval_suite", subjectId: suite.id, payload: { suiteId: suite.id }, idempotencyKey: occurrenceKey("eval_suite", suite.id, dueAt ?? now), createdBy: "tick" },
+    );
+    if (enqueued && !enqueued.deduplicated) started.push(Promise.resolve(enqueued.id));
   }
   return started;
 }

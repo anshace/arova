@@ -24,6 +24,8 @@ on:
       - "src/app/api/board/**"
       - "scripts/scheduler-schema-smoke.ts"
       - "scripts/scheduler-pause-smoke.ts"
+      - "scripts/scheduler-queue-smoke.ts"
+      - "src/lib/work-queue.ts"
       - "src/lib/attachment-integrity.ts"
       - "src/lib/queue-heartbeat.ts"
       - "src/lib/queue-worker-config.ts"

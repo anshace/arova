@@ -75,7 +75,10 @@ before changing schema.
 **Workspace pause.** Pausing automatic work stops new scheduled intake (including board-load fallback)
 and new queue-worker claims. A paused workspace keeps its existing due times and queued records;
 resuming lets the next clock and worker poll admit them under the normal single catch-up and
-occurrence-deduplication rules. Already-claimed or executing work may finish: pause is not cancellation,
+occurrence-deduplication rules. For queued routines, watches, digests and evaluation suites, the
+schedule advance and durable occurrence commit together. A failed enqueue leaves that occurrence
+due rather than advancing without a job; the workspace pause lock covers both writes. Inline
+routine execution remains outside a transaction. Already-claimed or executing work may finish: pause is not cancellation,
 does not permanently disable routines, and does not prohibit explicit manual actions. Historical
 run reconciliation remains independent of the automatic intake boundary.
 
