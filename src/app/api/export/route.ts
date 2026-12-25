@@ -6,6 +6,7 @@ import { authorizeWorkspace } from "@/lib/workspace-access";
 import { redactTarget } from "@/lib/channels";
 import { portableMessages } from "@/lib/portable-attachments";
 import { checkExpectedWorkspace } from "@/lib/workspace-context";
+import { approvalExportEvidence, approvalExportSelection } from "@/lib/approval-export";
 
 export const dynamic = "force-dynamic";
 
@@ -39,7 +40,7 @@ export async function GET(request: Request) {
     db.select().from(events).where(eq(events.workspaceId, workspaceId)).orderBy(desc(events.createdAt)).limit(LIMIT),
     db.select().from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(LIMIT),
     db.select().from(runSteps).where(eq(runSteps.workspaceId, workspaceId)).orderBy(desc(runSteps.createdAt)).limit(LIMIT),
-    db.select().from(approvals).where(eq(approvals.workspaceId, workspaceId)).orderBy(desc(approvals.createdAt)).limit(LIMIT),
+    db.select(approvalExportSelection(workspaceId)).from(approvals).where(eq(approvals.workspaceId, workspaceId)).orderBy(desc(approvals.createdAt)).limit(LIMIT),
     db.select().from(delegations).where(eq(delegations.workspaceId, workspaceId)).orderBy(desc(delegations.createdAt)).limit(LIMIT),
     db.select().from(memories).where(eq(memories.workspaceId, workspaceId)).orderBy(desc(memories.createdAt)).limit(LIMIT),
     db.select().from(channels).where(eq(channels.workspaceId, workspaceId)).orderBy(desc(channels.createdAt)),
@@ -58,21 +59,22 @@ export async function GET(request: Request) {
   ]);
 
   const portable = mode === "full" ? portableMessages(messageRows as unknown as Record<string, unknown>[]) : null;
+  const approvalSnapshot = approvalExportEvidence(approvalRows);
   const payload = {
     kind: "arova-export" as const,
     version: 1 as const,
     mode: mode === "full" ? ("full" as const) : ("audit" as const),
     exportedAt: new Date().toISOString(),
-    note: mode === "full"
+    note: (mode === "full"
       ? "Full export for restore of supported records. Attachment bytes are not included; omitted attachment references are described, not linked. Stored connection credentials, vault envelopes, trigger tokens and sessions are excluded. Message text may contain private information. Import creates a NEW workspace."
-      : "Audit export. Message bodies, channel target URLs and inbound tokens, model keys, session tokens and agent instructions are excluded.",
+      : "Audit export. Message bodies, channel target URLs and inbound tokens, model keys, session tokens and agent instructions are excluded.") + " Approval status is stored history; effectiveStatus and actionableAtSnapshot are read-only evidence for exported approval rows at approvalEvidence.checkedAt, not live authorization or permission to approve or execute.",
     workspace: { id: workspace.id, name: workspace.name, timezone: workspace.timezone },
     agents: agentRows.map(a => ({ id: a.id, name: a.name, role: a.role, status: a.status, teamId: a.teamId, managerId: a.managerId, provider: a.provider, createdAt: a.createdAt, deletedAt: a.deletedAt })),
     teams: teamRows.map(t => ({ id: t.id, name: t.name, brief: t.brief, leadAgentId: t.leadAgentId, creatorAgentId: t.creatorAgentId, createdAt: t.createdAt })),
     events: eventRows,
     runs: runRows,
     steps: stepRows,
-    approvals: approvalRows,
+    ...approvalSnapshot,
     delegations: delegationRows,
     memories: memoryRows.map(m => ({ id: m.id, teamId: m.teamId, agentId: m.agentId, kind: m.kind, text: m.text, pinned: m.pinned, supersedes: m.supersedes, sourceIds: m.sourceIds, hits: m.hits, lastUsedAt: m.lastUsedAt, createdAt: m.createdAt })),
     channels: channelRows.map(c => ({ name: c.name, kind: c.kind, targetHost: redactTarget(c.target), teamId: c.teamId, enabled: c.enabled, delivered: c.delivered, failed: c.failed, lastStatus: c.lastStatus, lastError: c.lastError, lastDeliveryAt: c.lastDeliveryAt, lastInboundAt: c.lastInboundAt, createdAt: c.createdAt })),
