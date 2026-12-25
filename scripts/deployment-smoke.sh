@@ -267,3 +267,57 @@ cmp -s "$backup_dir/attachments/$workspace/$file_id" "$file" || fail "source att
   sha256sum -c SHA256SUMS
 )
 echo "PASS database archive and attachment checksum verified after restore to separate storage"
+
+# Worker startup must check the whole application schema, not only the Compose DB health tables.
+# These checks execute the real worker entry in a one-off container against *only* the disposable
+# recovery project. There is no provider configuration or supported runnable job kind.
+assert_worker_schema_refused() {
+  local target=$1 output rc
+  set +e
+  output="$(timeout --kill-after=5s 30s "${restore[@]}" run --rm --no-deps --pull never -T \
+    -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/$target" \
+    -e SCHEDULER_WORKER=off --entrypoint node app \
+    --import ./scripts/worker-hooks.mjs src/worker/index.ts 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" != 1 || "$output" != *"Queue worker startup refused: database schema is not ready."* ||
+        "$output" == *"polling every"* || "$output" == *"claimed "* ||
+        "$output" == *"postgresql://"* || "$output" == *"arova_smoke_fixture"* ]]; then
+    printf '%s\n' "$output" | tail -n 30 >&2
+    fail "queue worker did not refuse incomplete schema without leaking connection details"
+  fi
+}
+"${restore[@]}" exec -T db createdb -U arova --template=template0 arova_worker_empty_fixture
+assert_worker_schema_refused arova_worker_empty_fixture
+
+# Simulate an old schema (a required non-DB-health column absent). A synthetic unrecognized kind
+# would be claimable if intake started; it cannot call a provider. No original source rows change.
+job=ca000000-0000-4000-8000-000000000005
+restoresql -v workspace="$workspace" -v job="$job" <<'SQL'
+BEGIN;
+ALTER TABLE public.eval_suites RENAME COLUMN name TO smoke_held_name;
+UPDATE public.workspaces SET paused_at = NULL WHERE id = :'workspace'::uuid;
+INSERT INTO public.jobs (id, workspace_id, kind, status)
+VALUES (:'job'::uuid, :'workspace'::uuid, 'schema_smoke_no_action', 'QUEUED');
+COMMIT;
+SQL
+assert_worker_schema_refused arova_restore_fixture
+[[ "$(restoresql -Atqc 'SELECT count(*) FROM public.worker_heartbeats')" == 0 ]] ||
+  fail "worker advertised presence on incomplete schema"
+[[ "$(restoresql -Atqc "SELECT count(*) FROM public.jobs WHERE id = '$job' AND status = 'QUEUED' AND attempts = 0 AND worker_id IS NULL AND lease_until IS NULL")" == 1 ]] ||
+  fail "worker claimed work on incomplete schema"
+# Revert only our synthetic missing-column fixture. Validate schema readiness again without
+# consuming the test job or starting the restored scheduler or queue worker service.
+restoresql -v workspace="$workspace" -v job="$job" <<'SQL'
+BEGIN;
+ALTER TABLE public.eval_suites RENAME COLUMN smoke_held_name TO name;
+UPDATE public.workspaces SET paused_at = now() WHERE id = :'workspace'::uuid;
+DELETE FROM public.jobs WHERE id = :'job'::uuid AND kind = 'schema_smoke_no_action';
+COMMIT;
+SQL
+"${restore_run[@]}" --input-type=module -e '
+  import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
+  if (!await checkDatabaseSchema(AbortSignal.timeout(2500))) process.exitCode = 1;
+' || fail "readiness did not recover after restoring required schema column"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "schema guard started a long-running writer"
+echo "PASS worker refused empty and incomplete schemas before heartbeat or job claim; restored schema is ready"
