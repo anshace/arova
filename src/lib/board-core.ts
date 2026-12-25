@@ -71,13 +71,14 @@ async function vaultAuthorizationSafe(workspaceId: string, label: string): Promi
 }
 
 export async function recordDelivery(workspaceId: string, channel: { id: string }, event: ChannelEvent, out: { ok: boolean; status: string; detail: string }, direction: "out" | "in" = "out") {
-  await db.update(channels).set({
+  const [updated] = await db.update(channels).set({
     lastDeliveryAt: new Date(),
     lastStatus: out.status,
     lastError: out.ok ? null : out.detail.slice(0, 500),
     delivered: sql`${channels.delivered} + ${out.ok ? 1 : 0}`,
     failed: sql`${channels.failed} + ${out.ok ? 0 : 1}`,
-  }).where(eq(channels.id, channel.id));
+  }).where(and(eq(channels.id, channel.id), eq(channels.workspaceId, workspaceId))).returning({ id: channels.id });
+  if (!updated) return;
   await db.insert(channelDeliveries).values({
     workspaceId, channelId: channel.id, direction, event: event.kind,
     status: out.status, detail: out.detail.slice(0, 500), runId: event.runId ?? null,
