@@ -25,7 +25,7 @@ A configured flag, a saved connection, or a selected provider means the prerequi
 
 | Capability | Setup prerequisite | Evidence that works |
 |---|---|---|
-| Database | `DATABASE_URL` points to a dedicated, initialized PostgreSQL database | `npm run db:check` reports ownership; `GET /api/health` checks connectivity; load a workspace to verify its schema works. Neither check alone proves a production migration is complete. |
+| Database | `DATABASE_URL` points to a dedicated, initialized PostgreSQL database | `npm run db:check` reports ownership; `GET /api/health` checks connectivity; `GET /api/ready` checks declared table/column visibility. Verify migrations and constraints and load a staged workspace; none of these checks alone proves full data or integration integrity. |
 | Model chat | `XAI_API_KEY` or `OPENAI_API_KEY`, or a configured custom profile (see below) | Select a provider for a test agent, send a harmless prompt, and confirm the provider-backed answer and persisted thread. Local-mode replies are not model verification. |
 | Sign-in | `AUTH_PROVIDERS` and the named client credentials/issuer; use `REQUIRE_SIGNIN=1` to require sign-in to the board | Complete a real OIDC sign-in and sign-out; test the owner/operator/viewer permissions and removed-member denial in a test workspace. A sign-in button is not proof of a working identity provider. |
 | Routine clock and durable work | App remains running or an authenticated outside clock; run a separate durable worker (`npm run worker`, or the Compose `worker` profile described below) for queued work | Automations → 24/7 confirms a recent clock beat and live queue worker; observe one scheduled run through its terminal record. A beat alone does not mean the model call succeeded. |
@@ -171,5 +171,7 @@ For CI that needs a structured evidence artifact, use `npm run --silent evals --
 - Sample rows are labelled. Skipped evals and unconfigured capabilities must never be mistaken for success.
 
 ## Operational checklist before production
+
+Use the [release candidate checklist](docs/RELEASE-CHECKLIST.md) to record exact-main CI, dependency review/audit, recovery and live staging evidence before deciding what is ready for rollout.
 
 The implemented pieces above are not proof of production readiness. Before public rollout, verify authenticated membership and route protections; isolate workspaces and secrets; audit the trust of every connector and inbound endpoint; test queue recovery, quotas and cancellations; verify the backup/restore of the database and attachment storage; and run the test suite, typecheck, production build and relevant live integration checks. Keep real credentials in protected configuration or the vault, with a separate protected encryption key. Explicitly migrate legacy plaintext webhook destinations and address existing inbound bearer-token storage before public rollout; new outbound encryption does not migrate old rows or historical backups. Record any unverified integration instead of showing it as live. Do not expose an unreviewed installation as a multi-tenant SaaS.
