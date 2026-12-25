@@ -6,7 +6,7 @@ export class ProviderResponseTooLargeError extends Error {
 }
 export async function readBoundedProviderText(res: Response): Promise<string> {
   if (Number(res.headers.get("content-length")) > PROVIDER_RESPONSE_MAX_BYTES) {
-    await res.body?.cancel().catch(() => {});
+    void res.body?.cancel().catch(() => {});
     throw new ProviderResponseTooLargeError();
   }
   const reader = res.body?.getReader();
@@ -27,7 +27,8 @@ export async function readBoundedProviderText(res: Response): Promise<string> {
       text += decoder.decode(value, { stream: true });
     }
   } finally {
-    if (!complete) await reader.cancel().catch(() => {});
+    // Initiate cancellation, but an uncooperative underlying stream must not delay refusal.
+    if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

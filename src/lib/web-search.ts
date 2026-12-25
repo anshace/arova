@@ -84,9 +84,11 @@ export async function searchWeb(query: string, profile: SearchProfile, deps: Sea
   else if (profile.apiKey) headers.authorization = `Bearer ${profile.apiKey}`;
 
   try {
-    const response = await (deps.fetchImpl ?? fetch)(built.url.toString(), { headers, signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
+    // The configured endpoint is the only destination authorized for the query and provider key.
+    const response = await (deps.fetchImpl ?? fetch)(built.url.toString(), { headers, redirect: "manual", signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      void response.body?.cancel().catch(() => {});
+      if ([301, 302, 303, 307, 308].includes(response.status)) return { ok: false, error: "The search endpoint redirected; configure its final URL." };
       return { ok: false, error: `The search provider answered ${response.status}.` };
     }
     let body: unknown;

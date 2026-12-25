@@ -126,6 +126,9 @@ export function parseMcpSseResponse(text: string, expectedId: number): McpRespon
 async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: number; method: string; params: unknown }, authorization: string | undefined, timeoutMs: number): Promise<McpResponse> {
   const res = await fetch(endpoint.url, {
     method: "POST",
+    // A configured endpoint is the destination for credentials and tool arguments. Do not
+    // let its response choose a second destination, including a method-preserving redirect.
+    redirect: "manual",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
@@ -135,7 +138,8 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
+    void res.body?.cancel().catch(() => {});
+    if ([301, 302, 303, 307, 308].includes(res.status)) throw new Error("MCP endpoint redirected; configure its final URL");
     throw new Error(`MCP server answered HTTP ${res.status}`);
   }
   const contentType = res.headers.get("content-type") ?? "";

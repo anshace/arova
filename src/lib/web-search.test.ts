@@ -145,3 +145,16 @@ test("an oversized provider body is refused, even when it starts with usable sou
   assert.ok(usable.ok);
   assert.equal(usable.results[0].url, "https://example.org/source#exact");
 });
+
+test("configured search endpoints cannot redirect a query or subscription token", async () => {
+  let calls = 0;
+  const result = await searchWeb("fixture query", brave, { fetchImpl: async (url, init) => {
+    calls++;
+    assert.equal(new URL(String(url)).hostname, "api.search.brave.com");
+    assert.equal(init?.redirect, "manual");
+    assert.equal((init?.headers as Record<string, string>)["x-subscription-token"], "k");
+    return new Response(null, { status: 308, headers: { location: "http://different.invalid/search" } });
+  } });
+  assert.equal(calls, 1);
+  assert.deepEqual(result, { ok: false, error: "The search endpoint redirected; configure its final URL." });
+});
