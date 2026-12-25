@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent } from "react";
+import { createContext, useContext, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Bot, CalendarDays, Check, CircleHelp, Compass, Copy,
   Globe2, LayoutDashboard, Menu, Network, Pause, Play, Plus, RotateCcw, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Sun,
   Trash2, User, Users, WandSparkles, X, Zap, ListChecks, Building2, Cpu, Gauge, Link2, PanelLeftClose, PanelLeftOpen, MessageSquare, ArrowDownLeft, Brain, Pin, PinOff, Webhook, Pencil, BookOpen, ExternalLink, Mic, type LucideIcon,
 } from "lucide-react";
 import { TOOL_REGISTRY, mcpSummary, resolveTools, tokenBudgetFor, type Capabilities as ToolCaps } from "@/lib/tools";
+import { skillExport } from "@/lib/saved-skills";
 import { SKILL_REGISTRY, resolveSkills } from "@/lib/skills";
 import { parseMarkdown, splitReasoning, type Block, type Inline as MdInline } from "@/lib/markdown";
 import { hueFor, hueVars, sectionColor } from "@/lib/identity";
@@ -30,6 +31,7 @@ import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/works
 import { decideWorkspaceAccess } from "@/lib/workspace-access-policy";
 import { credentialRevealScope, secretRevealContext, newSecretReveal, newRevealTicket, readSecretReveal, beginSecretReveal, completeSecretReveal, hideSecretReveal } from "@/lib/secret-reveal";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
+import { isOwnerBoardAction } from "@/lib/board-action-permissions";
 import { ApprovalFocusBoundary } from "./ApprovalFocusBoundary";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
@@ -234,6 +236,8 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
   }} aria-label={label}><Check size={12} style={{ opacity: done ? 1 : 0 }} />{done ? "copied" : <><Copy size={12} />{label}</>}</button>;
 }
 
+const ReadOnlyWorkspace = createContext(true);
+
 export default function Workbench() {
   const [data, setData] = useState<Board | null>(null);
   const displayedWorkspace = useRef<string | null>(null);
@@ -245,6 +249,8 @@ export default function Workbench() {
     data.workspace.id, data.auth.requireSignin, "write"
   ) : null;
   const canCompose = composerAccess?.ok === true;
+  const writeBlocked = !canCompose;
+  const ownerWriteBlocked = writeBlocked || (!!data?.identity.signedIn && data.identity.signedIn.role !== "owner");
   const composerBlockedReason = data?.identity.signedIn?.role === "viewer"
     ? "Read-only workspace. Ask its owner for operator access to send messages or briefs."
     : composerAccess && !composerAccess.ok ? composerAccess.error : "A writable workspace is required to send messages or briefs.";
@@ -347,7 +353,7 @@ export default function Workbench() {
   useEffect(() => { fetch("/api/push/vapid").then(r => r.json()).then(j => setPushState(j)).catch(() => setPushState({ configured: false })); }, []);
   /** Spec 56 — subscribe this browser: register the worker, ask permission, send the subscription. */
   const enablePush = async () => {
-    if (!pushState?.configured || !pushState.publicKey) return;
+    if (writeBlocked || !pushState?.configured || !pushState.publicKey) return;
     try {
       const reg = await navigator.serviceWorker.register("/sw.js");
       await navigator.serviceWorker.ready;
@@ -600,13 +606,13 @@ export default function Workbench() {
   useEffect(() => { load(); }, [load]);
   /** New workspaces default to New York. Adopt the browser's zone once so "8:00 AM" means the reader's 8:00 AM. */
   useEffect(() => {
-    if (!data || data.queue.paused || data.routines.length || localStorage.getItem("arova_tz_synced")) return;
+    if (writeBlocked || !data || data.queue.paused || data.routines.length || localStorage.getItem("arova_tz_synced")) return;
     localStorage.setItem("arova_tz_synced", "1");
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (local && local !== data.workspace.timezone && data.workspace.timezone === "America/New_York") {
       void fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(data.workspace.id) }, body: JSON.stringify({ action: "updateWorkspace", timezone: local }) }).then(() => load());
     }
-  }, [data, load]);
+  }, [data, load, writeBlocked]);
   /** A scheduled run finishes after the page loaded, so keep looking while anything is RUNNING. */
   const executing = !!data && (data.runs.some(r => r.status === "RUNNING") || data.routines.some(r => r.lastStatus === "RUNNING"));
   useEffect(() => { if (!executing) return; const t = setInterval(() => { void load(); }, 5000); return () => clearInterval(t); }, [executing, load]);
@@ -681,6 +687,10 @@ export default function Workbench() {
   useEffect(() => { if (!sandboxAgent && data?.agents.length) setSandboxAgent(data.agents[0].id); }, [data, sandboxAgent]);
 
   async function act(action: string, payload: Record<string, unknown> = {}, say?: string) {
+    if (writeBlocked || (ownerWriteBlocked && isOwnerBoardAction(action))) {
+      setToast(writeBlocked ? "This workspace is read-only. Ask its owner for operator access to make changes." : "Only the workspace owner can perform this action.");
+      return null;
+    }
     if (turnRequest.current) { setToast("Let the running reply or brief finish before changing the workspace."); return null; }
     setActionBusy(true);
     const routineKey = action === "runRoutine" ? String(payload.routineId ?? "") : "";
@@ -866,25 +876,27 @@ export default function Workbench() {
    * more" when the window actually filled, so this button never promises an empty page forever. */
   const [earlierBusy, setEarlierBusy] = useState(false);
   const loadEarlier = async () => {
-    // The cursor is (createdAt, id): rows written together share a timestamp, and a timestamp-only
-    // boundary would skip the rest of that group.
-    const oldest = (data?.messages ?? []).reduce<Message | null>((min, m) =>
-      !min || m.createdAt < min.createdAt || (m.createdAt === min.createdAt && m.id < min.id) ? m : min, null);
+    // The board and earlier pages arrive in exact database order. The server resolves
+    // the first row's stored tuple, without comparing millisecond-rounded JSON dates.
+    const oldest = data?.messages[0];
     if (!data || !oldest || earlierRequest.current.pending || busy) return;
     const workspaceId = data.workspace.id;
     earlierRequest.current.pending = true;
     earlierRequest.current.generation += 1;
     setEarlierBusy(true);
     try {
-      const r = await act("loadEarlier", { before: oldest.createdAt, beforeId: oldest.id });
-      if (!r) return; // keep the current history and retry button when the request fails
-      if (r.board?.workspace?.id !== workspaceId || !Array.isArray(r.earlier) || typeof r.earlierHasMore !== "boolean") {
+      const response = await fetch(`/api/history/earlier?beforeId=${encodeURIComponent(oldest.id)}`, { headers: expectedWorkspaceHeaders(workspaceId), cache: "no-store" });
+      const r = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(r?.error ?? "Earlier history could not be read.");
+      if (r?.workspaceId !== workspaceId || !Array.isArray(r.earlier) || typeof r.earlierHasMore !== "boolean") {
         setToast("Earlier history could not be read. Try again.");
         return;
       }
       setData(prev => prev?.workspace.id === workspaceId
         ? { ...prev, messages: mergeEarlierMessages(prev.messages, r.earlier as Message[]), olderMessages: r.earlierHasMore }
         : prev);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "Earlier history could not be read. Try again.");
     } finally {
       earlierRequest.current.pending = false;
       setEarlierBusy(false);
@@ -1213,7 +1225,7 @@ export default function Workbench() {
     recordRows.sort((x, y) => y.time.localeCompare(x.time));
   }
 
-  return <ApprovalFocusBoundary scope={JSON.stringify([data.workspace.id, data.identity.signedIn?.role, pane, agentId, channelId, activity])} approvals={data.approvals}><div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${drawerVisible ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
+  return <ReadOnlyWorkspace.Provider value={writeBlocked}><ApprovalFocusBoundary scope={JSON.stringify([data.workspace.id, data.identity.signedIn?.role, pane, agentId, channelId, activity])} approvals={data.approvals}><div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${drawerVisible ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
     <nav className="iconrail" aria-label="Sections">
       <button className="rail-logo" title={`Arova · ${data.workspace.name}`} onClick={() => { setPane("overview"); setPanelOpen(true); setRail(false); }}><Sparkles size={18} strokeWidth={2.2} /></button>
       <div className="rail-items">
@@ -1236,7 +1248,7 @@ export default function Workbench() {
     <aside id="section-panel" className={`sidepanel ${drawerVisible ? "open" : ""}`} aria-label={`${panelTitle} panel`} inert={!panelVisible || undefined}>
       <div className="sp-head">
         <div className="sp-title"><h2>{panelTitle}</h2></div>
-        {(section === "agents" || section === "org" || section === "scheduler" || section === "research") && <button className="sp-icon" title={section === "agents" ? "New agent" : section === "org" ? "New team" : section === "research" ? "New project" : "New routine"} aria-label="Create new" onClick={() => {
+        {(section === "agents" || section === "org" || section === "scheduler" || section === "research") && <button disabled={writeBlocked} className="sp-icon" title={section === "agents" ? "New agent" : section === "org" ? "New team" : section === "research" ? "New project" : "New routine"} aria-label="Create new" onClick={() => {
           if (section === "agents") setDialog("agent");
           else if (section === "org") setDialog("team");
           else if (section === "research") setDialog("research");
@@ -1247,9 +1259,9 @@ export default function Workbench() {
 
       {section === "overview" && <div className="sp-scroll">
         <div className="sp-group">Quick actions</div>
-        <button className="sp-item" onClick={() => setDialog("agent")}><span className="sp-item-icon"><Bot size={16} /></span><span className="sp-item-main"><b>New agent</b><em>Add someone to the crew</em></span></button>
-        <button className="sp-item" onClick={() => setDialog("team")}><span className="sp-item-icon"><Network size={16} /></span><span className="sp-item-main"><b>New team</b><em>Group agents and reporting lines</em></span></button>
-        <button className="sp-item" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }}><span className="sp-item-icon"><CalendarDays size={16} /></span><span className="sp-item-main"><b>New routine</b><em>Put work on a schedule</em></span></button>
+        <button disabled={writeBlocked} className="sp-item" onClick={() => setDialog("agent")}><span className="sp-item-icon"><Bot size={16} /></span><span className="sp-item-main"><b>New agent</b><em>Add someone to the crew</em></span></button>
+        <button disabled={writeBlocked} className="sp-item" onClick={() => setDialog("team")}><span className="sp-item-icon"><Network size={16} /></span><span className="sp-item-main"><b>New team</b><em>Group agents and reporting lines</em></span></button>
+        <button disabled={writeBlocked} className="sp-item" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }}><span className="sp-item-icon"><CalendarDays size={16} /></span><span className="sp-item-main"><b>New routine</b><em>Put work on a schedule</em></span></button>
         <button className="sp-item" onClick={() => { setActivity(true); setRail(false); }}><span className="sp-item-icon"><Activity size={16} /></span><span className="sp-item-main"><b>Activity feed</b><em>{realPending.length ? `${realPending.length} awaiting your review` : "Everything the server stored"}</em></span></button>
         <div className="sp-group">Workspace status</div>
         <div className="sp-card">
@@ -1283,7 +1295,7 @@ export default function Workbench() {
           </div>}
           {!data.agents.some(agentMatch) && (data.agents.length
             ? <p className="bench-none">No agent matches that search or tab.</p>
-            : <div className="bench-empty-sheet"><h3>No one here yet</h3><p>Add the first agent to start your crew.</p><button className="primary" onClick={() => setDialog("agent")}><Plus size={14} />Add agent</button></div>)}
+            : <div className="bench-empty-sheet"><h3>No one here yet</h3><p>Add the first agent to start your crew.</p><button disabled={writeBlocked} className="primary" onClick={() => setDialog("agent")}><Plus size={14} />Add agent</button></div>)}
         </div>
       </>}
 
@@ -1291,7 +1303,7 @@ export default function Workbench() {
         <Tabs value={orgTab} onChange={setOrgTab} items={[{ id: "teams", label: "Teams", count: data.teams.length }, { id: "bench", label: "Bench", count: unfiled.length }]} />
         <div className="sp-scroll">
           {orgTab === "teams" && <>
-            {!data.teams.length && <div className="bench-empty-sheet"><h3>No teams yet</h3><p>Teams give agents shared context and reporting lines.</p><button className="primary" onClick={() => setDialog("team")}><Plus size={14} />New team</button></div>}
+            {!data.teams.length && <div className="bench-empty-sheet"><h3>No teams yet</h3><p>Teams give agents shared context and reporting lines.</p><button disabled={writeBlocked} className="primary" onClick={() => setDialog("team")}><Plus size={14} />New team</button></div>}
             {data.teams.map(t => {
               const size = data.agents.filter(a => a.teamId === t.id).length;
               const lines = data.agents.filter(a => a.teamId === t.id && a.managerId).length;
@@ -1300,7 +1312,7 @@ export default function Workbench() {
                 <span className="sp-item-main"><b>{t.name}</b><em>{size} seat{size === 1 ? "" : "s"} · {lines ? `${lines} reporting line${lines === 1 ? "" : "s"}` : "flat"}</em></span>
               </button>;
             })}
-            {data.teams.length > 0 && <button className="sp-item sp-item-add" onClick={() => setDialog("team")}><span className="sp-item-icon"><Plus size={16} /></span><span className="sp-item-main"><b>New team</b></span></button>}
+            {data.teams.length > 0 && <button disabled={writeBlocked} className="sp-item sp-item-add" onClick={() => setDialog("team")}><span className="sp-item-icon"><Plus size={16} /></span><span className="sp-item-main"><b>New team</b></span></button>}
           </>}
           {orgTab === "bench" && <>
             {!unfiled.length && <p className="bench-none">Everyone belongs to a team.</p>}
@@ -1312,7 +1324,7 @@ export default function Workbench() {
       {section === "scheduler" && <div className="sp-scroll">
         <div className="sp-group">{autoTab === "routines" ? "Routines" : autoTab === "runs" ? "Runs" : autoTab === "evals" ? "Evals" : "Control room"}</div>
           {autoTab === "routines" && <>
-            {!data.routines.length && <p className="bench-none">No routines yet. Use + to add one.</p>}
+            {!data.routines.length && <p className="bench-none">No routines yet. {writeBlocked ? "An operator can add one." : "Use + to add one."}</p>}
             {data.routines.map(r => <button key={r.id} className="sp-item" onClick={() => { setAutoTab("routines"); setPane("scheduler"); setRail(false); }}>
               <span className="sp-item-icon"><CalendarDays size={16} /></span>
               <span className="sp-item-main"><b>{r.name}</b><em>{byId(r.agentId)?.name ?? "Agent"} · {describeSchedule(r.schedule, r.timezone)}</em></span>
@@ -1411,7 +1423,7 @@ export default function Workbench() {
           <div className="page-heading"><h1>{pane === "overview" ? "Overview" : pane === "org" ? "Organisation" : pane === "scheduler" ? "Automations" : pane === "tools" ? "Integrations" : pane === "research" ? "Research" : "Settings"}</h1></div>
           <div className="push" />
           {pane !== "overview" && <button className="ghost only-narrow" onClick={() => setActivity(true)}><Activity size={15} />Activity</button>}
-          {pane === "overview" && <><span className="header-date">{new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</span><button className="ghost only-narrow" onClick={() => setActivity(true)}><Activity size={15} />Activity</button><button className="header-create" onClick={() => setDialog("agent")}><Plus size={16} /> New agent</button></>}
+          {pane === "overview" && <><span className="header-date">{new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</span><button className="ghost only-narrow" onClick={() => setActivity(true)}><Activity size={15} />Activity</button><button disabled={writeBlocked} className="header-create" onClick={() => setDialog("agent")}><Plus size={16} /> New agent</button></>}
         </> : agent && <>
           <div className="ident" style={hue}>
             <span className="ident-tile"><FaceIcon agent={agent} size={17} /></span>
@@ -1428,11 +1440,12 @@ export default function Workbench() {
           <div className="push" />
           <button className="ghost only-narrow" onClick={() => setActivity(true)}><Activity size={15} />Activity</button>
           <button className="ghost" onClick={() => setSettingsFor(agent.id)}><SlidersHorizontal size={15} />Agent</button>
-          <button className="ghost" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent.id }); setDialog("routine"); }}><CalendarDays size={15} />Routine</button>
+          <button disabled={writeBlocked} className="ghost" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent.id }); setDialog("routine"); }}><CalendarDays size={15} />Routine</button>
         </>}
         {!pane && !agent && <div className="page-heading"><h1>Agents</h1></div>}
       </header>
 
+      {writeBlocked && <p className="hint" role="note">Read-only workspace. You can browse and export available records. Ask the owner for operator access to make changes.</p>}
       {otherTurn && <div className="turn-notice">
         <span role="status">{otherTurn.origin.kind === "team" ? "A brief" : "A reply"} is running in <b>{otherTurn.origin.name}</b>.{draftAddress ? " You can draft here while it finishes." : ""}</span>
         <button className="ghost" type="button" onClick={() => {
@@ -1444,21 +1457,21 @@ export default function Workbench() {
 
       <div className="sheet-body" ref={bodyRef}>
         {!pane && !agent && <div className="pane"><section className="blank" aria-labelledby="empty-bench-title">
-          <h2 id="empty-bench-title">Your first agent starts here</h2>
-          <p>Create an agent with a name and a role, then open its conversation to get started.</p>
-          <div className="blank-actions"><button className="primary" onClick={() => setDialog("agent")}><Plus size={15} />Create your first agent</button><button className="ghost" onClick={() => setPane("overview")}>Overview</button></div>
+          <h2 id="empty-bench-title">{writeBlocked ? "No agents in this workspace yet" : "Your first agent starts here"}</h2>
+          <p>{writeBlocked ? "An owner or operator can create an agent. Its conversation will appear here." : "Create an agent with a name and a role, then open its conversation to get started."}</p>
+          <div className="blank-actions"><button disabled={writeBlocked} className="primary" onClick={() => setDialog("agent")}><Plus size={15} />Create your first agent</button><button className="ghost" onClick={() => setPane("overview")}>Overview</button></div>
         </section></div>}
         {pane === "overview" && <div className="overview-page">
           <div className="overview-content">
-            {!data.agents.length && <section className="welcome" aria-labelledby="welcome-h">
+            {!writeBlocked && !data.agents.length && <section className="welcome" aria-labelledby="welcome-h">
               <h2 id="welcome-h">Hire your first AI teammate</h2>
               <p>Give an agent a name and a job, talk to it, then put it on a schedule so the work happens while you are away.</p>
               <ol className="welcome-steps">
-                <li><button onClick={() => setDialog("agent")}><b>1</b><span><strong>Create an agent</strong>Name it, describe its role, pick a model.</span></button></li>
+                <li><button disabled={writeBlocked} onClick={() => setDialog("agent")}><b>1</b><span><strong>Create an agent</strong>Name it, describe its role, pick a model.</span></button></li>
                 <li><button onClick={() => { setAutoTab("routines"); setPane("scheduler"); }}><b>2</b><span><strong>Add a time trigger</strong>Daily, weekdays, weekly or every few minutes.</span></button></li>
                 <li><button onClick={() => { setAutoTab("always-on"); setPane("scheduler"); }}><b>3</b><span><strong>Keep it running 24/7</strong>See live whether the scheduler is ticking.</span></button></li>
               </ol>
-              <div className="welcome-actions"><button className="primary" onClick={() => setDialog("agent")}><Plus size={15} />Create your first agent</button></div>
+              <div className="welcome-actions"><button disabled={writeBlocked} className="primary" onClick={() => setDialog("agent")}><Plus size={15} />Create your first agent</button></div>
             </section>}
             <div className="overview-section-head"><div><h2>Workspace pulse</h2></div><span className="section-aside"><span className="pulse on" /> Live from your workspace</span></div>
             <div className="pulse-strip">
@@ -1469,8 +1482,8 @@ export default function Workbench() {
               <button className="pulse-sched" onClick={() => { setAutoTab("always-on"); setPane("scheduler"); }} title="Open the 24/7 control room"><span className={`pulse ${data.scheduler.headline === "always-on" ? "on" : ""}`} />scheduler <b className={data.scheduler.headline}>{data.scheduler.headline === "always-on" ? "live" : data.scheduler.headline === "degraded" ? "silent" : "on open"}</b></button>
               <span className="push mono">{callsToday} of {data.limits.dailyModelCalls || "no"} model calls today</span>
             </div>
-            <div className="overview-section-head agent-heading"><div><h2>Meet your agents <span className="subtle-count">{data.agents.length}</span></h2></div><button className="section-action" onClick={() => setDialog("agent")}>Add an agent <Plus size={16} /></button></div>
-            <div className="agent-grid">{data.agents.map((a) => <button className="agent-card" key={a.id} onClick={() => openSeat(a.id)} style={hueOf(a.id)}><span className="agent-card-top"><span className="agent-avatar"><FaceIcon agent={a} size={23} /></span><ArrowUpRight size={17} className="agent-go" /></span><span className="agent-card-name">{a.name}</span><span className="agent-card-role">{a.role}</span><span className="agent-card-divider"/><span className="agent-card-bottom"><span><span className={`agent-live ${a.status !== "ACTIVE" ? "paused" : ""}`} />{a.status === "ACTIVE" ? "Available" : "Paused"}</span><span>{messageCountOf(a.id)} message{messageCountOf(a.id) === 1 ? "" : "s"}</span></span></button>)}<button className="agent-card agent-card-add" onClick={() => setDialog("agent")}><span className="agent-add-icon"><Plus size={25} strokeWidth={1.4} /></span><span className="agent-card-name">Make room for more</span><span className="agent-card-role">Build an agent for any kind of work.</span><span className="agent-add-bottom">Create agent <ArrowRight size={16} /></span></button></div>
+            <div className="overview-section-head agent-heading"><div><h2>Meet your agents <span className="subtle-count">{data.agents.length}</span></h2></div><button disabled={writeBlocked} className="section-action" onClick={() => setDialog("agent")}>Add an agent <Plus size={16} /></button></div>
+            <div className="agent-grid">{data.agents.map((a) => <button className="agent-card" key={a.id} onClick={() => openSeat(a.id)} style={hueOf(a.id)}><span className="agent-card-top"><span className="agent-avatar"><FaceIcon agent={a} size={23} /></span><ArrowUpRight size={17} className="agent-go" /></span><span className="agent-card-name">{a.name}</span><span className="agent-card-role">{a.role}</span><span className="agent-card-divider"/><span className="agent-card-bottom"><span><span className={`agent-live ${a.status !== "ACTIVE" ? "paused" : ""}`} />{a.status === "ACTIVE" ? "Available" : "Paused"}</span><span>{messageCountOf(a.id)} message{messageCountOf(a.id) === 1 ? "" : "s"}</span></span></button>)}<button disabled={writeBlocked} className="agent-card agent-card-add" onClick={() => setDialog("agent")}><span className="agent-add-icon"><Plus size={25} strokeWidth={1.4} /></span><span className="agent-card-name">Make room for more</span><span className="agent-card-role">Build an agent for any kind of work.</span><span className="agent-add-bottom">Create agent <ArrowRight size={16} /></span></button></div>
           </div>
           <aside className="overview-aside" aria-label="Schedule and recent work">
             <section className="ov-card">
@@ -1512,13 +1525,13 @@ export default function Workbench() {
               if (!text || busy || !address) return;
               if (await act("saveMemory", { teamId: channel.id, text, kind: submitted.kind }, "This organisation will remember it")) updateMemoryAt(address, current => acknowledgeMemoryDraft(current, submitted));
             }}>
-              <select aria-label="Kind of memory" value={memoryDraft.kind} onChange={e => { const kind = e.target.value as MemoryKind; setMemoryDraft(current => ({ ...current, kind })); }}>
+              <select disabled={writeBlocked} aria-label="Kind of memory" value={memoryDraft.kind} onChange={e => { const kind = e.target.value as MemoryKind; setMemoryDraft(current => ({ ...current, kind })); }}>
                 <option value="decision">decision</option><option value="note">note</option><option value="glossary">glossary</option>
               </select>
-              <input aria-label="What to remember" value={memoryDraft.text} maxLength={240} placeholder="What should this org remember next time?" onChange={e => { const text = e.target.value; setMemoryDraft(current => ({ ...current, text })); }} />
-              <button className="primary" type="submit" disabled={busy || !memoryDraft.text.trim()}><Plus size={13} />Remember</button>
+              <input disabled={writeBlocked} aria-label="What to remember" value={memoryDraft.text} maxLength={240} placeholder="What should this org remember next time?" onChange={e => { const text = e.target.value; setMemoryDraft(current => ({ ...current, text })); }} />
+              <button className="primary" type="submit" disabled={writeBlocked || (busy || !memoryDraft.text.trim())}><Plus size={13} />Remember</button>
             </form>
-            <button className="ghost" type="button" disabled={busy} onClick={async () => {
+            <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={async () => {
               const address = memoryAddress;
               if (!address) return;
               const r = await act("distilMemory", { teamId: channel.id }, "Read each proposal before saving it");
@@ -1529,7 +1542,7 @@ export default function Workbench() {
               {proposals.map((p, i) => <div className="memory-row propose" key={`${p.text}-${i}`}>
                 <span className="memory-kind" data-kind={p.kind}>{p.kind}</span>
                 <span className="memory-main"><b>{p.text}</b></span>
-                <button className="ghost" type="button" disabled={busy} onClick={async () => {
+                <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={async () => {
                   const address = memoryAddress, submitted = proposals;
                   if (!address) return;
                   if (await act("saveMemory", { teamId: channel.id, text: p.text, kind: p.kind }, "Saved to this organisation's memory")) updateMemoryAt(address, current => acknowledgeMemoryProposal(current, submitted, i));
@@ -1542,8 +1555,8 @@ export default function Workbench() {
               <span className="memory-main">
                 {memoryEdit?.id === m.id
                   ? <span className="memory-editrow">
-                    <input autoFocus aria-label="Rewrite this note" value={memoryEdit.text} maxLength={1200} onChange={e => setMemoryEdit({ id: m.id, text: e.target.value })} onKeyDown={e => { if (e.key === "Escape") setMemoryEdit(null); }} />
-                    <button className="primary" type="button" disabled={busy || memoryEdit.text.trim().length < 3} onClick={async () => {
+                    <input disabled={writeBlocked} autoFocus aria-label="Rewrite this note" value={memoryEdit.text} maxLength={1200} onChange={e => setMemoryEdit({ id: m.id, text: e.target.value })} onKeyDown={e => { if (e.key === "Escape") setMemoryEdit(null); }} />
+                    <button className="primary" type="button" disabled={writeBlocked || (busy || memoryEdit.text.trim().length < 3)} onClick={async () => {
                       const address = memoryAddress, submitted = memoryEdit;
                       if (!address) return;
                       if (await act("updateMemory", { memoryId: m.id, text: submitted.text.trim() }, "Rewritten")) updateMemoryAt(address, current => acknowledgeMemoryEdit(current, submitted));
@@ -1554,9 +1567,9 @@ export default function Workbench() {
                 <em>{m.agentId ? byId(m.agentId)?.name ?? "a removed seat" : "you"} · {stamp(m.createdAt)} · used {m.hits} {m.hits === 1 ? "time" : "times"}{m.lastUsedAt ? ` (${ago(m.lastUsedAt)})` : " · never"}{m.sourceIds.length ? <> · <button type="button" className="mem-src" title="Jump to the posts this was distilled from" onClick={() => { const el = m.sourceIds.map(id => document.getElementById(`post-${id}`)).find(Boolean); const box = bodyRef.current; if (el && box) box.scrollTop = el.offsetTop - box.offsetTop - 16; }}>from {m.sourceIds.length} post(s)</button></> : ""}{staleMemoryIds.has(m.id) ? " · superseded" : ""}</em>
               </span>
               {memoryEdit?.id !== m.id && <>
-                <button className="icon-btn" type="button" title="Rewrite this note" disabled={busy} onClick={() => setMemoryEdit({ id: m.id, text: m.text })}><Pencil size={14} /></button>
-                <button className="icon-btn" type="button" title={m.pinned ? "Unpin this note" : "Pin: always offered, whatever the question"} disabled={busy} onClick={() => void act("updateMemory", { memoryId: m.id, pinned: !m.pinned }, m.pinned ? "Unpinned" : "Pinned first")}>{m.pinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
-                <button className="icon-btn" type="button" title="Forget this note" disabled={busy} onClick={() => void act("deleteMemory", { memoryId: m.id }, "Forgotten")}><Trash2 size={14} /></button>
+                <button className="icon-btn" type="button" title="Rewrite this note" disabled={writeBlocked || busy} onClick={() => setMemoryEdit({ id: m.id, text: m.text })}><Pencil size={14} /></button>
+                <button className="icon-btn" type="button" title={m.pinned ? "Unpin this note" : "Pin: always offered, whatever the question"} disabled={writeBlocked || busy} onClick={() => void act("updateMemory", { memoryId: m.id, pinned: !m.pinned }, m.pinned ? "Unpinned" : "Pinned first")}>{m.pinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
+                <button className="icon-btn" type="button" title="Forget this note" disabled={writeBlocked || busy} onClick={() => void act("deleteMemory", { memoryId: m.id }, "Forgotten")}><Trash2 size={14} /></button>
               </>}
             </div>)}
           </div>}
@@ -1573,8 +1586,8 @@ export default function Workbench() {
                 return reveal === current.reveal ? current : { ...current, reveal, label: r && current.label === submitted ? "" : current.label };
               });
             }}>
-              <input aria-label="Trigger name" value={triggerLabel} maxLength={60} placeholder="Name it (e.g. nightly build report)" onChange={e => setTriggerLabel(e.target.value)} />
-              <button className="primary" type="submit" disabled={busy || !triggerRevealContext || triggerLabel.trim().length < 2}><Plus size={13} />Create trigger</button>
+              <input disabled={writeBlocked} aria-label="Trigger name" value={triggerLabel} maxLength={60} placeholder="Name it (e.g. nightly build report)" onChange={e => setTriggerLabel(e.target.value)} />
+              <button className="primary" type="submit" disabled={writeBlocked || (busy || !triggerRevealContext || triggerLabel.trim().length < 2)}><Plus size={13} />Create trigger</button>
             </form>
             {!orgTriggers.length && <p className="bench-none">No trigger is wired to this organisation.</p>}
             {triggerCreated && orgTriggers.some(t => t.id === triggerCreated.id) && <div className="memory-add">
@@ -1593,7 +1606,7 @@ export default function Workbench() {
                 <span className="memory-main"><b className="call-line">{line}</b><em>{t.label} · {t.tokenPreview ?? "token sealed"} · fired {t.hits} {t.hits === 1 ? "time" : "times"}{t.lastFiredAt ? ` (${ago(t.lastFiredAt)})` : " · never"} · one organisation only · 60s cooldown · enqueues a durable job, answers 202</em></span>
                 {fresh && <CopyBtn text={triggerCreated!.token} label="Copy token" />}
                 <CopyBtn text={line} label="Copy" />
-                <button className="icon-btn" type="button" title="Revoke this trigger" disabled={busy} onClick={() => void act("revokeTrigger", { triggerId: t.id }, "Trigger revoked")}><Trash2 size={14} /></button>
+                <button className="icon-btn" type="button" title="Revoke this trigger" disabled={writeBlocked || busy} onClick={() => void act("revokeTrigger", { triggerId: t.id }, "Trigger revoked")}><Trash2 size={14} /></button>
               </div>;
             })}
           </div>}
@@ -1690,8 +1703,8 @@ export default function Workbench() {
                   <span className="memory-kind" data-kind={p.kind}>{p.kind}</span>
                   <span className="row-main"><b>{p.text}</b></span>
                   <span className="row-actions">
-                    <button className="ghost" type="button" disabled={busy} onClick={() => saveProposal(m.id, agent.teamId!, p)}><Check size={13} />Save</button>
-                    <button className="icon-btn" type="button" title="Dismiss this proposal" disabled={busy} onClick={() => discardProposal(m.id)}><X size={14} /></button>
+                    <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => saveProposal(m.id, agent.teamId!, p)}><Check size={13} />Save</button>
+                    <button className="icon-btn" type="button" title="Dismiss this proposal" disabled={writeBlocked || busy} onClick={() => discardProposal(m.id)}><X size={14} /></button>
                   </span>
                 </div>)}</div>
                 {attachmentNotice && <p className="hint" role="note">{attachmentNotice}</p>}
@@ -1730,7 +1743,7 @@ export default function Workbench() {
                         <div className="org-chart">{orgTree(seats).map(node => <OrgBranch key={node.name} node={node} depth={0} />)}</div>
                         <div className="team-card-foot">
                           <span>Confirm and every seat exists inside one organisation, able to ask any other seat in it. The top of the chart becomes the lead you brief, and its summons post in that channel.</span>
-                          <button className="primary" disabled={busy} onClick={() => act("createOrg", { team, brief: String(m.metadata?.brief ?? ""), members: seats, provider: agent.provider, managerId: agent.id, onBehalfOf: agent.id }, `${team} founded with ${seats.length} seats`)}>Create {seats.length} seats<ArrowRight size={14} /></button>
+                          <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createOrg", { team, brief: String(m.metadata?.brief ?? ""), members: seats, provider: agent.provider, managerId: agent.id, onBehalfOf: agent.id }, `${team} founded with ${seats.length} seats`)}>Create {seats.length} seats<ArrowRight size={14} /></button>
                         </div>
                       </>;
                     })()}
@@ -1740,7 +1753,7 @@ export default function Workbench() {
                     <ul className="team-roster">{(m.metadata?.agents as { name: string; role: string; instructions: string }[] ?? []).map(a => <li key={a.name}><b>{a.name}</b><span>{a.role}</span><em>{a.instructions}</em></li>)}</ul>
                     <div className="team-card-foot">
                       <span>They will be able to consult each other on your next question.</span>
-                      <button className="primary" disabled={busy} onClick={() => act("createTeam", { team: String(m.metadata?.team ?? "New team"), agents: m.metadata?.agents ?? [], provider: agent.provider, onBehalfOf: agent.id }, "Team created")}>Create team<ArrowRight size={14} /></button>
+                      <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createTeam", { team: String(m.metadata?.team ?? "New team"), agents: m.metadata?.agents ?? [], provider: agent.provider, onBehalfOf: agent.id }, "Team created")}>Create team<ArrowRight size={14} /></button>
                     </div>
                   </div>}
                   {m.metadata?.handoffFrom ? <div className="consult">
@@ -1752,14 +1765,14 @@ export default function Workbench() {
                     const pending = approval?.status === "PENDING" && !approval.detail.startsWith("Sample approval");
                     return <div className="propose">
                       <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
-                      {pending && approval ? <span className="propose-actions"><button className="ghost" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button className="primary" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
+                      {pending && approval ? <span className="propose-actions"><button disabled={writeBlocked} className="ghost" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button disabled={writeBlocked} className="primary" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
                         : <span className="hint" id={`approval-message-${m.id}`} tabIndex={-1}>{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
                     </div>;
                   })() : null}
                   {m.kind === "routine_proposal" && <div className="propose">
                     <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span>
                       <RoutinePreflight compact seat={agent} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
-                    <button className="primary" disabled={busy} onClick={() => act("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>
+                    <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>
                   </div>}
                   {(() => {
                     const sources = Array.isArray(m.metadata?.sources) ? m.metadata.sources as { title?: string; url?: string; index?: number }[] : [];
@@ -1801,7 +1814,7 @@ export default function Workbench() {
         </div>}
 
         {pane === "scheduler" && <div className="pane">
-          <div className="pane-head"><div><p>{data.scheduler.headline === "always-on" ? "Your scheduler is live: due routines fire on time, even with nobody in the app." : "Routines fire only while something is watching the clock. Open the 24/7 tab to make it permanent."}</p></div><div className="push" /><button className="primary" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }}><Plus size={15} />New routine</button></div>
+          <div className="pane-head"><div><p>{data.scheduler.headline === "always-on" ? "Your scheduler is live: due routines fire on time, even with nobody in the app." : "Routines fire only while something is watching the clock. Open the 24/7 tab to make it permanent."}</p></div><div className="push" /><button disabled={writeBlocked} className="primary" onClick={() => { setRoutineForm({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: agent?.id ?? "" }); setDialog("routine"); }}><Plus size={15} />New routine</button></div>
           {/* Spec 30 — the durable queue's public state: what a worker is holding, what is waiting, and the pause switch. */}
           <div className="block" style={{ marginBottom: 14 }}>
             <div className="kv"><span>Queue worker</span><span className="push"><span className={`chip ${data.queue.workerLive ? "ran" : data.queue.pending > 0 ? "waiting" : "idle"}`}><i />{data.queue.workerLive ? "live" : data.queue.lastSeenAt ? "stale — jobs wait" : "not running"}</span>{data.queue.lastSeenAt && <time className="mono" style={{ marginLeft: 8 }}>pid {data.queue.pid ?? "—"} · seen {ago(data.queue.lastSeenAt)} ago</time>}</span></div>
@@ -1811,8 +1824,8 @@ export default function Workbench() {
             {typeof data.queue.longRunningRuns === "number" && <div className="kv"><span>Runs still recorded as running after 15 minutes</span><span className="push mono">{data.queue.longRunningRuns}</span></div>}
             {(data.queue.longRunningRuns ?? 0) > 0 && <p className="hint">Age alone cannot tell whether these runs are active or interrupted. Review Runs, queue lease status and recorded effects before taking action. Do not assume failure or replay the work.</p>}
             <div className="kv"><span>Automatic work</span><span className="push">{data.queue.paused
-              ? <button className="ghost" disabled={busy} onClick={() => act("resumeWork", {}, "Work resumed — due schedules and queued jobs can continue")}><Play size={14} />Resume work</button>
-              : <button className="ghost" disabled={busy} onClick={() => act("pauseWork", {}, "Work paused — new scheduled and queue claims wait; already-claimed work may finish")}><Pause size={14} />Pause work</button>}</span></div>
+              ? <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("resumeWork", {}, "Work resumed — due schedules and queued jobs can continue")}><Play size={14} />Resume work</button>
+              : <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("pauseWork", {}, "Work paused — new scheduled and queue claims wait; already-claimed work may finish")}><Pause size={14} />Pause work</button>}</span></div>
             {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.stalled ? "running — lease needs inspection" : j.status === "RUNNING" ? "running — lease current at check" : j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
           </div>
           <div className="pane-tabs"><Tabs value={autoTab} onChange={setAutoTab} items={[{ id: "routines", label: "Routines", count: data.routines.length }, { id: "runs", label: "Runs", count: data.runs.length }, { id: "evals", label: "Evals", count: data.evals.tasks.length }, { id: "goals", label: "Goals", count: data.goals.length }, { id: "always-on", label: "24/7 control room" }]} /></div>
@@ -1824,9 +1837,9 @@ export default function Workbench() {
               <span className="row-main"><strong>{a.title}</strong><span>{a.body}</span><span className="row-when">{a.kind} · seen {ago(a.lastSeenAt)} ago{a.resolvedAt ? ` · resolved ${ago(a.resolvedAt)} ago` : ""}</span></span>
               <span className="row-side"><span className={`chip ${a.status === "open" ? "waiting" : a.status === "resolved" ? "ran" : "idle"}`}><i />{a.status}</span></span>
               <span className="row-actions">{["open", "snoozed"].includes(a.status) && <>
-                <button className="ghost" disabled={busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "seen" })}>Seen</button>
-                <button className="ghost" disabled={busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "resolved" }, "Marked resolved")}>Resolve</button>
-                <button className="icon-btn" title="Dismiss" disabled={busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "dismissed" })}><X size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "seen" })}>Seen</button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "resolved" }, "Marked resolved")}>Resolve</button>
+                <button className="icon-btn" title="Dismiss" disabled={writeBlocked || busy} onClick={() => act("updateAttention", { attentionId: a.id, status: "dismissed" })}><X size={15} /></button>
               </>}</span>
             </div>)}</div> : <div className="blank"><h3>Nothing needs you</h3><p>Watches that observe and goals that care will leave one item here each, with the evidence — never one per poll.</p></div>}
 
@@ -1837,55 +1850,55 @@ export default function Workbench() {
               <span className="row-main"><strong>{d.cadence}</strong><span>{d.channelId ? `to ${data.channels.find(c => c.id === d.channelId)?.name ?? "removed channel"}` : "no channel chosen yet — it will skip and say so"}</span><span className="row-when">{d.enabled ? <>next {d.nextSendAt ? `${dayLabel(d.nextSendAt)} ${clock(d.nextSendAt)}` : "not scheduled"}</> : "paused"}{d.lastSentAt ? ` · last sent ${ago(d.lastSentAt)} ago` : " · never sent"}</span></span>
               <span className="row-side"><span className={`chip ${d.enabled ? "ran" : "idle"}`}><i />{d.enabled ? "on" : "off"}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={() => act("updateDigest", { digestId: d.id, enabled: !d.enabled }, d.enabled ? "Digest paused" : "Digest resumed")}>{d.enabled ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
-                <button className="icon-btn" title="Delete digest" disabled={busy} onClick={() => setAskDelete({ kind: "digest", id: d.id, name: `Digest ${d.cadence}` })}><Trash2 size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("updateDigest", { digestId: d.id, enabled: !d.enabled }, d.enabled ? "Digest paused" : "Digest resumed")}>{d.enabled ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
+                <button className="icon-btn" title="Delete digest" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "digest", id: d.id, name: `Digest ${d.cadence}` })}><Trash2 size={15} /></button>
               </span>
             </div>) : <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="dg-cad">Cadence</label><input id="dg-cad" maxLength={120} value={digestForm.cadence} onChange={e => setDigestForm({ ...digestForm, cadence: e.target.value })} /><span className="hint">Same schedule vocabulary as routines — “Every weekday at 8:00 AM”.</span></div>
-              <div className="field"><label htmlFor="dg-ch">Deliver to</label><select id="dg-ch" value={digestForm.channelId} onChange={e => setDigestForm({ ...digestForm, channelId: e.target.value })}><option value="">Choose a channel…</option>{data.channels.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select><span className="hint">Create one in Integrations › Channels first — webhook and Slack both work.</span></div>
-              <button className="primary" disabled={busy || !digestForm.cadence.trim() || !digestForm.channelId} onClick={async () => { if (await act("createDigest", digestForm, "Digest scheduled")) setDigestForm({ cadence: "Every weekday at 8:00 AM", channelId: "" }); }}>Schedule digest</button>
+              <div className="field"><label htmlFor="dg-cad">Cadence</label><input disabled={writeBlocked} id="dg-cad" maxLength={120} value={digestForm.cadence} onChange={e => setDigestForm({ ...digestForm, cadence: e.target.value })} /><span className="hint">Same schedule vocabulary as routines — “Every weekday at 8:00 AM”.</span></div>
+              <div className="field"><label htmlFor="dg-ch">Deliver to</label><select disabled={writeBlocked} id="dg-ch" value={digestForm.channelId} onChange={e => setDigestForm({ ...digestForm, channelId: e.target.value })}><option value="">Choose a channel…</option>{data.channels.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select><span className="hint">Create one in Integrations › Channels first — webhook and Slack both work.</span></div>
+              <button className="primary" disabled={writeBlocked || (busy || !digestForm.cadence.trim() || !digestForm.channelId)} onClick={async () => { if (await act("createDigest", digestForm, "Digest scheduled")) setDigestForm({ cadence: "Every weekday at 8:00 AM", channelId: "" }); }}>Schedule digest</button>
             </div></div>}
 
             <h2 className="pane-h2">Goals<span className="mono">{data.goals.length}</span></h2>
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="goal-title">Goal</label><input id="goal-title" maxLength={120} placeholder="Keep the release page accurate" value={goalForm.title} onChange={e => setGoalForm({ ...goalForm, title: e.target.value })} /></div>
-              <div className="field"><label htmlFor="goal-desc">What it means</label><textarea id="goal-desc" rows={2} maxLength={2000} value={goalForm.description} onChange={e => setGoalForm({ ...goalForm, description: e.target.value })} /></div>
-              <div className="field"><label htmlFor="goal-crit">How you would know it is being met</label><input id="goal-crit" maxLength={2000} placeholder="The changelog section matches the latest tag" value={goalForm.successCriteria} onChange={e => setGoalForm({ ...goalForm, successCriteria: e.target.value })} /></div>
-              <div className="field"><label htmlFor="goal-cadence">Cadence</label><input id="goal-cadence" maxLength={120} value={goalForm.cadence} onChange={e => setGoalForm({ ...goalForm, cadence: e.target.value })} /><span className="hint">Same schedule vocabulary as routines — “Every day at 8:00 AM”, “Every hour”, “Every week”.</span></div>
-              <button className="primary" disabled={busy || !goalForm.title.trim()} onClick={async () => { if (await act("createGoal", goalForm, "Goal created")) setGoalForm({ title: "", description: "", successCriteria: "", cadence: "Every day at 8:00 AM" }); }}>Save goal</button>
+              <div className="field"><label htmlFor="goal-title">Goal</label><input disabled={writeBlocked} id="goal-title" maxLength={120} placeholder="Keep the release page accurate" value={goalForm.title} onChange={e => setGoalForm({ ...goalForm, title: e.target.value })} /></div>
+              <div className="field"><label htmlFor="goal-desc">What it means</label><textarea disabled={writeBlocked} id="goal-desc" rows={2} maxLength={2000} value={goalForm.description} onChange={e => setGoalForm({ ...goalForm, description: e.target.value })} /></div>
+              <div className="field"><label htmlFor="goal-crit">How you would know it is being met</label><input disabled={writeBlocked} id="goal-crit" maxLength={2000} placeholder="The changelog section matches the latest tag" value={goalForm.successCriteria} onChange={e => setGoalForm({ ...goalForm, successCriteria: e.target.value })} /></div>
+              <div className="field"><label htmlFor="goal-cadence">Cadence</label><input disabled={writeBlocked} id="goal-cadence" maxLength={120} value={goalForm.cadence} onChange={e => setGoalForm({ ...goalForm, cadence: e.target.value })} /><span className="hint">Same schedule vocabulary as routines — “Every day at 8:00 AM”, “Every hour”, “Every week”.</span></div>
+              <button className="primary" disabled={writeBlocked || (busy || !goalForm.title.trim())} onClick={async () => { if (await act("createGoal", goalForm, "Goal created")) setGoalForm({ title: "", description: "", successCriteria: "", cadence: "Every day at 8:00 AM" }); }}>Save goal</button>
             </div></div>
             {data.goals.length ? <div className="rows">{data.goals.map(g => <div className="row" key={g.id}>
               <span className="row-face"><Compass size={15} /></span>
               <span className="row-main"><strong>{g.title}</strong><span>{g.description}{g.successCriteria ? ` · knows: ${g.successCriteria}` : ""} · {g.cadence}</span><span className="row-when">{g.status === "active" ? <>next check {g.nextCheckAt ? `${dayLabel(g.nextCheckAt)} ${clock(g.nextCheckAt)}` : "not scheduled"}</> : "paused"}{g.lastCheckedAt ? ` · checked ${ago(g.lastCheckedAt)} ago` : ""} · {data.watches.filter(w => w.goalId === g.id).length} watch(es)</span></span>
               <span className="row-side"><span className={`chip ${g.status === "active" ? "ran" : "idle"}`}><i />{g.status}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={() => { setWatchForGoal(g.id); setWatchForm(f => ({ ...f, goalId: g.id })); }}><Plus size={14} />Watch</button>
-                <button className="ghost" disabled={busy} onClick={() => act("toggleGoal", { goalId: g.id }, g.status === "active" ? "Goal paused" : "Goal resumed")}>{g.status === "active" ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
-                <button className="icon-btn" title="Delete goal" disabled={busy} onClick={() => setAskDelete({ kind: "goal", id: g.id, name: g.title })}><Trash2 size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => { setWatchForGoal(g.id); setWatchForm(f => ({ ...f, goalId: g.id })); }}><Plus size={14} />Watch</button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("toggleGoal", { goalId: g.id }, g.status === "active" ? "Goal paused" : "Goal resumed")}>{g.status === "active" ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
+                <button className="icon-btn" title="Delete goal" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "goal", id: g.id, name: g.title })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : <div className="blank"><h3>No goals</h3><p>A goal is a responsibility an agent checks on a cadence until you say otherwise. Attach watches to it and the observations land in Attention.</p></div>}
 
             {(watchForGoal || data.watches.some(w => !w.goalId)) && <h2 className="pane-h2">Watches<span className="mono">{data.watches.length}</span></h2>}
             {watchForGoal && <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="watch-title">What it watches</label><input id="watch-title" maxLength={120} placeholder="Release page" value={watchForm.title} onChange={e => setWatchForm({ ...watchForm, title: e.target.value })} /></div>
-              <div className="field"><label htmlFor="watch-url">URL</label><input id="watch-url" maxLength={2000} placeholder="https://example.com/releases" value={watchForm.url} onChange={e => setWatchForm({ ...watchForm, url: e.target.value })} /><span className="hint">The fetch policy refuses private and metadata addresses at creation — a watch that could never check is refused once, here.</span></div>
-              <div className="field"><label htmlFor="watch-cond">Condition</label><select id="watch-cond" value={watchForm.condition} onChange={e => setWatchForm({ ...watchForm, condition: e.target.value })}><option value="changed">the page changed</option><option value="contains">page contains…</option><option value="not_contains">page stops containing…</option></select></div>
-              {watchForm.condition !== "changed" && <div className="field"><label htmlFor="watch-comp">Comparator</label><input id="watch-comp" maxLength={400} value={watchForm.comparator} onChange={e => setWatchForm({ ...watchForm, comparator: e.target.value })} /></div>}
-              <div className="field"><label htmlFor="watch-cad">Cadence</label><input id="watch-cad" maxLength={120} value={watchForm.cadence} onChange={e => setWatchForm({ ...watchForm, cadence: e.target.value })} /></div>
-              <button className="primary" disabled={busy || !watchForm.title.trim() || !watchForm.url.trim()} onClick={async () => { if (await act("createWatch", watchForm, "Watch created — first check queued")) { setWatchForm({ title: "", url: "", condition: "changed", comparator: "", cadence: "Every hour", goalId: watchForGoal }); setWatchForGoal(null); } }}>Save watch</button>
+              <div className="field"><label htmlFor="watch-title">What it watches</label><input disabled={writeBlocked} id="watch-title" maxLength={120} placeholder="Release page" value={watchForm.title} onChange={e => setWatchForm({ ...watchForm, title: e.target.value })} /></div>
+              <div className="field"><label htmlFor="watch-url">URL</label><input disabled={writeBlocked} id="watch-url" maxLength={2000} placeholder="https://example.com/releases" value={watchForm.url} onChange={e => setWatchForm({ ...watchForm, url: e.target.value })} /><span className="hint">The fetch policy refuses private and metadata addresses at creation — a watch that could never check is refused once, here.</span></div>
+              <div className="field"><label htmlFor="watch-cond">Condition</label><select disabled={writeBlocked} id="watch-cond" value={watchForm.condition} onChange={e => setWatchForm({ ...watchForm, condition: e.target.value })}><option value="changed">the page changed</option><option value="contains">page contains…</option><option value="not_contains">page stops containing…</option></select></div>
+              {watchForm.condition !== "changed" && <div className="field"><label htmlFor="watch-comp">Comparator</label><input disabled={writeBlocked} id="watch-comp" maxLength={400} value={watchForm.comparator} onChange={e => setWatchForm({ ...watchForm, comparator: e.target.value })} /></div>}
+              <div className="field"><label htmlFor="watch-cad">Cadence</label><input disabled={writeBlocked} id="watch-cad" maxLength={120} value={watchForm.cadence} onChange={e => setWatchForm({ ...watchForm, cadence: e.target.value })} /></div>
+              <button className="primary" disabled={writeBlocked || (busy || !watchForm.title.trim() || !watchForm.url.trim())} onClick={async () => { if (await act("createWatch", watchForm, "Watch created — first check queued")) { setWatchForm({ title: "", url: "", condition: "changed", comparator: "", cadence: "Every hour", goalId: watchForGoal }); setWatchForGoal(null); } }}>Save watch</button>
             </div></div>}
             {data.watches.length ? <div className="rows">{data.watches.map(w => <div className="row" key={w.id}>
               <span className="row-face"><Globe2 size={15} /></span>
               <span className="row-main"><strong>{w.title}</strong><span>{w.url.slice(0, 80)} · {w.condition}{w.comparator ? ` “${w.comparator}”` : ""} · {w.cadence} · {data.goals.find(g => g.id === w.goalId)?.title ?? "no goal"}</span><span className="row-when">{w.enabled ? <>next {w.nextCheckAt ? `${dayLabel(w.nextCheckAt)} ${clock(w.nextCheckAt)}` : "not scheduled"}</> : w.failStreak >= 3 ? `paused after ${w.failStreak} failures` : "paused"}{w.lastCheckedAt ? ` · checked ${ago(w.lastCheckedAt)} ago` : ""}{w.lastError ? ` · last error: ${w.lastError.slice(0, 80)}` : ""}</span></span>
               <span className="row-side"><span className={`chip ${!w.enabled ? "idle" : w.failStreak > 0 ? "fault" : "ran"}`}><i />{!w.enabled ? "paused" : w.failStreak > 0 ? `${w.failStreak} failing` : "watching"}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={() => act("toggleWatch", { watchId: w.id }, w.enabled ? "Watch paused" : "Watch resumed — failure ladder reset")}>{w.enabled ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
-                <button className="icon-btn" title="Delete watch" disabled={busy} onClick={() => setAskDelete({ kind: "watch", id: w.id, name: w.title })}><Trash2 size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("toggleWatch", { watchId: w.id }, w.enabled ? "Watch paused" : "Watch resumed — failure ladder reset")}>{w.enabled ? <><Pause size={14} />Pause</> : <><Play size={14} />Resume</>}</button>
+                <button className="icon-btn" title="Delete watch" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "watch", id: w.id, name: w.title })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : null}
           </div>}
           {autoTab === "always-on" && <AlwaysOn info={data.scheduler} origin={origin} routineCount={data.routines.length} enabledCount={data.routines.filter(r => r.enabled).length} onRefresh={() => { void load(); }}
-            onPreset={schedule => { setRoutineForm({ name: "", description: "", schedule, agentId: agent?.id ?? data.agents[0]?.id ?? "" }); setDialog("routine"); }} />}
+            canCreateRoutine={!writeBlocked} onPreset={schedule => { setRoutineForm({ name: "", description: "", schedule, agentId: agent?.id ?? data.agents[0]?.id ?? "" }); setDialog("routine"); }} />}
           {autoTab === "evals" && <div>
             <div className="kv"><span>Pass rate (scored)</span><span className="push mono">{data.evals.summary.passRate === null ? "no scored attempts" : `${Math.round(data.evals.summary.passRate * 100)}% of ${data.evals.summary.scored} scored`}</span></div>
             <div className="kv"><span>Attempts</span><span className="push mono">{data.evals.summary.attempts} total · {data.evals.summary.passed} passed · {data.evals.summary.failed} failed · {data.evals.summary.skipped} skipped · {data.evals.summary.errored} errored{data.evals.summary.unclassified > 0 ? ` · ${data.evals.summary.unclassified} unclassified` : ""}</span></div>
@@ -1894,20 +1907,20 @@ export default function Workbench() {
             <p className="hint">One prompt, one answer, one expected fragment. The score is a case-insensitive substring check, not a model judge — cheap, replayable, and exactly as narrow as it looks.</p>
             <h2 className="pane-h2">Suites<span className="mono">tasks + a call ceiling</span></h2>
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="su-name">Suite name</label><input id="su-name" maxLength={80} placeholder="Weekly baseline" value={suiteForm.name} onChange={e => setSuiteForm({ ...suiteForm, name: e.target.value })} /></div>
-              <div className="field"><label htmlFor="su-agent">Seat</label><select id="su-agent" value={suiteForm.agentId} onChange={e => setSuiteForm({ ...suiteForm, agentId: e.target.value, taskIds: [] })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
-              <div className="field"><label htmlFor="su-ceiling">Call ceiling</label><input id="su-ceiling" type="number" min={1} max={50} step={1} aria-describedby={suiteSetupWarning ? "suite-ceiling-hint suite-ceiling-warning" : "suite-ceiling-hint"} value={suiteForm.callCeiling} onChange={e => setSuiteForm({ ...suiteForm, callCeiling: Math.max(1, Math.min(50, Math.floor(Number(e.target.value) || 1))) })} /><span className="hint" id="suite-ceiling-hint">The run stops before the next task once this many model calls are spent.</span>{suiteSetupWarning && <span className="hint" id="suite-ceiling-warning" role="status">{suiteSetupWarning}</span>}</div>
-              <div className="field"><label htmlFor="su-cad">Cadence (spec 54)<span className="mono">continuous evals</span></label><input id="su-cad" maxLength={120} placeholder="Every Monday at 9:00 AM — empty = on demand" value={suiteForm.cadence} onChange={e => setSuiteForm({ ...suiteForm, cadence: e.target.value })} /><span className="hint">With a cadence the tick enqueues the suite as a durable job; without one it runs when you or CI says so.</span></div>
-              <div className="field"><label>Tasks</label>{data.evals.tasks.filter(t => t.agentId === suiteForm.agentId).map(t => <label key={t.id} className="check-row"><input type="checkbox" checked={suiteForm.taskIds.includes(t.id)} onChange={e => setSuiteForm({ ...suiteForm, taskIds: e.target.checked ? [...suiteForm.taskIds, t.id] : suiteForm.taskIds.filter(id => id !== t.id) })} /><span>{t.name}</span></label>)}{!data.evals.tasks.some(t => t.agentId === suiteForm.agentId) && <span className="hint">This seat has no eval tasks yet.</span>}</div>
-              <button className="primary" disabled={busy || !suiteForm.name.trim() || !suiteForm.taskIds.length || suiteForm.taskIds.length > 50} onClick={async () => { const r = await act("createSuite", { ...suiteForm, cadence: suiteForm.cadence || undefined }, "Suite saved"); if (r) setSuiteForm(f => ({ ...f, name: "", taskIds: [], cadence: "" })); }}>Save suite</button>
+              <div className="field"><label htmlFor="su-name">Suite name</label><input disabled={writeBlocked} id="su-name" maxLength={80} placeholder="Weekly baseline" value={suiteForm.name} onChange={e => setSuiteForm({ ...suiteForm, name: e.target.value })} /></div>
+              <div className="field"><label htmlFor="su-agent">Seat</label><select disabled={writeBlocked} id="su-agent" value={suiteForm.agentId} onChange={e => setSuiteForm({ ...suiteForm, agentId: e.target.value, taskIds: [] })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
+              <div className="field"><label htmlFor="su-ceiling">Call ceiling</label><input disabled={writeBlocked} id="su-ceiling" type="number" min={1} max={50} step={1} aria-describedby={suiteSetupWarning ? "suite-ceiling-hint suite-ceiling-warning" : "suite-ceiling-hint"} value={suiteForm.callCeiling} onChange={e => setSuiteForm({ ...suiteForm, callCeiling: Math.max(1, Math.min(50, Math.floor(Number(e.target.value) || 1))) })} /><span className="hint" id="suite-ceiling-hint">The run stops before the next task once this many model calls are spent.</span>{suiteSetupWarning && <span className="hint" id="suite-ceiling-warning" role="status">{suiteSetupWarning}</span>}</div>
+              <div className="field"><label htmlFor="su-cad">Cadence (spec 54)<span className="mono">continuous evals</span></label><input disabled={writeBlocked} id="su-cad" maxLength={120} placeholder="Every Monday at 9:00 AM — empty = on demand" value={suiteForm.cadence} onChange={e => setSuiteForm({ ...suiteForm, cadence: e.target.value })} /><span className="hint">With a cadence the tick enqueues the suite as a durable job; without one it runs when you or CI says so.</span></div>
+              <div className="field"><label>Tasks</label>{data.evals.tasks.filter(t => t.agentId === suiteForm.agentId).map(t => <label key={t.id} className="check-row"><input disabled={writeBlocked} type="checkbox" checked={suiteForm.taskIds.includes(t.id)} onChange={e => setSuiteForm({ ...suiteForm, taskIds: e.target.checked ? [...suiteForm.taskIds, t.id] : suiteForm.taskIds.filter(id => id !== t.id) })} /><span>{t.name}</span></label>)}{!data.evals.tasks.some(t => t.agentId === suiteForm.agentId) && <span className="hint">This seat has no eval tasks yet.</span>}</div>
+              <button className="primary" disabled={writeBlocked || (busy || !suiteForm.name.trim() || !suiteForm.taskIds.length || suiteForm.taskIds.length > 50)} onClick={async () => { const r = await act("createSuite", { ...suiteForm, cadence: suiteForm.cadence || undefined }, "Suite saved"); if (r) setSuiteForm(f => ({ ...f, name: "", taskIds: [], cadence: "" })); }}>Save suite</button>
             </div></div>
             {data.evals.suites.length ? <div className="rows">{data.evals.suites.map(s => <div className="row" key={s.id}>
               <span className="row-face"><ListChecks size={15} /></span>
               <span className="row-main"><strong>{s.name}</strong><span>{byId(s.agentId)?.name ?? "removed agent"} · {s.taskIds.length} task(s) · ceiling {s.callCeiling} · {s.modelCalls} call(s) spent{s.cadence ? ` · ${s.cadence}` : " · on demand"}</span><span className="row-when">{s.startedAt ? `${s.passed} passed · ${s.failed} failed · ${s.skipped} skipped · ${s.errored} error · ${s.passRate === null ? "no scored attempts" : `${Math.round(s.passRate * 100)}% of scored`}` : "not run yet"}</span>{suiteCallCeilingWarning(s.taskIds.length, s.callCeiling) && <span className="row-when">{suiteCallCeilingWarning(s.taskIds.length, s.callCeiling)}</span>}</span>
               <span className="row-side"><span className={`chip ${s.status === "COMPLETE" ? "ran" : suiteStopEvidence(s.status) ? "waiting" : "idle"}`} title={suiteStopEvidence(s.status)?.detail}><i />{suiteStopEvidence(s.status)?.label ?? s.status.toLowerCase()}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("runSuite", { suiteId: s.id }); const res = r?.suite as { status?: string; modelCalls?: number } | undefined; if (res?.status) setToast(`Suite ${suiteStopEvidence(res.status, "current")?.label ?? res.status.toLowerCase()} · ${res.modelCalls ?? 0} call(s)`); }}><Play size={14} />Run</button>
-                <button className="icon-btn" title="Delete suite" disabled={busy} onClick={() => setAskDelete({ kind: "suite", id: s.id, name: s.name })}><Trash2 size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const r = await act("runSuite", { suiteId: s.id }); const res = r?.suite as { status?: string; modelCalls?: number } | undefined; if (res?.status) setToast(`Suite ${suiteStopEvidence(res.status, "current")?.label ?? res.status.toLowerCase()} · ${res.modelCalls ?? 0} call(s)`); }}><Play size={14} />Run</button>
+                <button className="icon-btn" title="Delete suite" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "suite", id: s.id, name: s.name })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : <div className="blank"><h3>No suites yet</h3><p>Name a set of tasks and a call ceiling. Running it stores its own counts; no percentage appears until a task is scored.</p></div>}
             <h2 className="pane-h2">History &amp; trend<span className="mono">spec 45 · {data.suiteRuns.length} run(s)</span></h2>
@@ -1927,11 +1940,11 @@ export default function Workbench() {
             <p className="hint">For CI that requires full coverage, use <span className="mono">npm run evals -- --require-complete</span> (optionally <span className="mono">--suite &quot;Name&quot;</span>). The default gate checks scored pass rate against EVAL_GATE_MIN_PASS (default 90%); incomplete execution is not a full pass.</p>
             <h2 className="pane-h2">New task<span className="mono">agent + prompt + expected fragment</span></h2>
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="ev-name">Task name</label><input id="ev-name" maxLength={80} placeholder="Reports the current time for Berlin" value={evalForm.name} onChange={e => setEvalForm({ ...evalForm, name: e.target.value })} /></div>
-              <div className="field"><label htmlFor="ev-agent">Seat</label><select id="ev-agent" value={evalForm.agentId} onChange={e => setEvalForm({ ...evalForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
-              <div className="field"><label htmlFor="ev-prompt">Prompt</label><textarea id="ev-prompt" rows={3} maxLength={4000} placeholder="State the current time in Europe/Berlin, and say which tool or fact you used." value={evalForm.prompt} onChange={e => setEvalForm({ ...evalForm, prompt: e.target.value })} /></div>
-              <div className="field"><label htmlFor="ev-expected">Expected fragment</label><input id="ev-expected" maxLength={500} placeholder="Europe/Berlin" value={evalForm.expected} onChange={e => setEvalForm({ ...evalForm, expected: e.target.value })} /><span className="hint">The answer passes when it contains this text, case-insensitive. Keep it a fact, not a phrasing.</span></div>
-              <button className="primary" disabled={busy || !evalForm.name.trim() || !evalForm.agentId || !evalForm.prompt.trim() || !evalForm.expected.trim()} onClick={async () => { const r = await act("createEvalTask", evalForm, "Eval task saved"); if (r) setEvalForm(f => ({ ...f, name: "", prompt: "", expected: "" })); }}>Save task</button>
+              <div className="field"><label htmlFor="ev-name">Task name</label><input disabled={writeBlocked} id="ev-name" maxLength={80} placeholder="Reports the current time for Berlin" value={evalForm.name} onChange={e => setEvalForm({ ...evalForm, name: e.target.value })} /></div>
+              <div className="field"><label htmlFor="ev-agent">Seat</label><select disabled={writeBlocked} id="ev-agent" value={evalForm.agentId} onChange={e => setEvalForm({ ...evalForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
+              <div className="field"><label htmlFor="ev-prompt">Prompt</label><textarea disabled={writeBlocked} id="ev-prompt" rows={3} maxLength={4000} placeholder="State the current time in Europe/Berlin, and say which tool or fact you used." value={evalForm.prompt} onChange={e => setEvalForm({ ...evalForm, prompt: e.target.value })} /></div>
+              <div className="field"><label htmlFor="ev-expected">Expected fragment</label><input disabled={writeBlocked} id="ev-expected" maxLength={500} placeholder="Europe/Berlin" value={evalForm.expected} onChange={e => setEvalForm({ ...evalForm, expected: e.target.value })} /><span className="hint">The answer passes when it contains this text, case-insensitive. Keep it a fact, not a phrasing.</span></div>
+              <button className="primary" disabled={writeBlocked || (busy || !evalForm.name.trim() || !evalForm.agentId || !evalForm.prompt.trim() || !evalForm.expected.trim())} onClick={async () => { const r = await act("createEvalTask", evalForm, "Eval task saved"); if (r) setEvalForm(f => ({ ...f, name: "", prompt: "", expected: "" })); }}>Save task</button>
             </div></div>
             <h2 className="pane-h2">Tasks<span className="mono">{data.evals.tasks.length}</span></h2>
             {data.evals.tasks.length ? <div className="rows">{data.evals.tasks.map(t => {
@@ -1942,8 +1955,8 @@ export default function Workbench() {
                 <span className="row-main"><strong>{t.name}</strong><span>{byId(t.agentId)?.name ?? "removed agent"} · expects “{t.expected}” · {results.length} attempt(s)</span><span className="row-when">{last ? `${last.status.toLowerCase()} · ${last.durationMs} ms · ${last.detail.slice(0, 160)}` : "not run yet"}</span></span>
                 <span className="row-side">{last ? <span className={`chip ${last.status === "PASS" ? "ran" : last.status === "FAIL" ? "fault" : last.status === "SKIPPED" ? "waiting" : "idle"}`}><i />{last.status.toLowerCase()}</span> : <span className="chip idle"><i />not run</span>}</span>
                 <span className="row-actions">
-                  <button className="ghost" disabled={busy} onClick={async () => { const r = await act("runEvalTask", { taskId: t.id }); const res = r?.result as { status?: string; detail?: string } | undefined; if (res?.status) setToast(`Eval ${res.status.toLowerCase()}${res.detail ? `: ${res.detail.slice(0, 120)}` : ""}`); }}><Play size={14} />Run</button>
-                  <button className="icon-btn" title="Delete" disabled={busy} onClick={() => setAskDelete({ kind: "eval", id: t.id, name: t.name })}><Trash2 size={15} /></button>
+                  <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const r = await act("runEvalTask", { taskId: t.id }); const res = r?.result as { status?: string; detail?: string } | undefined; if (res?.status) setToast(`Eval ${res.status.toLowerCase()}${res.detail ? `: ${res.detail.slice(0, 120)}` : ""}`); }}><Play size={14} />Run</button>
+                  <button className="icon-btn" title="Delete" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "eval", id: t.id, name: t.name })}><Trash2 size={15} /></button>
                 </span>
               </div>;
             })}</div> : <div className="blank"><h3>No eval tasks</h3><p>Add one above. It runs the configured model and records what it measured.</p></div>}
@@ -1960,9 +1973,9 @@ export default function Workbench() {
             <span className="row-main"><strong>{r.name}</strong><span>{r.description} · {byId(r.agentId)?.name}</span><span className="row-when">{r.enabled ? <>next {r.nextRunAt ? `${dayLabel(r.nextRunAt)} ${clock(r.nextRunAt)}` : "not scheduled"} · {describeSchedule(r.schedule, r.timezone)}{r.failStreak > 0 ? ` · ${r.failStreak} failed in a row` : ""}</> : <>{r.failStreak >= 10 ? `switched off after ${r.failStreak} failures` : "paused"} · {r.schedule}</>}</span></span>
             <span className="row-actions">
               <span className="row-side">{r.lastStatus ? <State status={r.lastStatus} /> : null}</span>
-              <button className="ghost" disabled={busy} onClick={async () => { const res = await act("runRoutine", { routineId: r.id }, "Run finished — see Runs for the result"); if (res?.queued) setToast(`Queued as job ${(res.jobId as string).slice(0, 8)} — the worker claims it next; see the queue strip.`); }}><Play size={14} />Run now</button>
-              <button className="icon-btn" title={r.enabled ? "Pause" : "Resume"} disabled={busy} onClick={() => act("toggleRoutine", { routineId: r.id })}>{r.enabled ? <Pause size={15} /> : <Play size={15} />}</button>
-              <button className="icon-btn" title="Delete" disabled={busy} onClick={() => setAskDelete({ kind: "routine", id: r.id, name: r.name })}><Trash2 size={15} /></button>
+              <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const res = await act("runRoutine", { routineId: r.id }, "Run finished — see Runs for the result"); if (res?.queued) setToast(`Queued as job ${(res.jobId as string).slice(0, 8)} — the worker claims it next; see the queue strip.`); }}><Play size={14} />Run now</button>
+              <button className="icon-btn" title={r.enabled ? "Pause" : "Resume"} disabled={writeBlocked || busy} onClick={() => act("toggleRoutine", { routineId: r.id })}>{r.enabled ? <Pause size={15} /> : <Play size={15} />}</button>
+              <button className="icon-btn" title="Delete" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "routine", id: r.id, name: r.name })}><Trash2 size={15} /></button>
             </span>
           </div>)}</div> : <div className="blank"><h3>No routines</h3><p>Ask an agent for something on a schedule and it will propose one.</p></div>}
           </>}{autoTab === "runs" && <><h2 className="pane-h2">Runs<span className="mono">{data.runs.length}</span></h2>
@@ -2007,11 +2020,11 @@ export default function Workbench() {
             <p className="pane-lede">Four run inside the server process and one fetches a public page through a policy that refuses private addresses. Each run is stored as a real run with a step — nothing here is a mock.</p>
             <div className="lc-runner">
               <label className="lc-seat" htmlFor="lc-agent">Run as</label>
-              <select id="lc-agent" value={consoleAgent || agent?.id || ""} onChange={e => setConsoleAgent(e.target.value)} disabled={!data.agents.length}>
+              <select id="lc-agent" value={consoleAgent || agent?.id || ""} onChange={e => setConsoleAgent(e.target.value)} disabled={writeBlocked || (!data.agents.length)}>
                 {data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
               </select>
-              <input value={consoleInput} onChange={e => setConsoleInput(e.target.value)} placeholder={consoleSpec.id === "calc" ? "2 * (3 + 4) - 1" : consoleSpec.id === "now_in_timezone" ? "Europe/Berlin or UTC @ 2026-10-06T12:00:00Z" : consoleSpec.id === "json_transform" ? "name.first::{\"name\":{\"first\":\"Ada\"}}" : consoleSpec.id === "web_fetch" ? "https://example.com/article" : "sha256::hello world or plain text"} aria-label="Tool input" disabled={!data.agents.length} />
-              <button className="primary" type="button" disabled={busy || !data.agents.length || !consoleInput.trim()} onClick={async () => {
+              <input value={consoleInput} onChange={e => setConsoleInput(e.target.value)} placeholder={consoleSpec.id === "calc" ? "2 * (3 + 4) - 1" : consoleSpec.id === "now_in_timezone" ? "Europe/Berlin or UTC @ 2026-10-06T12:00:00Z" : consoleSpec.id === "json_transform" ? "name.first::{\"name\":{\"first\":\"Ada\"}}" : consoleSpec.id === "web_fetch" ? "https://example.com/article" : "sha256::hello world or plain text"} aria-label="Tool input" disabled={writeBlocked || (!data.agents.length)} />
+              <button className="primary" type="button" disabled={writeBlocked || (busy || !data.agents.length || !consoleInput.trim())} onClick={async () => {
                 const r = await act("runTool", { agentId: consoleAgent || agent?.id, toolId: consoleSpec.id, toolInput: consoleInput });
                 if (r?.tool) setToolRuns(prev => ({ ...prev, [consoleSpec.id]: r.tool }));
               }}>{busy ? "Running" : "Run"}</button>
@@ -2039,10 +2052,10 @@ export default function Workbench() {
             <div className="local-console">
               <div className="lc-runner">
                 <label className="lc-seat" htmlFor="sb-agent">Run as</label>
-                <select id="sb-agent" value={sandboxAgent || agent?.id || ""} onChange={e => setSandboxAgent(e.target.value)} disabled={!data.agents.length}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
-                <input value={sandboxCommand} onChange={e => setSandboxCommand(e.target.value)} placeholder="echo arova-sandbox-ok" aria-label="Sandbox command" disabled={!data.agents.length} />
-                <button className="primary" type="button" disabled={busy || !data.agents.length || !sandboxCommand.trim()} onClick={async () => { const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command: sandboxCommand }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>{busy ? "Running" : "Run"}</button>
-                <button className="ghost" type="button" disabled={busy || !data.agents.length} onClick={async () => { const command = "echo arova-sandbox-ok"; setSandboxCommand(command); const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>Check</button>
+                <select id="sb-agent" value={sandboxAgent || agent?.id || ""} onChange={e => setSandboxAgent(e.target.value)} disabled={writeBlocked || (!data.agents.length)}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
+                <input value={sandboxCommand} onChange={e => setSandboxCommand(e.target.value)} placeholder="echo arova-sandbox-ok" aria-label="Sandbox command" disabled={writeBlocked || (!data.agents.length)} />
+                <button className="primary" type="button" disabled={writeBlocked || (busy || !data.agents.length || !sandboxCommand.trim())} onClick={async () => { const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command: sandboxCommand }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>{busy ? "Running" : "Run"}</button>
+                <button className="ghost" type="button" disabled={writeBlocked || (busy || !data.agents.length)} onClick={async () => { const command = "echo arova-sandbox-ok"; setSandboxCommand(command); const r = await act("runSandboxCommand", { agentId: sandboxAgent || agent?.id, command }); const s = r?.sandbox as { ok: boolean; output?: string; error?: string; provider?: string; runId?: string } | undefined; if (s) setSandboxResult(s); }}>Check</button>
               </div>
               {data.sandbox.provider === "local-os" && <p className="hint">On Windows, after reviewing the separate native-host dependency risk, install the pinned runtime with <span className="mono">npm ci --prefix sandbox-host</span>. If not already provisioned, run <span className="mono">node sandbox-host/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js windows-install --skip-profile-grant</span> once from an elevated native console (UAC) with the Secondary Logon service running; workspaces live under <span className="mono">C:\Users\Public\arova\sandboxes</span>, outside your profile, because the sandbox account cannot read it. The runtime also denies the sandbox account remote logon, so it cannot start inside a Remote Desktop session. Skipping the profile grant is deliberate: the sandbox does not need your home directory, and granting it rewrites the profile&apos;s ACLs.</p>}
               {data.sandbox.provider === "wsl" && <p className="hint">WSL + bubblewrap: every command runs in new user, pid and network namespaces with a read-only root, a writable workspace under <span className="mono">/var/tmp/arova-sandboxes</span>, and a private <span className="mono">/tmp</span>. Your Linux home and your Windows profile are hidden. Network is absent rather than allow-listed — this provider has no proxy, no seccomp monitor and no snapshot. Needs WSL2 with <span className="mono">bwrap</span>.</p>}
@@ -2051,11 +2064,11 @@ export default function Workbench() {
                 const row = data.sandboxes.find(s => s.agentId === seatId);
                 const history = data.runs.filter(r => r.agentId === seatId && r.title.startsWith("Sandbox ·")).slice(0, 6);
                 return <>
-                  <div className="kv"><span>Workspace state</span><span className="push">{row ? <span className={`chip ${row.status === "READY" ? "ran" : row.status === "ERROR" ? "fault" : "idle"}`}><i />{row.status.toLowerCase()}</span> : <span className="chip idle"><i />not created</span>}<button className="icon-btn" title="Reset the per-agent workspace" disabled={busy || !["local-os", "wsl"].includes(data.sandbox.provider) || !seatId} onClick={() => setAskDelete({ kind: "sandbox", id: seatId, name: `Sandbox · ${byId(seatId)?.name ?? "agent"}` })}><RotateCcw size={14} /></button></span></div>
+                  <div className="kv"><span>Workspace state</span><span className="push">{row ? <span className={`chip ${row.status === "READY" ? "ran" : row.status === "ERROR" ? "fault" : "idle"}`}><i />{row.status.toLowerCase()}</span> : <span className="chip idle"><i />not created</span>}<button className="icon-btn" title="Reset the per-agent workspace" disabled={writeBlocked || (busy || !["local-os", "wsl"].includes(data.sandbox.provider) || !seatId)} onClick={() => setAskDelete({ kind: "sandbox", id: seatId, name: `Sandbox · ${byId(seatId)?.name ?? "agent"}` })}><RotateCcw size={14} /></button></span></div>
                   {history.length > 0 && <div className="rows">{history.map(r => <button className="row" key={r.id} onClick={() => setDialog(r)}><span className="row-face"><Cpu size={14} /></span><span className="row-main"><strong>{r.title}</strong><span>{r.summary}</span></span><span className="row-side"><State status={r.status} /><time>{clock(r.startedAt)}</time></span></button>)}</div>}
                 </>;
               })()}
-              {!data.agents.length && <p className="hint">No seat exists yet, so there is nothing to run this as. <button type="button" className="ghost" onClick={() => setDialog("agent")}>Create a seat</button></p>}
+              {!data.agents.length && <p className="hint">No seat exists yet, so there is nothing to run this as. <button disabled={writeBlocked} type="button" className="ghost" onClick={() => setDialog("agent")}>Create a seat</button></p>}
               {sandboxResult && <div className="code" style={{ marginTop: 12 }}><div className="code-bar"><span className="code-lang">{sandboxResult.ok ? "output" : "refused"}</span><CopyBtn text={sandboxResult.ok ? sandboxResult.output ?? "" : sandboxResult.error ?? ""} label="Copy" /></div><pre><code>{sandboxResult.ok ? sandboxResult.output : sandboxResult.error}</code></pre></div>}
               <p className="hint">Every command is stored as a real run with its step and audit event. A shell is a high-risk tool; this sandbox reduces blast radius but shares the host kernel. {data.sandbox.provider === "wsl" ? "Your Linux home and Windows profile are hidden; network is absent rather than allow-listed." : "Credentials are denied by path; network starts with an empty allowlist."}</p>
             </div>
@@ -2064,21 +2077,21 @@ export default function Workbench() {
             <p className="hint">A finished run or a pending approval can be posted to Slack or any HTTPS endpoint. The target URL is stored server-side and only its host is shown here. A channel attached to an organisation also accepts inbound work at its token URL; a workspace-wide channel is outbound only.</p>
             <div className="stack"><div className="block">
               <h3>Add a channel</h3>
-              <div className="field"><label htmlFor="ch-name">Name</label><input id="ch-name" maxLength={60} placeholder="Ops room" value={channelForm.name} onChange={e => setChannelForm({ ...channelForm, name: e.target.value })} /></div>
-              <div className="field"><label htmlFor="ch-kind">Kind</label><select id="ch-kind" value={channelForm.kind} onChange={e => setChannelForm({ ...channelForm, kind: e.target.value })}><option value="webhook">Webhook · generic JSON</option><option value="slack">Slack · incoming webhook</option><option value="teams">Teams · incoming webhook</option><option value="telegram">Telegram · bot API</option><option value="email">Email · SMTP out, webhook in</option></select></div>
+              <div className="field"><label htmlFor="ch-name">Name</label><input disabled={writeBlocked} id="ch-name" maxLength={60} placeholder="Ops room" value={channelForm.name} onChange={e => setChannelForm({ ...channelForm, name: e.target.value })} /></div>
+              <div className="field"><label htmlFor="ch-kind">Kind</label><select disabled={writeBlocked} id="ch-kind" value={channelForm.kind} onChange={e => setChannelForm({ ...channelForm, kind: e.target.value })}><option value="webhook">Webhook · generic JSON</option><option value="slack">Slack · incoming webhook</option><option value="teams">Teams · incoming webhook</option><option value="telegram">Telegram · bot API</option><option value="email">Email · SMTP out, webhook in</option></select></div>
               {channelForm.kind === "telegram"
                 ? <>
-                  <div className="field"><label htmlFor="ch-target">Chat id</label><input id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel&apos;s inbound token when you call setWebhook.</span></div>
-                  <div className="field"><label htmlFor="ch-cred">Bot token (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">Seal the bot token in the vault first; the row stores only the label.</span></div>
+                  <div className="field"><label htmlFor="ch-target">Chat id</label><input disabled={writeBlocked} id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel&apos;s inbound token when you call setWebhook.</span></div>
+                  <div className="field"><label htmlFor="ch-cred">Bot token (vault)</label><select disabled={writeBlocked} id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">Seal the bot token in the vault first; the row stores only the label.</span></div>
                 </>
                 : channelForm.kind === "email"
                   ? <>
-                    <div className="field"><label htmlFor="ch-target">Recipient</label><input id="ch-target" placeholder="owner@example.com" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">The mailbox reports and the digest go to. Inbound briefs arrive at /api/channels/email-inbound from an inbound-parse provider, signed with this channel&apos;s inbound token, from a sender on the credential&apos;s allow-list.</span></div>
-                    <div className="field"><label htmlFor="ch-cred">SMTP envelope (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">A JSON credential: {"{"} host, port, user, pass, fromAddress, implicitTls?, allowedSenders? {"}"}. Sealed in the vault; the row stores only the label.</span></div>
+                    <div className="field"><label htmlFor="ch-target">Recipient</label><input disabled={writeBlocked} id="ch-target" placeholder="owner@example.com" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">The mailbox reports and the digest go to. Inbound briefs arrive at /api/channels/email-inbound from an inbound-parse provider, signed with this channel&apos;s inbound token, from a sender on the credential&apos;s allow-list.</span></div>
+                    <div className="field"><label htmlFor="ch-cred">SMTP envelope (vault)</label><select disabled={writeBlocked} id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">A JSON credential: {"{"} host, port, user, pass, fromAddress, implicitTls?, allowedSenders? {"}"}. Sealed in the vault; the row stores only the label.</span></div>
                   </>
-                  : <div className="field"><label htmlFor="ch-target">Target URL</label><input id="ch-target" type="url" placeholder="https://hooks.slack.com/services/…" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">https only, public address, no credentials in the URL. Slack and Teams incoming webhooks work as-is.</span></div>}
-              <div className="field"><label htmlFor="ch-team">Organisation (optional)</label><select id="ch-team" value={channelForm.teamId} onChange={e => setChannelForm({ ...channelForm, teamId: e.target.value })}><option value="">Workspace-wide · outbound only</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-              <button className="primary" disabled={busy || !channelRevealContext || !channelForm.name.trim() || !channelForm.target.trim()} onClick={async () => {
+                  : <div className="field"><label htmlFor="ch-target">Target URL</label><input disabled={writeBlocked} id="ch-target" type="url" placeholder="https://hooks.slack.com/services/…" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">https only, public address, no credentials in the URL. Slack and Teams incoming webhooks work as-is.</span></div>}
+              <div className="field"><label htmlFor="ch-team">Organisation (optional)</label><select disabled={writeBlocked} id="ch-team" value={channelForm.teamId} onChange={e => setChannelForm({ ...channelForm, teamId: e.target.value })}><option value="">Workspace-wide · outbound only</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+              <button className="primary" disabled={writeBlocked || (busy || !channelRevealContext || !channelForm.name.trim() || !channelForm.target.trim())} onClick={async () => {
                 const ticket = newRevealTicket(channelRevealContext), submitted = channelForm;
                 if (!ticket) return;
                 setChannelReveal(current => beginSecretReveal(current, ticket));
@@ -2098,9 +2111,9 @@ export default function Workbench() {
               <span className="row-main"><strong>{c.name}<span className="mono">{c.kind}</span></strong><span>{c.targetHost} · {c.teamId ? data.teams.find(t => t.id === c.teamId)?.name ?? "organisation removed" : "workspace-wide"} · {c.delivered} delivered · {c.failed} failed</span><span className="row-when">{c.lastDeliveryAt ? `last ${stamp(c.lastDeliveryAt)} · ${c.lastStatus}${c.lastError ? ` · ${c.lastError}` : ""}` : "no delivery yet"}{c.lastInboundAt ? ` · inbound ${stamp(c.lastInboundAt)}` : ""}</span></span>
               <span className="row-side"><span className={`chip ${c.enabled ? "ran" : "idle"}`}><i />{c.enabled ? "enabled" : "disabled"}</span></span>
               <span className="row-actions">
-                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("testChannel", { channelId: c.id }); const d = r?.delivered as { ok?: boolean; detail?: string } | undefined; if (d) setToast(d.ok ? "Test delivered." : `Test failed: ${d.detail ?? "unknown"}`); }}><Play size={14} />Test</button>
-                <button className="icon-btn" title={c.enabled ? "Disable" : "Enable"} disabled={busy} onClick={() => act("updateChannel", { channelId: c.id, enabled: !c.enabled }, c.enabled ? "Channel disabled" : "Channel enabled")}>{c.enabled ? <Pause size={15} /> : <Play size={15} />}</button>
-                <button className="icon-btn" title="Delete" disabled={busy} onClick={() => setAskDelete({ kind: "channel", id: c.id, name: c.name })}><Trash2 size={15} /></button>
+                <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const r = await act("testChannel", { channelId: c.id }); const d = r?.delivered as { ok?: boolean; detail?: string } | undefined; if (d) setToast(d.ok ? "Test delivered." : `Test failed: ${d.detail ?? "unknown"}`); }}><Play size={14} />Test</button>
+                <button className="icon-btn" title={c.enabled ? "Disable" : "Enable"} disabled={writeBlocked || busy} onClick={() => act("updateChannel", { channelId: c.id, enabled: !c.enabled }, c.enabled ? "Channel disabled" : "Channel enabled")}>{c.enabled ? <Pause size={15} /> : <Play size={15} />}</button>
+                <button className="icon-btn" title="Delete" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "channel", id: c.id, name: c.name })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : <div className="blank"><h3>No channel yet</h3><p>Add a Slack incoming webhook or any HTTPS endpoint. Delivery is best-effort and every attempt is recorded.</p></div>}
             <h2 className="pane-h2">Recent deliveries<span className="mono">{data.channelDeliveries.length}</span></h2>
@@ -2110,29 +2123,30 @@ export default function Workbench() {
               <span className="row-side"><span className={`chip ${d.status === "DELIVERED" ? "ran" : d.status === "FAILED" ? "fault" : "waiting"}`}><i />{d.status.toLowerCase()}</span><time className="mono">{stamp(d.createdAt)}</time></span>
             </div>)}</div> : <div className="blank"><h3>No deliveries recorded</h3><p>Test a channel or finish a run; each attempt becomes a row here.</p></div>}
 
+            {ownerWriteBlocked && !writeBlocked && <p className="hint">Only the workspace owner can manage native channel credentials.</p>}
             <h2 className="pane-h2">Native Slack app<span className="mono">spec 35</span></h2>
             <p className="hint">A Slack app mapped to one organisation: @-mentions brief it through the same durable queue as triggers, and the report is posted back into the mention&apos;s thread. The bot token and signing secret are sealed together; the events URL for the app is <code>{origin || "this-server"}/api/channels/slack</code>.</p>
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="sl-name">Connection name</label><input id="sl-name" maxLength={60} placeholder="Hex Labs slack" value={slackForm.name} onChange={e => setSlackForm({ ...slackForm, name: e.target.value })} /></div>
-              <div className="field"><label htmlFor="sl-org">Organisation</label><select id="sl-org" value={slackForm.teamId || data.teams[0]?.id || ""} onChange={e => setSlackForm({ ...slackForm, teamId: e.target.value })}>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-              <div className="field"><label htmlFor="sl-ext">Slack team id</label><input id="sl-ext" maxLength={60} placeholder="T0XXXXXXX" value={slackForm.externalId} onChange={e => setSlackForm({ ...slackForm, externalId: e.target.value })} /></div>
-              <div className="field"><label htmlFor="sl-bot">Bot token</label><input id="sl-bot" type="password" maxLength={200} value={slackForm.botToken} onChange={e => setSlackForm({ ...slackForm, botToken: e.target.value })} /><span className="hint">Sealed with AES-256-GCM; never returned.</span></div>
-              <div className="field"><label htmlFor="sl-sign">Signing secret</label><input id="sl-sign" type="password" maxLength={200} value={slackForm.signingSecret} onChange={e => setSlackForm({ ...slackForm, signingSecret: e.target.value })} /></div>
-              <div className="field"><label htmlFor="sl-senders">Allowed senders<span className="mono">Slack member ids, comma-separated</span></label><input id="sl-senders" maxLength={600} value={slackForm.allowedSenders} onChange={e => setSlackForm({ ...slackForm, allowedSenders: e.target.value })} /><span className="hint">The identity boundary: a sender not listed is refused, never briefed.</span></div>
-              <button className="primary" disabled={busy || !slackForm.name.trim() || !slackForm.externalId.trim() || !slackForm.botToken.trim() || !slackForm.signingSecret.trim()} onClick={async () => { if (await act("createChannelConnection", { kind: "slack", name: slackForm.name, botToken: slackForm.botToken, signingSecret: slackForm.signingSecret, externalId: slackForm.externalId, teamId: slackForm.teamId || data.teams[0]?.id, allowedSenders: slackForm.allowedSenders.split(",").map(s => s.trim()).filter(Boolean) }, "Slack connection sealed")) setSlackForm({ name: "", botToken: "", signingSecret: "", externalId: "", teamId: "", allowedSenders: "" }); }}>Seal connection</button>
+              <div className="field"><label htmlFor="sl-name">Connection name</label><input disabled={ownerWriteBlocked} id="sl-name" maxLength={60} placeholder="Hex Labs slack" value={slackForm.name} onChange={e => setSlackForm({ ...slackForm, name: e.target.value })} /></div>
+              <div className="field"><label htmlFor="sl-org">Organisation</label><select disabled={ownerWriteBlocked} id="sl-org" value={slackForm.teamId || data.teams[0]?.id || ""} onChange={e => setSlackForm({ ...slackForm, teamId: e.target.value })}>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+              <div className="field"><label htmlFor="sl-ext">Slack team id</label><input disabled={ownerWriteBlocked} id="sl-ext" maxLength={60} placeholder="T0XXXXXXX" value={slackForm.externalId} onChange={e => setSlackForm({ ...slackForm, externalId: e.target.value })} /></div>
+              <div className="field"><label htmlFor="sl-bot">Bot token</label><input disabled={ownerWriteBlocked} id="sl-bot" type="password" maxLength={200} value={slackForm.botToken} onChange={e => setSlackForm({ ...slackForm, botToken: e.target.value })} /><span className="hint">Sealed with AES-256-GCM; never returned.</span></div>
+              <div className="field"><label htmlFor="sl-sign">Signing secret</label><input disabled={ownerWriteBlocked} id="sl-sign" type="password" maxLength={200} value={slackForm.signingSecret} onChange={e => setSlackForm({ ...slackForm, signingSecret: e.target.value })} /></div>
+              <div className="field"><label htmlFor="sl-senders">Allowed senders<span className="mono">Slack member ids, comma-separated</span></label><input disabled={ownerWriteBlocked} id="sl-senders" maxLength={600} value={slackForm.allowedSenders} onChange={e => setSlackForm({ ...slackForm, allowedSenders: e.target.value })} /><span className="hint">The identity boundary: a sender not listed is refused, never briefed.</span></div>
+              <button className="primary" disabled={ownerWriteBlocked || (busy || !slackForm.name.trim() || !slackForm.externalId.trim() || !slackForm.botToken.trim() || !slackForm.signingSecret.trim())} onClick={async () => { if (await act("createChannelConnection", { kind: "slack", name: slackForm.name, botToken: slackForm.botToken, signingSecret: slackForm.signingSecret, externalId: slackForm.externalId, teamId: slackForm.teamId || data.teams[0]?.id, allowedSenders: slackForm.allowedSenders.split(",").map(s => s.trim()).filter(Boolean) }, "Slack connection sealed")) setSlackForm({ name: "", botToken: "", signingSecret: "", externalId: "", teamId: "", allowedSenders: "" }); }}>Seal connection</button>
             </div></div>
             {data.slackConnections.length ? <div className="rows">{data.slackConnections.map(c => <div className="row" key={c.id}>
               <span className="row-face"><Webhook size={15} /></span>
               <span className="row-main"><strong>{c.name}</strong><span>{c.kind} · team {c.externalId || "unmapped"} · {data.teams.find(t => t.id === c.teamId)?.name ?? "no org"} · {c.allowedSenders.length} allowed sender(s)</span><span className="row-when">{c.lastEventAt ? `last event ${ago(c.lastEventAt)} ago` : "no events yet"} · created {stamp(c.createdAt)}</span></span>
               <span className="row-side"><span className={`chip ${c.enabled ? "ran" : "idle"}`}><i />{c.enabled ? "enabled" : "off"}</span></span>
-              <span className="row-actions"><button className="icon-btn" title="Revoke connection" aria-label="Revoke Slack connection" disabled={busy} onClick={() => setAskDelete({ kind: "channelConnection", id: c.id, name: `Slack · ${c.name}` })}><Trash2 size={15} /></button></span>
+              <span className="row-actions"><button className="icon-btn" title="Revoke connection" aria-label="Revoke Slack connection" disabled={ownerWriteBlocked || busy} onClick={() => setAskDelete({ kind: "channelConnection", id: c.id, name: `Slack · ${c.name}` })}><Trash2 size={15} /></button></span>
             </div>)}</div> : <div className="blank"><h3>No Slack app connected</h3><p>The webhook channels above already deliver reports out; a Slack app adds @-mention briefs in. Nothing connects until the secrets are sealed here.</p></div>}
           </div>
           <div className={toolsTab === "mcp" ? "tool-surface" : "is-hidden"}>
             {data.agents.length ? <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="mcp-agent">Seat</label><select id="mcp-agent" value={mcpAgent || data.agents[0]?.id || ""} onChange={e => { setMcpAgent(e.target.value); setMcpCheck({}); setMcpResult(null); }}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
+              <div className="field"><label htmlFor="mcp-agent">Seat</label><select disabled={writeBlocked} id="mcp-agent" value={mcpAgent || data.agents[0]?.id || ""} onChange={e => { setMcpAgent(e.target.value); setMcpCheck({}); setMcpResult(null); }}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
               <p className="hint">Discovery runs against every http server configured on this seat (Agent › Capabilities › MCP servers) and reports what it actually exposes, with the risk class each server declared.</p>
-              <button className="primary" disabled={busy || !data.agents.some(a => a.capabilities.mcpServers?.length)} onClick={async () => { const r = await act("checkMcp", { agentId: mcpAgent || data.agents[0]?.id }); if (r) setMcpCheck(r.servers ?? {}); }}>Discover tools</button>
+              <button className="primary" disabled={writeBlocked || (busy || !data.agents.some(a => a.capabilities.mcpServers?.length))} onClick={async () => { const r = await act("checkMcp", { agentId: mcpAgent || data.agents[0]?.id }); if (r) setMcpCheck(r.servers ?? {}); }}>Discover tools</button>
             </div></div> : null}
             {(() => { const checks = mcpCheck.servers ?? []; return checks.length ? <div className="rows">{checks.map(c => <div className="row" key={c.name}>
               <span className="row-face"><Link2 size={15} /></span>
@@ -2150,10 +2164,10 @@ export default function Workbench() {
               if (!tools.length) return null;
               const selected = tools.find(t => t.name === mcpRunName) ?? tools[0];
               return <div className="stack"><div className="block">
-                <div className="field"><label htmlFor="mcp-run-tool">Run a discovered tool</label><select id="mcp-run-tool" value={selected.name} onChange={e => setMcpRunName(e.target.value)}>{tools.map(t => <option key={t.name} value={t.name}>{t.name.replace(/^mcp:[^:]+:/, "")} · {t.risk.toLowerCase()} · {t.server}</option>)}</select></div>
-                <div className="field"><label htmlFor="mcp-run-args">Arguments<span className="mono">JSON</span></label><textarea id="mcp-run-args" rows={3} maxLength={20000} value={mcpRunArgs} onChange={e => setMcpRunArgs(e.target.value)} /></div>
+                <div className="field"><label htmlFor="mcp-run-tool">Run a discovered tool</label><select disabled={writeBlocked} id="mcp-run-tool" value={selected.name} onChange={e => setMcpRunName(e.target.value)}>{tools.map(t => <option key={t.name} value={t.name}>{t.name.replace(/^mcp:[^:]+:/, "")} · {t.risk.toLowerCase()} · {t.server}</option>)}</select></div>
+                <div className="field"><label htmlFor="mcp-run-args">Arguments<span className="mono">JSON</span></label><textarea disabled={writeBlocked} id="mcp-run-args" rows={3} maxLength={20000} value={mcpRunArgs} onChange={e => setMcpRunArgs(e.target.value)} /></div>
                 <p className="hint">The policy gateway decides every call and writes an audit row either way: a READ executes; a write or external reach returns the rule as the tool&apos;s answer — a button cannot approve a write.</p>
-                <button className="primary" disabled={busy} onClick={async () => { let parsed = {}; try { parsed = JSON.parse(mcpRunArgs || "{}"); } catch { setToast("The arguments are not valid JSON."); return; } const r = await act("runMcpTool", { agentId: mcpAgent || data.agents[0]?.id, server: selected.server, tool: selected.name.split(":").slice(2).join(":"), args: parsed }); if (r) setMcpResult(r as typeof mcpResult); }}>Run through the gateway</button>
+                <button className="primary" disabled={writeBlocked || busy} onClick={async () => { let parsed = {}; try { parsed = JSON.parse(mcpRunArgs || "{}"); } catch { setToast("The arguments are not valid JSON."); return; } const r = await act("runMcpTool", { agentId: mcpAgent || data.agents[0]?.id, server: selected.server, tool: selected.name.split(":").slice(2).join(":"), args: parsed }); if (r) setMcpResult(r as typeof mcpResult); }}>Run through the gateway</button>
               </div></div>;
             })()}
             {mcpResult && <div className="code"><div className="code-bar"><span className="code-lang">tool result · {mcpResult.decision ?? "—"}</span></div><pre><code>{mcpResult.output ?? mcpResult.rule ?? ""}</code></pre></div>}
@@ -2162,27 +2176,27 @@ export default function Workbench() {
           <div className={toolsTab === "vault" ? "tool-surface" : "is-hidden"}>
             {!data.toolPolicy.credentialKeyConfigured && <p className="pane-note">CREDENTIAL_ENCRYPTION_KEY is not set on this server, so nothing can be stored yet — the vault refuses to write plaintext secrets. Generate one with <code>openssl rand -hex 32</code>.</p>}
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="cred-label">Label</label><input id="cred-label" maxLength={80} placeholder="github-pat · slack-bot · openrouter" value={credForm.label} onChange={e => setCredForm({ ...credForm, label: e.target.value })} /><span className="hint">Re-saving a label rotates the secret in place; MCP servers point at this label, never at the value.</span></div>
-              <div className="field"><label htmlFor="cred-kind">Kind</label><select id="cred-kind" value={credForm.kind} onChange={e => setCredForm({ ...credForm, kind: e.target.value })}><option value="api">api</option><option value="bearer">bearer</option><option value="basic">basic</option></select></div>
-              <div className="field"><label htmlFor="cred-secret">Secret</label><input id="cred-secret" type="password" maxLength={4000} value={credForm.secret} onChange={e => setCredForm({ ...credForm, secret: e.target.value })} /><span className="hint">Sealed with AES-256-GCM before it is stored. There is no read endpoint — a saved value never comes back out.</span></div>
-              <button className="primary" disabled={busy || !credForm.label.trim() || !credForm.secret.trim()} onClick={async () => { if (await act("saveCredential", credForm, `Credential “${credForm.label}” sealed`)) setCredForm({ label: "", kind: "api", secret: "" }); }}>Seal credential</button>
+              <div className="field"><label htmlFor="cred-label">Label</label>{ownerWriteBlocked && !writeBlocked && <span className="hint">Only the workspace owner can save or remove credentials.</span>}<input disabled={ownerWriteBlocked} id="cred-label" maxLength={80} placeholder="github-pat · slack-bot · openrouter" value={credForm.label} onChange={e => setCredForm({ ...credForm, label: e.target.value })} /><span className="hint">Re-saving a label rotates the secret in place; MCP servers point at this label, never at the value.</span></div>
+              <div className="field"><label htmlFor="cred-kind">Kind</label><select disabled={ownerWriteBlocked} id="cred-kind" value={credForm.kind} onChange={e => setCredForm({ ...credForm, kind: e.target.value })}><option value="api">api</option><option value="bearer">bearer</option><option value="basic">basic</option></select></div>
+              <div className="field"><label htmlFor="cred-secret">Secret</label><input disabled={ownerWriteBlocked} id="cred-secret" type="password" maxLength={4000} value={credForm.secret} onChange={e => setCredForm({ ...credForm, secret: e.target.value })} /><span className="hint">Sealed with AES-256-GCM before it is stored. There is no read endpoint — a saved value never comes back out.</span></div>
+              <button className="primary" disabled={ownerWriteBlocked || (busy || !credForm.label.trim() || !credForm.secret.trim())} onClick={async () => { if (await act("saveCredential", credForm, `Credential “${credForm.label}” sealed`)) setCredForm({ label: "", kind: "api", secret: "" }); }}>Seal credential</button>
             </div></div>
             <h2 className="pane-h2">Stored<span className="mono">{data.credentials.length}</span></h2>
             {data.credentials.length ? <div className="rows">{data.credentials.map(c => <div className="row" key={c.id}>
               <span className="row-face"><ShieldCheck size={15} /></span>
               <span className="row-main"><strong>{c.label}</strong><span>{c.kind} · saved by {c.createdBy}{c.lastUsedAt ? ` · last used ${ago(c.lastUsedAt)} ago` : " · never used"}</span></span>
               <span className="row-side"><span className="chip ran"><i />sealed</span></span>
-              <span className="row-actions"><button className="icon-btn" title="Delete credential" disabled={busy} onClick={() => setAskDelete({ kind: "credential", id: c.label, name: c.label })}><Trash2 size={15} /></button></span>
+              <span className="row-actions"><button className="icon-btn" title="Delete credential" disabled={ownerWriteBlocked || busy} onClick={() => setAskDelete({ kind: "credential", id: c.label, name: c.label })}><Trash2 size={15} /></button></span>
             </div>)}</div> : <div className="blank"><h3>The vault is empty</h3><p>Save a secret above and point an MCP server&apos;s credential field at its label. The value is resolved at call time, server-side only.</p></div>}
           </div>
 
           <div className={toolsTab === "skills" ? "tool-surface" : "is-hidden"}>
             <div className="stack"><div className="block">
-              <div className="field"><label htmlFor="skill-name">Name</label><input id="skill-name" maxLength={120} placeholder="Weekly release note" value={skillForm.name} onChange={e => setSkillForm({ ...skillForm, name: e.target.value })} /></div>
-              <div className="field"><label htmlFor="skill-desc">Description</label><input id="skill-desc" maxLength={300} placeholder="How this org writes its release notes" value={skillForm.description} onChange={e => setSkillForm({ ...skillForm, description: e.target.value })} /></div>
-              <div className="field"><label htmlFor="skill-instr">Instructions</label><textarea id="skill-instr" rows={5} maxLength={4000} placeholder="A record of how to work — data the seat weighs, never authority beyond its own grants." value={skillForm.instructions} onChange={e => setSkillForm({ ...skillForm, instructions: e.target.value })} /></div>
-              <div className="field"><label htmlFor="skill-tools">Tool grants<span className="mono">comma-separated</span></label><input id="skill-tools" maxLength={400} placeholder="web_fetch, calc" value={skillForm.toolGrants} onChange={e => setSkillForm({ ...skillForm, toolGrants: e.target.value })} /><span className="hint">Effective grants are skill ∩ seat — a tool the seat does not hold stays unusable.</span></div>
-              <button className="primary" disabled={busy || !skillForm.name.trim() || !skillForm.instructions.trim()} onClick={async () => { if (await act("saveSkill", { ...skillForm, toolGrants: skillForm.toolGrants.split(",").map(t => t.trim()).filter(Boolean) }, "Skill saved as v1")) setSkillForm({ name: "", description: "", instructions: "", toolGrants: "" }); }}>Save skill</button>
+              <div className="field"><label htmlFor="skill-name">Name</label><input disabled={writeBlocked} id="skill-name" maxLength={120} placeholder="Weekly release note" value={skillForm.name} onChange={e => setSkillForm({ ...skillForm, name: e.target.value })} /></div>
+              <div className="field"><label htmlFor="skill-desc">Description</label><input disabled={writeBlocked} id="skill-desc" maxLength={300} placeholder="How this org writes its release notes" value={skillForm.description} onChange={e => setSkillForm({ ...skillForm, description: e.target.value })} /></div>
+              <div className="field"><label htmlFor="skill-instr">Instructions</label><textarea disabled={writeBlocked} id="skill-instr" rows={5} maxLength={4000} placeholder="A record of how to work — data the seat weighs, never authority beyond its own grants." value={skillForm.instructions} onChange={e => setSkillForm({ ...skillForm, instructions: e.target.value })} /></div>
+              <div className="field"><label htmlFor="skill-tools">Tool grants<span className="mono">comma-separated</span></label><input disabled={writeBlocked} id="skill-tools" maxLength={400} placeholder="web_fetch, calc" value={skillForm.toolGrants} onChange={e => setSkillForm({ ...skillForm, toolGrants: e.target.value })} /><span className="hint">Effective grants are skill ∩ seat — a tool the seat does not hold stays unusable.</span></div>
+              <button className="primary" disabled={writeBlocked || (busy || !skillForm.name.trim() || !skillForm.instructions.trim())} onClick={async () => { if (await act("saveSkill", { ...skillForm, toolGrants: skillForm.toolGrants.split(",").map(t => t.trim()).filter(Boolean) }, "Skill saved as v1")) setSkillForm({ name: "", description: "", instructions: "", toolGrants: "" }); }}>Save skill</button>
             </div></div>
             <h2 className="pane-h2">Saved skills<span className="mono">{data.skills.length}</span></h2>
             {data.skills.length ? <div className="rows">{data.skills.map(s => <div className="row" key={s.id}>
@@ -2190,11 +2204,11 @@ export default function Workbench() {
               <span className="row-main"><strong>{s.name}</strong><span>{s.scope} · v{s.currentVersion} · {s.versions} version(s) · grants: {s.toolGrants.join(", ") || "none"}</span><span className="row-when">{s.description || s.instructions.slice(0, 120)}</span></span>
               <span className="row-side"><span className={`chip ${s.status === "active" ? "ran" : s.status === "draft" ? "waiting" : "idle"}`}><i />{s.status === "draft" ? "draft · under review" : s.status}{s.uses > 0 ? ` · used ${s.uses}×` : ""}</span></span>
               <span className="row-actions">
-                {s.status === "draft" && <button className="ghost" disabled={busy} onClick={async () => { if (await act("activateSkill", { skillId: s.id }, "Skill activated — it reaches prompts now")) setToast("Activated. A draft never reaches a prompt until a person says so."); }}><Play size={14} />Activate</button>}
-                {s.status === "active" && <button className="ghost" disabled={busy} onClick={() => act("pauseSkill", { skillId: s.id }, "Skill back to draft — out of every prompt")}>Unpublish</button>}
-                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("updateSkill", { skillId: s.id, instructions: s.instructions, toolGrants: s.toolGrants, notes: "edited from the board" }, `Skill re-versioned`); const v = r?.version as number | undefined; if (v) setToast(`Skill is now v${v}; history is immutable.`); }}><Pencil size={14} />Edit</button>
-                <button className="ghost" disabled={busy} onClick={async () => { const r = await act("exportSkill", { skillId: s.id }); if (r?.markdown) { try { await navigator.clipboard.writeText(String(r.markdown)); setToast("Markdown + frontmatter copied"); } catch { setToast("Copy failed"); } } }}><Copy size={14} />Export</button>
-                <button className="icon-btn" title="Delete skill" disabled={busy} onClick={() => setAskDelete({ kind: "skill", id: s.id, name: s.name })}><Trash2 size={15} /></button>
+                {s.status === "draft" && <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { if (await act("activateSkill", { skillId: s.id }, "Skill activated — it reaches prompts now")) setToast("Activated. A draft never reaches a prompt until a person says so."); }}><Play size={14} />Activate</button>}
+                {s.status === "active" && <button className="ghost" disabled={writeBlocked || busy} onClick={() => act("pauseSkill", { skillId: s.id }, "Skill back to draft — out of every prompt")}>Unpublish</button>}
+                <button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const r = await act("updateSkill", { skillId: s.id, instructions: s.instructions, toolGrants: s.toolGrants, notes: "edited from the board" }, `Skill re-versioned`); const v = r?.version as number | undefined; if (v) setToast(`Skill is now v${v}; history is immutable.`); }}><Pencil size={14} />Edit</button>
+                <button className="ghost" onClick={async () => { try { await navigator.clipboard.writeText(skillExport({ ...s, version: s.currentVersion })); setToast("Markdown + frontmatter copied"); } catch { setToast("Copy failed"); } }}><Copy size={14} />Export</button>
+                <button className="icon-btn" title="Delete skill" disabled={writeBlocked || busy} onClick={() => setAskDelete({ kind: "skill", id: s.id, name: s.name })}><Trash2 size={15} /></button>
               </span>
             </div>)}</div> : <div className="blank"><h3>No skills yet</h3><p>A skill is a portable record: instructions plus tool grants, versioned on every edit, importable from Markdown with frontmatter.</p></div>}
           </div>
@@ -2219,25 +2233,25 @@ export default function Workbench() {
           <div className="pane-head"><div><p>What this workspace is, and exactly what it cannot do.</p></div></div>
           <div className="stack">
             <div className={`block ${settingsTab !== "workspace" ? "is-hidden" : ""}`}>
-              <h2>Workspace</h2><p>Your personal space. Identified by a browser cookie, not an account.</p>
-              <div className="field"><label htmlFor="ws">Name</label><input id="ws" key={data.workspace.name} defaultValue={data.workspace.name} maxLength={60} onBlur={e => { const name = e.target.value.trim(); if (name && name !== data.workspace.name) void act("renameWorkspace", { name }, "Workspace renamed"); }} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} /><span className="hint">Edit and press Enter or click away to save.</span></div>
-              <div className="field"><label htmlFor="tz">Time zone</label><select id="tz" value={data.workspace.timezone} onChange={e => act("updateWorkspace", { timezone: e.target.value }, "Time zone saved")}>{[...new Set([data.workspace.timezone, ...zones])].map(z => <option key={z}>{z}</option>)}</select><span className="hint">Applied when a routine is saved.</span></div>
+              <h2>Workspace</h2><p>{data.identity.signedIn ? "Settings for your current signed-in workspace." : "Your personal space, identified by a browser cookie."}</p>
+              <div className="field"><label htmlFor="ws">Name</label><input disabled={writeBlocked} id="ws" key={data.workspace.name} defaultValue={data.workspace.name} maxLength={60} onBlur={e => { const name = e.target.value.trim(); if (name && name !== data.workspace.name) void act("renameWorkspace", { name }, "Workspace renamed"); }} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} /><span className="hint">{writeBlocked ? "Only an operator or owner can rename this workspace." : "Edit and press Enter or click away to save."}</span></div>
+              <div className="field"><label htmlFor="tz">Time zone</label><select disabled={writeBlocked} id="tz" value={data.workspace.timezone} onChange={e => act("updateWorkspace", { timezone: e.target.value }, "Time zone saved")}>{[...new Set([data.workspace.timezone, ...zones])].map(z => <option key={z}>{z}</option>)}</select><span className="hint">Applied when a routine is saved.</span></div>
               <div className="field"><label>Retention (spec 47)<span className="mono">days: blank inherits deployment default, 0 keeps forever</span></label>
-                <input aria-label="Events retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="events" value={retentionForm.events} onChange={e => setRetentionForm({ events: e.target.value, usage: retentionForm.usage })} />
-                <input aria-label="Usage retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
+                <input disabled={writeBlocked} aria-label="Events retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="events" value={retentionForm.events} onChange={e => setRetentionForm({ events: e.target.value, usage: retentionForm.usage })} />
+                <input disabled={writeBlocked} aria-label="Usage retention days" type="number" min={0} max={RETENTION_MAX_DAYS} step={1} placeholder="usage" value={retentionForm.usage} onChange={e => setRetentionForm({ events: retentionForm.events, usage: e.target.value })} />
                 <span className="hint">The worker&apos;s sweep reads these first; env is only the fallback. Deletion is irreversible — events and usage only, never messages, runs or memories.</span></div>
-              <button className="ghost" type="button" disabled={busy} onClick={() => {
+              <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => {
                 const parsed = parseRetentionForm(retentionForm);
                 if (!parsed.ok) { setToast(parsed.error); return; }
                 void act("updateRetention", parsed.value, "Retention saved");
               }}>Save retention</button>
-              <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
+              <div className="field"><label>Push notifications (spec 56)</label><span className="push">{pushState === null ? <span className="hint">checking…</span> : !pushState.configured ? <span className="hint mono">unconfigured — set PUSH_VAPID_PUBLIC_KEY/_PRIVATE_KEY</span> : <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => void enablePush()}>Enable push on this device</button>}</span></div>
               <div className="field"><label>Restore from a full export (spec 51)</label>
                 <a className="ghost" href={`/api/export?mode=full&workspace=${encodeURIComponent(data.workspace.id)}`} download>Export full JSON</a>
-                <input type="file" accept="application/json" aria-label="Import file" aria-describedby="restore-availability-hint" disabled={busy || !restoreAvailability.available} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void restoreWorkspaceFile(f); }} />
+                <input type="file" accept="application/json" aria-label="Import file" aria-describedby="restore-availability-hint" disabled={writeBlocked || (busy || !restoreAvailability.available)} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void restoreWorkspaceFile(f); }} />
                 <span className="hint" id="restore-availability-hint">{restoreAvailability.reason} JSON exports contain supported records, not a full backup; message text may be private. No attachment bytes, channels, triggers, vault credentials or sessions are restored. Files must be re-uploaded. Audit-only files are refused. Restore limit: 32 MiB.</span>
                 {restoreNotice && <p className="hint" role="status">{restoreNotice}</p>}</div>
-              <div className="field"><label htmlFor="creator">Creator seat</label><select id="creator" value={data.workspace.creatorAgentId ?? ""} disabled={busy} onChange={e => act("assignCreator", { agentId: e.target.value || null }, e.target.value ? `${byId(e.target.value)?.name} may now found organisations` : "Creator designation cleared")}>
+              <div className="field"><label htmlFor="creator">Creator seat</label><select id="creator" value={data.workspace.creatorAgentId ?? ""} disabled={writeBlocked || busy} onChange={e => act("assignCreator", { agentId: e.target.value || null }, e.target.value ? `${byId(e.target.value)?.name} may now found organisations` : "Creator designation cleared")}>
                 <option value="">None designated · any seat may propose an organisation</option>
                 {data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}
               </select><span className="hint">With a creator seat chosen, only that seat may found an organisation on its own behalf; an organisation&rsquo;s own lead may add seats inside it. You can always create one yourself.</span></div>
@@ -2263,8 +2277,8 @@ export default function Workbench() {
                     <span>{p.name}{p.email ? ` · ${p.email}` : ""}</span>
                     <span className="mono">{p.sessions} live session{p.sessions === 1 ? "" : "s"}</span>
                     <span className="push">
-                      <select className="mono" value={p.role === "member" ? "operator" : p.role} disabled={busy || p.role === "owner"} onChange={e => void act("setPersonRole", { userId: p.id, role: e.target.value }, "Role updated")}>{["owner", "operator", "viewer"].map(r => <option key={r} value={r}>{r}</option>)}</select>
-                      {p.role !== "owner" && <button className="ghost" type="button" disabled={busy} onClick={() => void act("removePerson", { userId: p.id }, "Removed; their sessions ended")}>remove</button>}
+                      <select className="mono" value={p.role === "member" ? "operator" : p.role} disabled={writeBlocked || (busy || p.role === "owner")} onChange={e => void act("setPersonRole", { userId: p.id, role: e.target.value }, "Role updated")}>{["owner", "operator", "viewer"].map(r => <option key={r} value={r}>{r}</option>)}</select>
+                      {p.role !== "owner" && <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => void act("removePerson", { userId: p.id }, "Removed; their sessions ended")}>remove</button>}
                     </span>
                   </div>)}
                 </div>}
@@ -2385,7 +2399,7 @@ export default function Workbench() {
           {realPending.map(a => <div className="bd-row" key={a.id}>
             <span className={`st ${toneOf(a.status)}`}><i /></span>
             <span className="bd-main"><b>{a.title}</b><em>{a.detail}</em>
-              <span className="bd-actions"><button className="ghost" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button className="primary" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
+              <span className="bd-actions"><button disabled={writeBlocked} className="ghost" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button disabled={writeBlocked} className="primary" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
             </span>
             <time className="mono">{stamp(a.createdAt)}</time>
           </div>)}
@@ -2446,11 +2460,11 @@ export default function Workbench() {
         }
       }}>
         <div className="dialog-top"><span className="mark"><Sparkles size={14} /></span><h2 id="create-agent-title">New agent</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="an">Name</label><input id="an" required data-dialog-initial-focus maxLength={40} placeholder="Nova" value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} /></div>
-        <div className="field"><label htmlFor="ar">What do they do?</label><input id="ar" required maxLength={80} placeholder="Research analyst" value={agentForm.role} onChange={e => setAgentForm({ ...agentForm, role: e.target.value })} /></div>
-        <div className="field"><label htmlFor="ai">Instructions</label><textarea id="ai" rows={4} placeholder="How should they help?" value={agentForm.instructions} onChange={e => setAgentForm({ ...agentForm, instructions: e.target.value })} /></div>
-        <div className="field"><label htmlFor="ap">Chat model</label><select id="ap" value={agentForm.provider} onChange={e => setAgentForm({ ...agentForm, provider: e.target.value })}><option value="auto">Auto · first configured model</option>{data.profiles.map(p => <option key={p.name} value={p.name}>{p.label}{p.configured ? "" : " · no key"}</option>)}<option value="local">Local · no model</option></select></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" type="submit" disabled={busy}>Create agent</button></div>
+        <div className="field"><label htmlFor="an">Name</label><input disabled={writeBlocked} id="an" required data-dialog-initial-focus maxLength={40} placeholder="Nova" value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} /></div>
+        <div className="field"><label htmlFor="ar">What do they do?</label><input disabled={writeBlocked} id="ar" required maxLength={80} placeholder="Research analyst" value={agentForm.role} onChange={e => setAgentForm({ ...agentForm, role: e.target.value })} /></div>
+        <div className="field"><label htmlFor="ai">Instructions</label><textarea disabled={writeBlocked} id="ai" rows={4} placeholder="How should they help?" value={agentForm.instructions} onChange={e => setAgentForm({ ...agentForm, instructions: e.target.value })} /></div>
+        <div className="field"><label htmlFor="ap">Chat model</label><select disabled={writeBlocked} id="ap" value={agentForm.provider} onChange={e => setAgentForm({ ...agentForm, provider: e.target.value })}><option value="auto">Auto · first configured model</option>{data.profiles.map(p => <option key={p.name} value={p.name}>{p.label}{p.configured ? "" : " · no key"}</option>)}<option value="local">Local · no model</option></select></div>
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" type="submit" disabled={writeBlocked || busy}>Create agent</button></div>
       </form>
     </AccessibleDialog>}
 
@@ -2466,13 +2480,13 @@ export default function Workbench() {
         else setRoutineSaveFailed(true);
       }}>
         <div className="dialog-top"><span className="mark" ><CalendarDays size={14} /></span><h2 id="create-routine-title">New routine</h2><button type="button" className="icon-btn x" onClick={dismissRoutine} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="rn">Name</label><input id="rn" required data-dialog-initial-focus placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
-        <div className="field"><label htmlFor="ra">Agent</label><select id="ra" value={routineForm.agentId} onChange={e => setRoutineForm({ ...routineForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
-        <div className="field"><label htmlFor="rd">What should they do?</label><textarea id="rd" required rows={3} value={routineForm.description} onChange={e => setRoutineForm({ ...routineForm, description: e.target.value })} /></div>
+        <div className="field"><label htmlFor="rn">Name</label><input disabled={writeBlocked} id="rn" required data-dialog-initial-focus placeholder="Morning briefing" value={routineForm.name} onChange={e => setRoutineForm({ ...routineForm, name: e.target.value })} /></div>
+        <div className="field"><label htmlFor="ra">Agent</label><select disabled={writeBlocked} id="ra" value={routineForm.agentId} onChange={e => setRoutineForm({ ...routineForm, agentId: e.target.value })}>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}</option>)}</select></div>
+        <div className="field"><label htmlFor="rd">What should they do?</label><textarea disabled={writeBlocked} id="rd" required rows={3} value={routineForm.description} onChange={e => setRoutineForm({ ...routineForm, description: e.target.value })} /></div>
         <div className="field"><label>Schedule</label><ScheduleBuilder value={routineForm.schedule} timezone={data.workspace.timezone} onChange={schedule => setRoutineForm({ ...routineForm, schedule })} />
           <RoutinePreflight seat={data.agents.find(a => a.id === routineForm.agentId)} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
         {routineSaveFailed && <p className="hint" role="alert">The routine was not saved. Your entries are still here; try again.</p>}
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissRoutine}>Cancel</button><button className="primary" type="submit" disabled={busy}>Save routine</button></div>
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissRoutine}>Cancel</button><button className="primary" type="submit" disabled={writeBlocked || busy}>Save routine</button></div>
       </form>
     </AccessibleDialog>}
 
@@ -2488,21 +2502,21 @@ export default function Workbench() {
         else setResearchSaveFailed(true);
       }}>
         <div className="dialog-top"><span className="mark"><BookOpen size={14} /></span><h2 id="create-research-title">New research project</h2><button type="button" className="icon-btn x" onClick={dismissResearch} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="rs-name">Name</label><input id="rs-name" required data-dialog-initial-focus maxLength={80} placeholder="Q4 pricing" value={researchForm.name} onChange={e => setResearchForm({ ...researchForm, name: e.target.value })} /></div>
-        <div className="field"><label htmlFor="rs-q">Question</label><textarea id="rs-q" rows={3} maxLength={1000} placeholder="What do competitors charge per seat, and what is included?" value={researchForm.question} onChange={e => setResearchForm({ ...researchForm, question: e.target.value })} /></div>
-        <div className="field"><label htmlFor="rs-agent">Seat (optional)</label><select id="rs-agent" value={researchForm.agentId} onChange={e => setResearchForm({ ...researchForm, agentId: e.target.value })}><option value="">Unassigned</option>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
-        <div className="field"><label htmlFor="rs-team">Organisation (optional)</label><select id="rs-team" value={researchForm.teamId} onChange={e => setResearchForm({ ...researchForm, teamId: e.target.value })}><option value="">None</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+        <div className="field"><label htmlFor="rs-name">Name</label><input disabled={writeBlocked} id="rs-name" required data-dialog-initial-focus maxLength={80} placeholder="Q4 pricing" value={researchForm.name} onChange={e => setResearchForm({ ...researchForm, name: e.target.value })} /></div>
+        <div className="field"><label htmlFor="rs-q">Question</label><textarea disabled={writeBlocked} id="rs-q" rows={3} maxLength={1000} placeholder="What do competitors charge per seat, and what is included?" value={researchForm.question} onChange={e => setResearchForm({ ...researchForm, question: e.target.value })} /></div>
+        <div className="field"><label htmlFor="rs-agent">Seat (optional)</label><select disabled={writeBlocked} id="rs-agent" value={researchForm.agentId} onChange={e => setResearchForm({ ...researchForm, agentId: e.target.value })}><option value="">Unassigned</option>{data.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
+        <div className="field"><label htmlFor="rs-team">Organisation (optional)</label><select disabled={writeBlocked} id="rs-team" value={researchForm.teamId} onChange={e => setResearchForm({ ...researchForm, teamId: e.target.value })}><option value="">None</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
         {researchSaveFailed && <p className="hint" role="alert">Could not confirm creation. Your entries are still here; check the project list before trying again.</p>}
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissResearch}>Cancel</button><button className="primary" type="submit" disabled={busy || !researchForm.name.trim()}>Create project</button></div>
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissResearch}>Cancel</button><button className="primary" type="submit" disabled={writeBlocked || (busy || !researchForm.name.trim())}>Create project</button></div>
       </form>
     </AccessibleDialog>}
 
     {dialog && dialog !== "agent" && dialog !== "routine" && dialog !== "research" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
       {dialog === "team" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createEmptyTeam", teamForm, `${teamForm.name} created`); if (r) { setDialog(null); setOrgTab("teams"); setOrgSel(String((r as { teamId?: string }).teamId ?? "")); setPane("org"); setTeamForm({ name: "", brief: "" }); } }}>
         <div className="dialog-top"><span className="mark"><Network size={14} /></span><h2>New team</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="tn">Team name</label><input id="tn" required maxLength={60} placeholder="Growth" value={teamForm.name} onChange={e => setTeamForm({ ...teamForm, name: e.target.value })} /></div>
-        <div className="field"><label htmlFor="tb">What is it for?</label><textarea id="tb" rows={3} maxLength={400} placeholder="Shared goal, scope, or how the team should work." value={teamForm.brief} onChange={e => setTeamForm({ ...teamForm, brief: e.target.value })} /></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={busy}>Create team</button></div>
+        <div className="field"><label htmlFor="tn">Team name</label><input disabled={writeBlocked} id="tn" required maxLength={60} placeholder="Growth" value={teamForm.name} onChange={e => setTeamForm({ ...teamForm, name: e.target.value })} /></div>
+        <div className="field"><label htmlFor="tb">What is it for?</label><textarea disabled={writeBlocked} id="tb" rows={3} maxLength={400} placeholder="Shared goal, scope, or how the team should work." value={teamForm.brief} onChange={e => setTeamForm({ ...teamForm, brief: e.target.value })} /></div>
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={writeBlocked || busy}>Create team</button></div>
       </form>}
 
       {typeof dialog === "object" && <div className="dialog wide">
@@ -2511,12 +2525,12 @@ export default function Workbench() {
         <p className="dialog-summary">{dialog.summary}</p>
         {data.runs.some(r => r.id === dialog.id && r.longRunning) && <p className="hint">This run has been recorded as running for at least 15 minutes. Its age does not confirm progress, failure, or external effects. Inspect recorded steps and queue activity before deciding whether to stop it; never replay solely because it is old.</p>}
         <div className="rows">{data.steps.filter(s => s.runId === dialog.id).map(s => <div className="row" key={s.id}><span className="row-face"><Check size={14} /></span><span className="row-main"><strong>{s.title}</strong><span>{s.detail}</span></span><span className="row-side"><time className="mono">{clock(s.createdAt)}</time></span></div>)}{!data.steps.some(s => s.runId === dialog.id) && <div className="row"><span className="row-main"><span>No steps recorded.</span></span></div>}</div>
-        {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={busy} onClick={async () => { if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills")) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
+        {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills")) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
         {["FAILED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions" style={{ width: "100%", flexDirection: "column", alignItems: "stretch" }}>
-          <div className="field"><label htmlFor="promote-expected">Promote this failure into the suite — the answer must never contain</label><input id="promote-expected" maxLength={500} placeholder="the fragment that would prove this was wrong" value={promoteExpected} onChange={e => setPromoteExpected(e.target.value)} /></div>
-          <button className="ghost" disabled={busy || promoteExpected.trim().length < 2} onClick={async () => { if (await act("promoteRunToEval", { runId: dialog.id, expected: promoteExpected.trim() }, "Promoted — it is in this seat's eval tasks now")) { setPromoteExpected(""); setDialog(null); setPane("scheduler"); setAutoTab("evals"); } }}><Gauge size={14} />Promote to eval task</button>
+          <div className="field"><label htmlFor="promote-expected">Promote this failure into the suite — the answer must never contain</label><input disabled={writeBlocked} id="promote-expected" maxLength={500} placeholder="the fragment that would prove this was wrong" value={promoteExpected} onChange={e => setPromoteExpected(e.target.value)} /></div>
+          <button className="ghost" disabled={writeBlocked || (busy || promoteExpected.trim().length < 2)} onClick={async () => { if (await act("promoteRunToEval", { runId: dialog.id, expected: promoteExpected.trim() }, "Promoted — it is in this seat's eval tasks now")) { setPromoteExpected(""); setDialog(null); setPane("scheduler"); setAutoTab("evals"); } }}><Gauge size={14} />Promote to eval task</button>
         </div>}
-        {!["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions"><button className="ghost" disabled={busy} onClick={async () => { if (await act("cancelRun", { runId: dialog.id }, "Run cancelled")) setDialog(null); }}>Cancel run</button></div>}
+        {!["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { if (await act("cancelRun", { runId: dialog.id }, "Run cancelled")) setDialog(null); }}>Cancel run</button></div>}
       </div>}
     </div>}
 
@@ -2524,11 +2538,11 @@ export default function Workbench() {
 
     {askDelete && deletePlan && <AccessibleDialog role="alertdialog" labelledBy="delete-dialog-title" describedBy="delete-dialog-description"
       onDismiss={() => setAskDelete(null)} style={{ width: 'min(380px, 100%)' }}>
-        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">{deletePlan.heading}</h2><button type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
+        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">{deletePlan.heading}</h2><button disabled={writeBlocked} type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
         <p id="delete-dialog-description" className="dialog-summary" style={{ marginBottom: 0 }}>{deletePlan.description}</p>
         <div className="dialog-actions">
-          <button type="button" className="ghost" data-dialog-initial-focus onClick={() => setAskDelete(null)}>Keep it</button>
-          <button type="button" className="primary solid-fault" disabled={busy} onClick={async () => {
+          <button disabled={writeBlocked} type="button" className="ghost" data-dialog-initial-focus onClick={() => setAskDelete(null)}>Keep it</button>
+          <button type="button" className="primary solid-fault" disabled={writeBlocked || busy} onClick={async () => {
             const target = askDelete;
             setAskDelete(null);
             const result = await act(deletePlan.action, deletePlan.payload, deletePlan.success);
@@ -2541,7 +2555,7 @@ export default function Workbench() {
     </AccessibleDialog>}
 
     {toast && <div className="toast"><CircleHelp size={16} style={{ color: "var(--ink-2)" }} /><span>{toast}</span><button className="x" onClick={() => setToast(null)} aria-label="Dismiss"><X size={15} /></button></div>}
-  </div></ApprovalFocusBoundary>;
+  </div></ApprovalFocusBoundary></ReadOnlyWorkspace.Provider>;
 }
 
 /** The team's chart, drawn from stored `manager_id` rows: every node is a seat you can open,
@@ -2577,6 +2591,7 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
   busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>;
   notify: (message: string) => void; onAskDelete: (id: string, name: string) => void; onNew: () => void;
 }) {
+  const writeBlocked = useContext(ReadOnlyWorkspace);
   const project = projects.find(p => p.id === projectId) ?? projects[0] ?? null;
   const [editing, setEditing] = useState(false);
   const [edit, setEdit] = useState({ name: "", question: "", agentId: "", teamId: "" });
@@ -2588,8 +2603,8 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
   }, [project?.id]);
 
   if (!project) return <div className="pane">
-    <div className="pane-head"><div><p>A project is a question, the sources behind it, and the findings that cite them.</p></div><div className="push" /><button className="primary" onClick={onNew}><Plus size={15} />New project</button></div>
-    <div className="blank"><h3>No research yet</h3><p>Start with a question. Sources can be fetched or pasted, and the brief stays copyable without a model.</p><button className="primary" onClick={onNew}><Plus size={14} />Create a project</button></div>
+    <div className="pane-head"><div><p>A project is a question, the sources behind it, and the findings that cite them.</p></div><div className="push" /><button disabled={writeBlocked} className="primary" onClick={onNew}><Plus size={15} />New project</button></div>
+    <div className="blank"><h3>No research yet</h3><p>Start with a question. Sources can be fetched or pasted, and the brief stays copyable without a model.</p><button disabled={writeBlocked} className="primary" onClick={onNew}><Plus size={14} />Create a project</button></div>
   </div>;
 
   const ordered = sources.filter(s => s.projectId === project.id).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAt.localeCompare(a.createdAt));
@@ -2623,9 +2638,9 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
       <div><h1>{project.name}</h1><p>{project.question || "No question recorded yet — add one so the brief says what this answers."}</p></div>
       <div className="push" />
       <button className="ghost" onClick={copyBrief}><Copy size={14} />Copy brief</button>
-      <button className="ghost" onClick={() => setEditing(v => !v)}><Pencil size={14} />{editing ? "Close" : "Edit"}</button>
-      <button className="ghost" onClick={async () => { await act("updateResearchProject", { projectId: project.id, status: archived ? "ACTIVE" : "ARCHIVED" }, archived ? "Project reopened" : "Project archived"); }}><ShieldCheck size={14} />{archived ? "Reopen" : "Archive"}</button>
-      <button className="icon-btn" title="Delete this project" onClick={() => onAskDelete(project.id, project.name)}><Trash2 size={15} /></button>
+      <button disabled={writeBlocked} className="ghost" onClick={() => setEditing(v => !v)}><Pencil size={14} />{editing ? "Close" : "Edit"}</button>
+      <button disabled={writeBlocked} className="ghost" onClick={async () => { await act("updateResearchProject", { projectId: project.id, status: archived ? "ACTIVE" : "ARCHIVED" }, archived ? "Project reopened" : "Project archived"); }}><ShieldCheck size={14} />{archived ? "Reopen" : "Archive"}</button>
+      <button disabled={writeBlocked} className="icon-btn" title="Delete this project" onClick={() => onAskDelete(project.id, project.name)}><Trash2 size={15} /></button>
     </div>
     <div className="facts research-facts">
       <span className={`fact ${archived ? "" : "live"}`}><i className="fact-dot" />{archived ? "archived" : "active"}</span>
@@ -2636,30 +2651,30 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
     </div>
 
     {editing && <div className="stack"><div className="block">
-      <div className="field"><label htmlFor="rp-name">Name</label><input id="rp-name" maxLength={80} value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></div>
-      <div className="field"><label htmlFor="rp-q">Question</label><textarea id="rp-q" rows={3} maxLength={1000} value={edit.question} onChange={e => setEdit({ ...edit, question: e.target.value })} /></div>
-      <div className="field"><label htmlFor="rp-agent">Seat</label><select id="rp-agent" value={edit.agentId} onChange={e => setEdit({ ...edit, agentId: e.target.value })}><option value="">Unassigned</option>{agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
-      <div className="field"><label htmlFor="rp-team">Organisation</label><select id="rp-team" value={edit.teamId} onChange={e => setEdit({ ...edit, teamId: e.target.value })}><option value="">None</option>{teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-      <button className="primary" disabled={busy || !edit.name.trim()} onClick={saveEdit}>Save project</button>
+      <div className="field"><label htmlFor="rp-name">Name</label><input disabled={writeBlocked} id="rp-name" maxLength={80} value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></div>
+      <div className="field"><label htmlFor="rp-q">Question</label><textarea disabled={writeBlocked} id="rp-q" rows={3} maxLength={1000} value={edit.question} onChange={e => setEdit({ ...edit, question: e.target.value })} /></div>
+      <div className="field"><label htmlFor="rp-agent">Seat</label><select disabled={writeBlocked} id="rp-agent" value={edit.agentId} onChange={e => setEdit({ ...edit, agentId: e.target.value })}><option value="">Unassigned</option>{agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}</select></div>
+      <div className="field"><label htmlFor="rp-team">Organisation</label><select disabled={writeBlocked} id="rp-team" value={edit.teamId} onChange={e => setEdit({ ...edit, teamId: e.target.value })}><option value="">None</option>{teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
+      <button className="primary" disabled={writeBlocked || (busy || !edit.name.trim())} onClick={saveEdit}>Save project</button>
     </div></div>}
 
     <h2 className="pane-h2">Add a source<span className="mono">{mode === "fetch" ? "https only · same policy as web_fetch" : "pasted excerpt · no network call"}</span></h2>
     <div className="stack"><div className="block">
       <div className="seg" role="group" aria-label="Source mode">
-        <button type="button" className={mode === "fetch" ? "on" : ""} onClick={() => setMode("fetch")}>Fetch a URL</button>
-        <button type="button" className={mode === "paste" ? "on" : ""} onClick={() => setMode("paste")}>Paste an excerpt</button>
+        <button disabled={writeBlocked} type="button" className={mode === "fetch" ? "on" : ""} onClick={() => setMode("fetch")}>Fetch a URL</button>
+        <button disabled={writeBlocked} type="button" className={mode === "paste" ? "on" : ""} onClick={() => setMode("paste")}>Paste an excerpt</button>
       </div>
       {mode === "fetch" ? <>
-        <div className="field"><label htmlFor="src-url">URL</label><input id="src-url" maxLength={2000} placeholder="https://example.com/report" value={src.url} onChange={e => setSrc({ ...src, url: e.target.value })} /><span className="hint">Public https only, no credentials, no ports, three redirects. The readable excerpt is stored with the final URL.</span></div>
-        <div className="field"><label htmlFor="src-note">Why it matters (optional)</label><input id="src-note" maxLength={600} placeholder="Supports the per-seat pricing claim" value={src.note} onChange={e => setSrc({ ...src, note: e.target.value })} /></div>
-        <div className="field"><label htmlFor="src-tag">Tag (optional)</label><input id="src-tag" maxLength={40} placeholder="pricing" value={src.tag} onChange={e => setSrc({ ...src, tag: e.target.value })} /></div>
-        <button className="primary" disabled={busy || !src.url.trim()} onClick={addSource}>Fetch and save</button>
+        <div className="field"><label htmlFor="src-url">URL</label><input disabled={writeBlocked} id="src-url" maxLength={2000} placeholder="https://example.com/report" value={src.url} onChange={e => setSrc({ ...src, url: e.target.value })} /><span className="hint">Public https only, no credentials, no ports, three redirects. The readable excerpt is stored with the final URL.</span></div>
+        <div className="field"><label htmlFor="src-note">Why it matters (optional)</label><input disabled={writeBlocked} id="src-note" maxLength={600} placeholder="Supports the per-seat pricing claim" value={src.note} onChange={e => setSrc({ ...src, note: e.target.value })} /></div>
+        <div className="field"><label htmlFor="src-tag">Tag (optional)</label><input disabled={writeBlocked} id="src-tag" maxLength={40} placeholder="pricing" value={src.tag} onChange={e => setSrc({ ...src, tag: e.target.value })} /></div>
+        <button className="primary" disabled={writeBlocked || (busy || !src.url.trim())} onClick={addSource}>Fetch and save</button>
       </> : <>
-        <div className="field"><label htmlFor="src-text">Excerpt</label><textarea id="src-text" rows={5} maxLength={20000} placeholder="Paste the passage you are relying on." value={src.text} onChange={e => setSrc({ ...src, text: e.target.value })} /></div>
-        <div className="field"><label htmlFor="src-title">Title</label><input id="src-title" maxLength={300} placeholder="Interview notes, 12 March" value={src.title} onChange={e => setSrc({ ...src, title: e.target.value })} /></div>
-        <div className="field"><label htmlFor="src-purl">Source URL (optional)</label><input id="src-purl" maxLength={2000} placeholder="https://…" value={src.url} onChange={e => setSrc({ ...src, url: e.target.value })} /></div>
-        <div className="field"><label htmlFor="src-pnote">Why it matters (optional)</label><input id="src-pnote" maxLength={600} value={src.note} onChange={e => setSrc({ ...src, note: e.target.value })} /></div>
-        <button className="primary" disabled={busy || src.text.trim().length < 10} onClick={addSource}>Save excerpt</button>
+        <div className="field"><label htmlFor="src-text">Excerpt</label><textarea disabled={writeBlocked} id="src-text" rows={5} maxLength={20000} placeholder="Paste the passage you are relying on." value={src.text} onChange={e => setSrc({ ...src, text: e.target.value })} /></div>
+        <div className="field"><label htmlFor="src-title">Title</label><input disabled={writeBlocked} id="src-title" maxLength={300} placeholder="Interview notes, 12 March" value={src.title} onChange={e => setSrc({ ...src, title: e.target.value })} /></div>
+        <div className="field"><label htmlFor="src-purl">Source URL (optional)</label><input disabled={writeBlocked} id="src-purl" maxLength={2000} placeholder="https://…" value={src.url} onChange={e => setSrc({ ...src, url: e.target.value })} /></div>
+        <div className="field"><label htmlFor="src-pnote">Why it matters (optional)</label><input disabled={writeBlocked} id="src-pnote" maxLength={600} value={src.note} onChange={e => setSrc({ ...src, note: e.target.value })} /></div>
+        <button className="primary" disabled={writeBlocked || (busy || src.text.trim().length < 10)} onClick={addSource}>Save excerpt</button>
       </>}
     </div></div>
 
@@ -2673,27 +2688,28 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
         <details className="research-excerpt"><summary>Excerpt</summary><p>{source.excerpt || "No excerpt stored."}</p></details>
       </span>
       <span className="row-actions">
-        <button className="icon-btn" title={source.pinned ? "Unpin" : "Pin to the top of the brief"} disabled={busy} onClick={() => void act("updateResearchSource", { sourceId: source.id, pinned: !source.pinned }, source.pinned ? "Unpinned" : "Pinned")}>{source.pinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
+        <button className="icon-btn" title={source.pinned ? "Unpin" : "Pin to the top of the brief"} disabled={writeBlocked || busy} onClick={() => void act("updateResearchSource", { sourceId: source.id, pinned: !source.pinned }, source.pinned ? "Unpinned" : "Pinned")}>{source.pinned ? <PinOff size={14} /> : <Pin size={14} />}</button>
         {source.url && <a className="icon-btn" href={source.url} target="_blank" rel="noreferrer" title="Open the source"><ExternalLink size={14} /></a>}
-        <button className="icon-btn" title="Remove this source" disabled={busy} onClick={() => { if (window.confirm("Remove this source? The findings that cited it keep their text.")) void act("deleteResearchSource", { sourceId: source.id }, "Source removed"); }}><Trash2 size={14} /></button>
+        <button className="icon-btn" title="Remove this source" disabled={writeBlocked || busy} onClick={() => { if (window.confirm("Remove this source? The findings that cited it keep their text.")) void act("deleteResearchSource", { sourceId: source.id }, "Source removed"); }}><Trash2 size={14} /></button>
       </span>
     </div>)}</div> : <div className="blank"><h3>No sources yet</h3><p>Fetch a public page or paste an excerpt. Nothing is invented to fill the gap.</p></div>}
 
     <h2 className="pane-h2">Findings<span className="mono">{findingsFor.length} · cite sources by number</span></h2>
     <div className="stack"><div className="block">
-      <div className="field"><label htmlFor="fd-text">What did you establish?</label><textarea id="fd-text" rows={3} maxLength={2000} placeholder="Every rival charges per seat; only one includes audit history." value={finding.text} onChange={e => setFinding({ ...finding, text: e.target.value })} /></div>
-      <div className="field"><label>Sources behind it</label>{ordered.length ? ordered.map(source => <label key={source.id} className="check-row"><input type="checkbox" checked={finding.sourceIds.includes(source.id)} onChange={e => setFinding({ ...finding, sourceIds: e.target.checked ? [...finding.sourceIds, source.id] : finding.sourceIds.filter(id => id !== source.id) })} /><span>[{numbers.get(source.id)}] {source.title || source.host || "Pasted note"}</span></label>) : <span className="hint">Add a source first; a finding may cite only sources in this project.</span>}</div>
-      <button className="primary" disabled={busy || finding.text.trim().length < 3} onClick={saveFinding}>Save finding</button>
+      <div className="field"><label htmlFor="fd-text">What did you establish?</label><textarea disabled={writeBlocked} id="fd-text" rows={3} maxLength={2000} placeholder="Every rival charges per seat; only one includes audit history." value={finding.text} onChange={e => setFinding({ ...finding, text: e.target.value })} /></div>
+      <div className="field"><label>Sources behind it</label>{ordered.length ? ordered.map(source => <label key={source.id} className="check-row"><input disabled={writeBlocked} type="checkbox" checked={finding.sourceIds.includes(source.id)} onChange={e => setFinding({ ...finding, sourceIds: e.target.checked ? [...finding.sourceIds, source.id] : finding.sourceIds.filter(id => id !== source.id) })} /><span>[{numbers.get(source.id)}] {source.title || source.host || "Pasted note"}</span></label>) : <span className="hint">Add a source first; a finding may cite only sources in this project.</span>}</div>
+      <button className="primary" disabled={writeBlocked || (busy || finding.text.trim().length < 3)} onClick={saveFinding}>Save finding</button>
     </div></div>
     {findingsFor.length ? <div className="rows">{findingsFor.map(item => <div className="row" key={item.id}>
       <span className="row-face"><Brain size={14} /></span>
       <span className="row-main"><strong>{item.text}</strong><span>{item.sourceIds.length ? `cites ${item.sourceIds.map(id => numbers.has(id) ? `[${numbers.get(id)}]` : "[removed]").join(" ")}` : "no source cited"} · {stamp(item.createdAt)}</span></span>
-      <span className="row-actions"><button className="icon-btn" title="Delete finding" disabled={busy} onClick={() => { if (window.confirm("Delete this finding? Sources stay.")) void act("deleteResearchFinding", { findingId: item.id }, "Finding removed"); }}><Trash2 size={14} /></button></span>
+      <span className="row-actions"><button className="icon-btn" title="Delete finding" disabled={writeBlocked || busy} onClick={() => { if (window.confirm("Delete this finding? Sources stay.")) void act("deleteResearchFinding", { findingId: item.id }, "Finding removed"); }}><Trash2 size={14} /></button></span>
     </div>)}</div> : <div className="blank"><h3>No findings yet</h3><p>A finding is a sentence you can defend, with the sources that support it.</p></div>}
   </div>;
 }
 
 function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Capabilities; setCaps: (c: Capabilities) => void; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string> }) {
+  const writeBlocked = useContext(ReadOnlyWorkspace);
   const effective = new Set(resolveTools(caps as unknown as ToolCaps, { hasTeam: teammates.length > 0 }));
   const toggleTool = (id: string) => setCaps({ ...caps, tools: caps.tools.includes(id) ? caps.tools.filter(t => t !== id) : [...caps.tools, id] });
   const toggleSkill = (id: string) => setCaps({ ...caps, skills: caps.skills.includes(id) ? caps.skills.filter(x => x !== id) : [...caps.skills, id] });
@@ -2711,7 +2727,7 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
         const granted = caps.tools.includes(t.id);
         const dormant = t.available && granted && !effective.has(t.id);
         return <label key={t.id} className={`tool-row ${t.available ? "" : "off"} ${dormant ? "dormant" : ""}`} title={t.available ? t.description : (toolNotes[t.id] ?? t.whyUnavailable)}>
-          <input type="checkbox" disabled={!t.available} checked={granted} onChange={() => toggleTool(t.id)} />
+          <input type="checkbox" disabled={writeBlocked || (!t.available)} checked={granted} onChange={() => toggleTool(t.id)} />
           <span className="tool-row-main"><b>{t.label}</b><em>{t.available ? (dormant ? `${t.description} — inactive until this agent joins a team.` : t.description) : (toolNotes[t.id] ?? t.whyUnavailable)}</em></span>
           <span className={`chip ${dormant ? "waiting" : t.available ? "ran" : "idle"}`}><i />{dormant ? "no team" : t.available ? t.kind : "unavailable"}</span>
         </label>;
@@ -2720,19 +2736,19 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
     <div className="caps-group">
       <label className="caps-label">Permission mode</label>
       <div className="seg" role="group" aria-label="Permission mode">
-        {(["default", "plan", "auto"] as const).map(m => <button type="button" key={m} className={caps.permissionMode === m ? "on" : ""} onClick={() => setCaps({ ...caps, permissionMode: m })}>{m}</button>)}
+        {(["default", "plan", "auto"] as const).map(m => <button disabled={writeBlocked} type="button" key={m} className={caps.permissionMode === m ? "on" : ""} onClick={() => setCaps({ ...caps, permissionMode: m })}>{m}</button>)}
       </div>
       <p className="caps-help">{caps.permissionMode === "plan" ? "Plan: advises and delegates, but cannot save routines or raise approvals." : "Acts freely and can raise an approval when it proposes a write. Auto and Default behave the same in this build; only Plan changes what the seat may do."}</p>
     </div>
     <div className="caps-group">
       <label className="caps-label">Tool loop</label>
       <label className="tool-row">
-        <input type="checkbox" checked={caps.toolLoop} onChange={e => setCaps({ ...caps, toolLoop: e.target.checked })} />
+        <input disabled={writeBlocked} type="checkbox" checked={caps.toolLoop} onChange={e => setCaps({ ...caps, toolLoop: e.target.checked })} />
         <span className="tool-row-main"><b>Let the model call read-only tools</b><em>Calculator, clock, JSON, checksum, web_fetch and web_search when configured. The answer arrives after the loop finishes, not token-by-token. No shell, no writes.</em></span>
         <span className={`chip ${caps.toolLoop ? "ran" : "idle"}`}><i />{caps.toolLoop ? "on" : "off"}</span>
       </label>
       <label className="tool-row">
-        <input type="checkbox" checked={caps.captureMemory} onChange={e => setCaps({ ...caps, captureMemory: e.target.checked })} />
+        <input disabled={writeBlocked} type="checkbox" checked={caps.captureMemory} onChange={e => setCaps({ ...caps, captureMemory: e.target.checked })} />
         <span className="tool-row-main"><b>Propose org memories</b><em>Spec 48 — after each reply, one bounded pass may propose what this conversation decided. Candidates wait in the thread for a person; nothing is written until saved.</em></span>
         <span className={`chip ${caps.captureMemory ? "ran" : "idle"}`}><i />{caps.captureMemory ? "on" : "off"}</span>
       </label>
@@ -2745,23 +2761,23 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
             const key = kind === "consult" ? "canConsult" : "canHandoffTo";
             const allowed = caps[key].includes("*") ? teammates.map(t => t.id) : caps[key];
             return <div className="reach-col" key={kind}>
-              <div className="reach-head"><b>{kind === "consult" ? "Consult" : "Hand off to"}</b><button type="button" onClick={() => everyone(key, allowed.length !== teammates.length)}>{allowed.length === teammates.length ? "None" : "Everyone"}</button></div>
-              {teammates.map(t => <label key={t.id} className="reach-row"><input type="checkbox" checked={allowed.includes(t.id)} onChange={e => setList(key, e.target.checked, t.id)} /><span>{t.name}</span><em>{t.role}</em></label>)}
+              <div className="reach-head"><b>{kind === "consult" ? "Consult" : "Hand off to"}</b><button disabled={writeBlocked} type="button" onClick={() => everyone(key, allowed.length !== teammates.length)}>{allowed.length === teammates.length ? "None" : "Everyone"}</button></div>
+              {teammates.map(t => <label key={t.id} className="reach-row"><input disabled={writeBlocked} type="checkbox" checked={allowed.includes(t.id)} onChange={e => setList(key, e.target.checked, t.id)} /><span>{t.name}</span><em>{t.role}</em></label>)}
             </div>;
           })}
         </div>
       )}
     </div>
     <div className="caps-group caps-row">
-      <div><label className="caps-label">Effort</label><div className="seg">{(["low", "medium", "high"] as const).map(e => <button type="button" key={e} className={caps.effort === e ? "on" : ""} onClick={() => setCaps({ ...caps, effort: e })}>{e}</button>)}</div><span className="caps-note">{tokenBudgetFor(caps as unknown as ToolCaps)} tokens per reply — a reasoning model can spend them all before it answers.</span></div>
-      <div><label className="caps-label" htmlFor="mturns">Max turns</label><input id="mturns" type="number" min={1} max={25} value={caps.maxTurns ?? 8} onChange={e => setCaps({ ...caps, maxTurns: Math.max(1, Math.min(25, Number(e.target.value) || 1)) })} /></div>
-      <div><label className="caps-label" htmlFor="mtokens">Max tokens</label><input id="mtokens" type="number" min={128} max={8192} step={64} value={caps.modelParams.maxTokens ?? ""} placeholder="server default" onChange={e => setCaps({ ...caps, modelParams: { ...caps.modelParams, maxTokens: e.target.value ? Number(e.target.value) : undefined } })} /></div>
+      <div><label className="caps-label">Effort</label><div className="seg">{(["low", "medium", "high"] as const).map(e => <button disabled={writeBlocked} type="button" key={e} className={caps.effort === e ? "on" : ""} onClick={() => setCaps({ ...caps, effort: e })}>{e}</button>)}</div><span className="caps-note">{tokenBudgetFor(caps as unknown as ToolCaps)} tokens per reply — a reasoning model can spend them all before it answers.</span></div>
+      <div><label className="caps-label" htmlFor="mturns">Max turns</label><input disabled={writeBlocked} id="mturns" type="number" min={1} max={25} value={caps.maxTurns ?? 8} onChange={e => setCaps({ ...caps, maxTurns: Math.max(1, Math.min(25, Number(e.target.value) || 1)) })} /></div>
+      <div><label className="caps-label" htmlFor="mtokens">Max tokens</label><input disabled={writeBlocked} id="mtokens" type="number" min={128} max={8192} step={64} value={caps.modelParams.maxTokens ?? ""} placeholder="server default" onChange={e => setCaps({ ...caps, modelParams: { ...caps.modelParams, maxTokens: e.target.value ? Number(e.target.value) : undefined } })} /></div>
     </div>
     <div className="caps-group">
       <label className="caps-label">Skills</label>
       <p className="caps-help">A skill is a named block of instructions added to this agent&apos;s system prompt. It changes how a reply is written. It cannot grant a tool, and the server drops any name that is not in the registry.</p>
       {SKILL_REGISTRY.map(s => <label key={s.id} className={`tool-row ${s.available ? "" : "off"}`} title={s.available ? s.description : s.whyUnavailable}>
-        <input type="checkbox" disabled={!s.available} checked={caps.skills.includes(s.id)} onChange={() => toggleSkill(s.id)} />
+        <input type="checkbox" disabled={writeBlocked || (!s.available)} checked={caps.skills.includes(s.id)} onChange={() => toggleSkill(s.id)} />
         <span className="tool-row-main"><b>{s.label}</b><em>{s.available ? s.description : s.whyUnavailable}</em></span>
         <span className={`chip ${s.available ? "azure" : "idle"}`}><i />{s.available ? s.kind : "unavailable"}</span>
       </label>)}
@@ -2770,17 +2786,18 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
       <label className="caps-label">MCP servers</label>
       <p className="caps-help">{mcpSummary(caps as unknown as ToolCaps, { transportWired: false })}</p>
       {caps.mcpServers.map((srv, i) => <div className="mcp-row" key={`${srv.name}-${i}`}>
-        <input value={srv.name} maxLength={40} aria-label={`Server ${i + 1} name`} placeholder="server name" onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, name: e.target.value } : s) })} />
-        <select value={srv.transport} aria-label={`Server ${i + 1} transport`} onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, transport: e.target.value } : s) })}><option value="stdio">stdio</option><option value="http">http</option></select>
-        <button type="button" className="icon-btn" aria-label={`Remove ${srv.name || "server"}`} onClick={() => setCaps({ ...caps, mcpServers: caps.mcpServers.filter((_, j) => j !== i) })}><X size={15} /></button>
+        <input disabled={writeBlocked} value={srv.name} maxLength={40} aria-label={`Server ${i + 1} name`} placeholder="server name" onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, name: e.target.value } : s) })} />
+        <select disabled={writeBlocked} value={srv.transport} aria-label={`Server ${i + 1} transport`} onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, transport: e.target.value } : s) })}><option value="stdio">stdio</option><option value="http">http</option></select>
+        <button disabled={writeBlocked} type="button" className="icon-btn" aria-label={`Remove ${srv.name || "server"}`} onClick={() => setCaps({ ...caps, mcpServers: caps.mcpServers.filter((_, j) => j !== i) })}><X size={15} /></button>
       </div>)}
-      <div><button type="button" className="ghost" disabled={caps.mcpServers.length >= 6} onClick={() => setCaps({ ...caps, mcpServers: [...caps.mcpServers, { name: "", transport: "stdio" }] })}><Plus size={14} />Add server</button></div>
+      <div><button type="button" className="ghost" disabled={writeBlocked || (caps.mcpServers.length >= 6)} onClick={() => setCaps({ ...caps, mcpServers: [...caps.mcpServers, { name: "", transport: "stdio" }] })}><Plus size={14} />Add server</button></div>
     </div>
     <p className="caps-help">Active tools: {resolveTools(caps as unknown as ToolCaps, { hasTeam: teammates.length > 0 }).join(", ") || "none"} · skills: {resolveSkills(caps.skills).map(s => s.label).join(", ") || "none"}</p>
   </div>;
 }
 
 function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, busy, act, onClose, onAskDelete, inbox, origin, notify }: { agent: Agent; team: Team | null; tierActive: boolean; profiles: Profile[]; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string>; busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>; onClose: () => void; onAskDelete: (target: DestructiveTarget) => void; inbox: InboxRow | null; origin: string; notify: (t: string) => void }) {
+  const writeBlocked = useContext(ReadOnlyWorkspace);
   const [inboxSenders, setInboxSenders] = useState("");
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
@@ -2794,10 +2811,10 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
     <div className="dialog">
       <div className="dialog-top"><span className="mark"><SlidersHorizontal size={14} /></span><h2>{agent.name}</h2><button type="button" className="icon-btn x" onClick={onClose} aria-label="Close"><X size={15} /></button></div>
       <form onSubmit={e => { e.preventDefault(); act("updateAgent", { agentId: agent.id, name, role, instructions, provider, capabilities: caps }, "Agent saved"); }}>
-        <div className="field"><label htmlFor="sn">Name</label><input id="sn" value={name} maxLength={40} required onChange={e => setName(e.target.value)} /></div>
-        <div className="field"><label htmlFor="sr">Role</label><input id="sr" value={role} maxLength={80} required onChange={e => setRole(e.target.value)} /></div>
-        <div className="field"><label htmlFor="si">Instructions</label><textarea id="si" rows={4} value={instructions} onChange={e => setInstructions(e.target.value)} /></div>
-        <div className="field"><label htmlFor="sp">Chat model</label><select id="sp" value={provider} onChange={e => setProvider(e.target.value)}><option value="auto">Auto · first configured model</option>{profiles.map(p => <option key={p.name} value={p.name}>{p.label} · {p.model}{p.configured ? "" : " · no key"}</option>)}<option value="local">Local · no model</option></select></div>
+        <div className="field"><label htmlFor="sn">Name</label><input disabled={writeBlocked} id="sn" value={name} maxLength={40} required onChange={e => setName(e.target.value)} /></div>
+        <div className="field"><label htmlFor="sr">Role</label><input disabled={writeBlocked} id="sr" value={role} maxLength={80} required onChange={e => setRole(e.target.value)} /></div>
+        <div className="field"><label htmlFor="si">Instructions</label><textarea disabled={writeBlocked} id="si" rows={4} value={instructions} onChange={e => setInstructions(e.target.value)} /></div>
+        <div className="field"><label htmlFor="sp">Chat model</label><select disabled={writeBlocked} id="sp" value={provider} onChange={e => setProvider(e.target.value)}><option value="auto">Auto · first configured model</option>{profiles.map(p => <option key={p.name} value={p.name}>{p.label} · {p.model}{p.configured ? "" : " · no key"}</option>)}<option value="local">Local · no model</option></select></div>
         <div className="seg dialog-tabs" role="group" aria-label="Section">
           <button type="button" className={section === "identity" ? "on" : ""} onClick={() => setSection("identity")}>Identity</button>
           <button type="button" className={section === "capabilities" ? "on" : ""} onClick={() => setSection("capabilities")}><ListChecks size={13} />Capabilities</button>
@@ -2808,37 +2825,37 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
         {inbox
           ? <div className="stack">
               <div className="field"><label>Inbound webhook</label>{inbox.token ? <><div className="code"><div className="code-bar"><span className="code-lang">POST {inbox.slug}@inbox</span><CopyBtn text={`${origin}/api/inbox/${inbox.token}`} label="Copy URL" /></div><pre><code>{origin}/api/inbox/{inbox.token}</code></pre></div><span className="hint">Point an inbound-parse provider (or any automation) here with {"{"} from, subject, text, messageId {"}"}. The reply runs through the same path as chat.</span></> : <span className="hint">The inbound URL is available to authorized workspace operators and owners.</span>}</div>
-              <div className="field"><label>Allowed senders<span className="mono">comma-separated · empty = nobody inbound</span></label><input value={inboxSenders} onChange={e => setInboxSenders(e.target.value)} placeholder="owner@example.com" /></div>
+              <div className="field"><label>Allowed senders<span className="mono">comma-separated · empty = nobody inbound</span></label><input disabled={writeBlocked} value={inboxSenders} onChange={e => setInboxSenders(e.target.value)} placeholder="owner@example.com" /></div>
               <div className="row-actions">
-                <button className="ghost" type="button" disabled={busy} onClick={() => act("updateInbox", { inboxId: inbox.id, enabled: !inbox.enabled }, inbox.enabled ? "Inbox paused" : "Inbox resumed")}>{inbox.enabled ? "Pause" : "Resume"}</button>
-                <button className="ghost" type="button" disabled={busy} onClick={() => { const list = inboxSenders.split(",").map(s => s.trim()).filter(Boolean); if (!list.length) { notify("Type at least one allowed sender first."); return; } act("updateInbox", { inboxId: inbox.id, allowedSenders: list }, "Allow-list saved"); }}>Save allow-list</button>
-                <button className="ghost solid-fault" type="button" disabled={busy} onClick={() => onAskDelete({ kind: "inbox", id: inbox.id, name: `Inbox · ${agent.name}` })}>Delete inbox</button>
+                <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => act("updateInbox", { inboxId: inbox.id, enabled: !inbox.enabled }, inbox.enabled ? "Inbox paused" : "Inbox resumed")}>{inbox.enabled ? "Pause" : "Resume"}</button>
+                <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={() => { const list = inboxSenders.split(",").map(s => s.trim()).filter(Boolean); if (!list.length) { notify("Type at least one allowed sender first."); return; } act("updateInbox", { inboxId: inbox.id, allowedSenders: list }, "Allow-list saved"); }}>Save allow-list</button>
+                <button className="ghost solid-fault" type="button" disabled={writeBlocked || busy} onClick={() => onAskDelete({ kind: "inbox", id: inbox.id, name: `Inbox · ${agent.name}` })}>Delete inbox</button>
               </div>
             </div>
           : <div>
               <p className="hint">Give this seat its own inbound door: a webhook URL only it answers, so mail and automations reach the seat — not just an organisation. Empty allow-list refuses everybody (the safe default).</p>
-              <button className="ghost" type="button" disabled={busy} onClick={async () => { const r = (await act("createInbox", { agentId: agent.id })) as { token?: string } | null; if (r?.token) notify("Inbox opened — the URL is on this panel now."); }}>Open inbox</button>
+              <button className="ghost" type="button" disabled={writeBlocked || busy} onClick={async () => { const r = (await act("createInbox", { agentId: agent.id })) as { token?: string } | null; if (r?.token) notify("Inbox opened — the URL is on this panel now."); }}>Open inbox</button>
             </div>}
       </div>
-      <button className="primary" type="submit" disabled={busy}>Save</button></div>
+      <button className="primary" type="submit" disabled={writeBlocked || busy}>Save</button></div>
       </form>
       {team && <div className="dialog-hire">
         <h3>Add a teammate as {agent.name}</h3>
         <div className="hire-row">
-          <input aria-label="New seat name" placeholder="Name" maxLength={40} value={hire.name} onChange={e => setHire({ ...hire, name: e.target.value })} />
-          <input aria-label="New seat role" placeholder="What it owns" maxLength={80} value={hire.role} onChange={e => setHire({ ...hire, role: e.target.value })} />
-          <select className="org-select" aria-label="New seat reports to" value={hire.reportsTo} onChange={e => setHire({ ...hire, reportsTo: e.target.value })}>
+          <input disabled={writeBlocked} aria-label="New seat name" placeholder="Name" maxLength={40} value={hire.name} onChange={e => setHire({ ...hire, name: e.target.value })} />
+          <input disabled={writeBlocked} aria-label="New seat role" placeholder="What it owns" maxLength={80} value={hire.role} onChange={e => setHire({ ...hire, role: e.target.value })} />
+          <select disabled={writeBlocked} className="org-select" aria-label="New seat reports to" value={hire.reportsTo} onChange={e => setHire({ ...hire, reportsTo: e.target.value })}>
             <option value="">Reports to {agent.name}</option>
             {teammates.map(m => <option key={m.id} value={m.id}>Reports to {m.name}</option>)}
             <option value="none">Top of the chart</option>
           </select>
         </div>
-        <button className="ghost" type="button" disabled={busy || !hire.name.trim() || !hire.role.trim()} onClick={async () => { const reportsTo = hire.reportsTo === "none" ? null : hire.reportsTo || agent.id; if (await act("createAgent", { name: hire.name.trim(), role: hire.role.trim(), provider: agent.provider, teamId: team.id, managerId: reportsTo, onBehalfOf: agent.id }, `${hire.name.trim()} joins ${team.name}`)) setHire({ name: "", role: "", reportsTo: "" }); }}><Plus size={14} />Create inside {team.name}</button>
+        <button className="ghost" type="button" disabled={writeBlocked || (busy || !hire.name.trim() || !hire.role.trim())} onClick={async () => { const reportsTo = hire.reportsTo === "none" ? null : hire.reportsTo || agent.id; if (await act("createAgent", { name: hire.name.trim(), role: hire.role.trim(), provider: agent.provider, teamId: team.id, managerId: reportsTo, onBehalfOf: agent.id }, `${hire.name.trim()} joins ${team.name}`)) setHire({ name: "", role: "", reportsTo: "" }); }}><Plus size={14} />Create inside {team.name}</button>
         <p className="hint">{!tierActive ? `No creator seat is designated, so staffing is not gated yet — any seat could do this. Choose one in Settings › Workspace to enforce the rule.` : isLead ? `${agent.name} leads ${team.name}, so the seat is created inside this organisation only: it can be asked and can ask here, and it reaches no seat in another company.` : `${agent.name} is not the lead of ${team.name}, so the server refuses this and names the seat that may.`}</p>
       </div>}
       <hr className="dialog-rule" />
-      <div className="kv"><span>{agent.status === "ACTIVE" ? "Active now" : "Paused now"}</span><button type="button" className="ghost push" disabled={busy} onClick={() => act("updateAgent", { agentId: agent.id, status: agent.status === "ACTIVE" ? "PAUSED" : "ACTIVE" }, agent.status === "ACTIVE" ? "Paused" : "Resumed")}>{agent.status === "ACTIVE" ? <Pause size={14} /> : <Play size={14} />}{agent.status === "ACTIVE" ? "Pause" : "Resume"}</button></div>
-      <div className="kv"><span style={{ color: "var(--ink-2)" }}>Deleting removes the agent from the board</span><button type="button" className="ghost danger push" disabled={busy} onClick={() => onAskDelete({ kind: "agent", id: agent.id, name: agent.name })}><Trash2 size={14} />Delete agent</button></div>
+      <div className="kv"><span>{agent.status === "ACTIVE" ? "Active now" : "Paused now"}</span><button type="button" className="ghost push" disabled={writeBlocked || busy} onClick={() => act("updateAgent", { agentId: agent.id, status: agent.status === "ACTIVE" ? "PAUSED" : "ACTIVE" }, agent.status === "ACTIVE" ? "Paused" : "Resumed")}>{agent.status === "ACTIVE" ? <Pause size={14} /> : <Play size={14} />}{agent.status === "ACTIVE" ? "Pause" : "Resume"}</button></div>
+      <div className="kv"><span style={{ color: "var(--ink-2)" }}>Deleting removes the agent from the board</span><button type="button" className="ghost danger push" disabled={writeBlocked || busy} onClick={() => onAskDelete({ kind: "agent", id: agent.id, name: agent.name })}><Trash2 size={14} />Delete agent</button></div>
     </div>
   </div>;
 }
@@ -2859,6 +2876,7 @@ function OrgManager({ tab, team, sel, agents, teams, busy, act, onOpen, onNewTea
   onOpen: (id: string) => void; onNewTeam: () => void; onAskDelete: (id: string, name: string) => void; onDraft: () => void;
   onChannel: (teamId: string) => void; posts: (teamId: string) => number;
 }) {
+  const writeBlocked = useContext(ReadOnlyWorkspace);
   const [addId, setAddId] = useState("");
   if (tab === "bench") {
     const bench = agents.filter(a => !a.teamId);
@@ -2868,17 +2886,17 @@ function OrgManager({ tab, team, sel, agents, teams, busy, act, onOpen, onNewTea
         <span className="row-face"><FaceIcon agent={a} /></span>
         <span className="row-main"><strong>{a.name}</strong><span>{a.role}</span></span>
         <span className="row-actions">
-          <select className="org-select" aria-label={`Move ${a.name} to a team`} value="" disabled={busy || !teams.length} onChange={e => { if (e.target.value) void act("assignAgent", { agentId: a.id, teamId: e.target.value, managerId: null }, `${a.name} joined the team`); }}>
+          <select className="org-select" aria-label={`Move ${a.name} to a team`} value="" disabled={writeBlocked || (busy || !teams.length)} onChange={e => { if (e.target.value) void act("assignAgent", { agentId: a.id, teamId: e.target.value, managerId: null }, `${a.name} joined the team`); }}>
             <option value="">{teams.length ? "Move to team…" : "No teams yet"}</option>
             {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
           <button className="ghost" onClick={() => onOpen(a.id)}>Open</button>
         </span>
       </div>)}</div> : <div className="blank"><h3>Everyone is placed</h3><p>Every agent belongs to a team.</p></div>}
-      {!teams.length && <div className="blank" style={{ marginTop: 16 }}><h3>Create a team first</h3><p>A team is where agents share context and reporting lines.</p><button className="primary" onClick={onNewTeam}><Plus size={14} />New team</button></div>}
+      {!teams.length && <div className="blank" style={{ marginTop: 16 }}><h3>Create a team first</h3><p>A team is where agents share context and reporting lines.</p><button disabled={writeBlocked} className="primary" onClick={onNewTeam}><Plus size={14} />New team</button></div>}
     </div>;
   }
-  if (!team) return <div className="pane"><div className="blank"><h3>No team selected</h3><p>Create a team, or have an agent draft a whole organisation for you.</p><div className="blank-actions"><button className="primary" onClick={onNewTeam}><Plus size={14} />New team</button><button className="ghost" onClick={onDraft}><Sparkles size={14} />Draft with an agent</button></div></div></div>;
+  if (!team) return <div className="pane"><div className="blank"><h3>No team selected</h3><p>Create a team, or have an agent draft a whole organisation for you.</p><div className="blank-actions"><button disabled={writeBlocked} className="primary" onClick={onNewTeam}><Plus size={14} />New team</button><button disabled={writeBlocked} className="ghost" onClick={onDraft}><Sparkles size={14} />Draft with an agent</button></div></div></div>;
 
   const members = agents.filter(a => a.teamId === team.id);
   /** The same rule the server uses when a brief arrives, so this picker shows what is really in force. */
@@ -2890,12 +2908,12 @@ function OrgManager({ tab, team, sel, agents, teams, busy, act, onOpen, onNewTea
   return <div className="pane org-pane">
     <div className="pane-head">
       <div className="org-title">
-        <input className="org-name" key={`n${team.id}${team.name}`} defaultValue={team.name} maxLength={60} aria-label="Team name" onBlur={e => { const name = e.target.value.trim(); if (name && name !== team.name) void act("updateTeam", { teamId: team.id, name }, "Team renamed"); else e.target.value = team.name; }} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} />
-        <textarea className="org-brief" key={`b${team.id}${team.brief}`} defaultValue={team.brief} rows={2} maxLength={400} placeholder="What is this team for?" aria-label="Team brief" onBlur={e => { const brief = e.target.value.trim(); if (brief !== team.brief) void act("updateTeam", { teamId: team.id, brief }, "Team brief saved"); }} />
+        <input disabled={writeBlocked} className="org-name" key={`n${team.id}${team.name}`} defaultValue={team.name} maxLength={60} aria-label="Team name" onBlur={e => { const name = e.target.value.trim(); if (name && name !== team.name) void act("updateTeam", { teamId: team.id, name }, "Team renamed"); else e.target.value = team.name; }} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} />
+        <textarea disabled={writeBlocked} className="org-brief" key={`b${team.id}${team.brief}`} defaultValue={team.brief} rows={2} maxLength={400} placeholder="What is this team for?" aria-label="Team brief" onBlur={e => { const brief = e.target.value.trim(); if (brief !== team.brief) void act("updateTeam", { teamId: team.id, brief }, "Team brief saved"); }} />
       </div>
       <div className="push" />
-      <button className="ghost" onClick={onDraft}><Sparkles size={15} />Draft with an agent</button>
-      <button className="ghost danger" onClick={() => onAskDelete(team.id, team.name)}><Trash2 size={15} />Delete team</button>
+      <button disabled={writeBlocked} className="ghost" onClick={onDraft}><Sparkles size={15} />Draft with an agent</button>
+      <button disabled={writeBlocked} className="ghost danger" onClick={() => onAskDelete(team.id, team.name)}><Trash2 size={15} />Delete team</button>
     </div>
     <div className="org-strip">
       <span><b className="mono">{members.length}</b> seat{members.length === 1 ? "" : "s"}</span>
@@ -2906,7 +2924,7 @@ function OrgManager({ tab, team, sel, agents, teams, busy, act, onOpen, onNewTea
 
     <div className="org-roles">
       <label className="org-reports"><span>Briefs go to</span>
-        <select className="org-select" aria-label="Organisation lead" value={lead?.id ?? ""} disabled={busy || !members.length}
+        <select className="org-select" aria-label="Organisation lead" value={lead?.id ?? ""} disabled={writeBlocked || (busy || !members.length)}
           onChange={e => { const pick = members.find(m => m.id === e.target.value); if (pick) void act("assignOrgLead", { teamId: team.id, agentId: pick.id }, `${pick.name} now leads ${team.name}`); }}>
           <option value="">{lead ? `${lead.name} · top of the chart` : "no seat to lead"}</option>
           {members.map(m => <option key={m.id} value={m.id}>{m.name} — {m.role}</option>)}
@@ -2926,23 +2944,23 @@ function OrgManager({ tab, team, sel, agents, teams, busy, act, onOpen, onNewTea
       <span className="row-main"><strong>{a.name}{a.status !== "ACTIVE" && <em className="org-paused"> paused</em>}</strong><span>{a.role}</span></span>
       <span className="row-actions">
         <label className="org-reports"><span>Reports to</span>
-          <select className="org-select" value={a.managerId && members.some(m => m.id === a.managerId) ? a.managerId : ""} disabled={busy} onChange={e => void act("assignAgent", { agentId: a.id, teamId: team.id, managerId: e.target.value || null }, "Reporting line saved")}>
+          <select className="org-select" value={a.managerId && members.some(m => m.id === a.managerId) ? a.managerId : ""} disabled={writeBlocked || busy} onChange={e => void act("assignAgent", { agentId: a.id, teamId: team.id, managerId: e.target.value || null }, "Reporting line saved")}>
             <option value="">No one (top of team)</option>
             {members.filter(m => m.id !== a.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
           </select>
         </label>
         <button className="ghost" onClick={() => onOpen(a.id)}>Open</button>
-        <button className="icon-btn" title={`Remove ${a.name} from this team`} aria-label={`Remove ${a.name} from this team`} disabled={busy} onClick={() => void act("assignAgent", { agentId: a.id, teamId: null, managerId: null }, `${a.name} moved to the bench`)}><X size={15} /></button>
+        <button className="icon-btn" title={`Remove ${a.name} from this team`} aria-label={`Remove ${a.name} from this team`} disabled={writeBlocked || busy} onClick={() => void act("assignAgent", { agentId: a.id, teamId: null, managerId: null }, `${a.name} moved to the bench`)}><X size={15} /></button>
       </span>
     </div>)}</div>}
 
     <h2 className="pane-h2">Add a seat</h2>
     <div className="org-add">
-      <select className="org-select" aria-label="Agent to add" value={addId} onChange={e => setAddId(e.target.value)} disabled={!others.length}>
+      <select className="org-select" aria-label="Agent to add" value={addId} onChange={e => setAddId(e.target.value)} disabled={writeBlocked || (!others.length)}>
         <option value="">{others.length ? "Choose an agent…" : "Every agent is already here"}</option>
         {others.map(a => <option key={a.id} value={a.id}>{a.name} — {a.role}{a.teamId ? ` (from ${teamName(a.teamId)})` : " (bench)"}</option>)}
       </select>
-      <button className="primary" disabled={busy || !addId} onClick={async () => { if (await act("assignAgent", { agentId: addId, teamId: team.id, managerId: null }, "Seat added")) setAddId(""); }}><Plus size={14} />Add to team</button>
+      <button className="primary" disabled={writeBlocked || (busy || !addId)} onClick={async () => { if (await act("assignAgent", { agentId: addId, teamId: team.id, managerId: null }, "Seat added")) setAddId(""); }}><Plus size={14} />Add to team</button>
     </div>
   </div>;
 }
