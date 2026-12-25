@@ -5,7 +5,7 @@ import { digestSections, renderDigest } from "./digest.ts";
 /** Spec 44 — the digest is model-free and sectioned; a quiet day states itself. */
 
 const facts = (over: Record<string, unknown> = {}) => ({
-  attention: [], paused: [], deadLettered: [],
+  attention: [], paused: [], deadLettered: [], pendingApprovals: 0,
   queue: { workerLive: false, pending: 0 },
   evalDrift: [], sinceLabel: null, ...over,
 }) as Parameters<typeof digestSections>[0];
@@ -27,6 +27,12 @@ test("a dead-lettered job quotes its recorded error, not a guess", () => {
 test("the quiet day is stated, not skipped: only the queue section, saying so", () => {
   const text = renderDigest("Hex", facts(), new Date("2026-11-23T08:00:00Z"));
   assert.match(text, /Everything the ladder watches is quiet/);
+});
+
+test("actionable approvals prevent a false quiet-day summary and disclose only the count", () => {
+  const text = renderDigest("Hex", facts({ pendingApprovals: 2 }), new Date("2026-11-23T08:00:00Z"));
+  assert.match(text, /2 approval\(s\) still actionable/);
+  assert.doesNotMatch(text, /Everything the ladder watches is quiet/);
 });
 
 test("no live worker is named as the reason work waits", () => {

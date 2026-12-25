@@ -8,6 +8,8 @@
 export type DigestFacts = {
   /** Open attention items, most severe first (as the caller ordered them). */
   attention: { title: string; severity: string; body: string }[];
+  /** Exact actionable count at build time; no approval titles/details are sent to digest channels. */
+  pendingApprovals: number;
   /** Watches the failure ladder paused, and goals switched off. */
   paused: { kind: "watch" | "goal" | "routine"; title: string; why: string }[];
   /** Jobs that dead-lettered since the last digest (FAILED terminal, not RETRYING). */
@@ -29,6 +31,7 @@ export function digestSections(facts: DigestFacts): DigestSection[] {
   const sections: DigestSection[] = [];
   if (urgent.length) sections.push({ heading: "Needs you now", lines: urgent.map(a => `${a.title} — ${a.body.slice(0, 160)}`), empty: "" });
   if (attention.length) sections.push({ heading: "Attention", lines: attention.slice(0, 5).map(a => `${a.title} — ${a.body.slice(0, 160)}`), empty: "" });
+  if (facts.pendingApprovals > 0) sections.push({ heading: "Approvals", lines: [`${facts.pendingApprovals} approval(s) still actionable when this digest was prepared.`], empty: "" });
   if (facts.paused.length) sections.push({ heading: "Paused by the ladder", lines: facts.paused.map(p => `${p.title} (${p.kind}) — ${p.why}`), empty: "" });
   if (facts.deadLettered.length) sections.push({ heading: "Dead-lettered jobs", lines: facts.deadLettered.slice(0, 5).map(j => `${j.kind} — ${j.lastError ?? "no error recorded"}`), empty: "" });
   if (facts.evalDrift.length) sections.push({

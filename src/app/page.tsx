@@ -17,6 +17,7 @@ import { ScheduleBuilder } from "./ScheduleBuilder";
 import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
+import { approvalRefreshDelay } from "@/lib/approval-state";
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -67,7 +68,7 @@ type ResearchFinding = { id: string; projectId: string; text: string; sourceIds:
 type EvalSuite = { id: string; agentId: string; name: string; taskIds: string[]; callCeiling: number; status: string; passed: number; failed: number; skipped: number; errored: number; modelCalls: number; passRate: number | null; cadence?: string | null; nextRunAt?: string | null; startedAt: string | null; finishedAt: string | null; createdAt: string };
 type Board = {
   workspace: { id: string; name: string; timezone: string; creatorAgentId: string | null; retentionEventsDays: number | null; retentionUsageDays: number | null };
-  overview: { activeAgents: number; enabledRoutines: number; completedRuns: number; pendingApprovals: number; messagesToday: number };
+  overview: { activeAgents: number; enabledRoutines: number; completedRuns: number; pendingApprovals: number; messagesToday: number; approvalCheckedAtMs?: number; nextApprovalExpiryMs?: number | null };
   agents: Agent[]; messages: Message[]; routines: Routine[]; runs: Run[]; steps: Step[]; approvals: Approval[];
   olderMessages: boolean;
   connections: { agentId: string; slug: string }[]; events: BoardEvent[];
@@ -392,6 +393,21 @@ export default function Workbench() {
   /** A scheduled run finishes after the page loaded, so keep looking while anything is RUNNING. */
   const executing = !!data && (data.runs.some(r => r.status === "RUNNING") || data.routines.some(r => r.lastStatus === "RUNNING"));
   useEffect(() => { if (!executing) return; const t = setInterval(() => { void load(); }, 5000); return () => clearInterval(t); }, [executing, load]);
+  // Refresh once at the nearest expiry even if the workspace is idle; use server time, not the browser clock.
+  const approvalCheckedAtMs = data?.overview.approvalCheckedAtMs;
+  const nextApprovalExpiryMs = data?.overview.nextApprovalExpiryMs;
+  useEffect(() => {
+    const delay = approvalRefreshDelay(approvalCheckedAtMs, nextApprovalExpiryMs);
+    if (delay === null) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      // load() intentionally does nothing during a stream. Do not lose the expiry refresh.
+      if (abortRef.current) timer = setTimeout(refresh, 1000);
+      else void load();
+    };
+    timer = setTimeout(refresh, delay);
+    return () => clearTimeout(timer);
+  }, [approvalCheckedAtMs, nextApprovalExpiryMs, load]);
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 5200); return () => clearTimeout(t); }, [toast]);
   /** Follow the reply only while the reader is at the bottom; scrolling up is a request to be left alone.
    * The container is pinned directly — scrollIntoView can climb to the document scroller and miss. */
@@ -448,7 +464,11 @@ export default function Workbench() {
       setData(j.board);
       if (say) setToast(say);
       return j;
-    } catch (e) { setToast(e instanceof Error ? e.message : "Something went wrong"); return null; }
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : "Something went wrong");
+      if (action === "decideApproval") void load();
+      return null;
+    }
     finally { setBusy(false); if (routineKey) runKeys.current.delete(routineKey); }
   }
 
@@ -708,7 +728,7 @@ export default function Workbench() {
       else if (r.status === "WAITING_FOR_TOOL") put(r.agentId, "waiting");
       else if (["FAILED", "CANCELLED", "TIMED_OUT"].includes(r.status)) put(r.agentId, "fault");
     }
-    for (const a of data.approvals) if (a.status === "PENDING" && !a.detail.includes("Sample approval")) put(a.agentId, "waiting");
+    for (const a of data.approvals) if (a.status === "PENDING" && !a.detail.startsWith("Sample approval")) put(a.agentId, "waiting");
     for (const rt of dueRoutines) put(rt.agentId, "waiting");
     return map;
   }, [data, dueRoutines]);
@@ -774,7 +794,7 @@ export default function Workbench() {
   const realRuns = data.runs.filter(r => !isSample(r));
   const upcoming = data.routines.filter(r => r.enabled && r.nextRunAt && new Date(r.nextRunAt).getTime() > nowMs).sort((x, y) => String(x.nextRunAt).localeCompare(String(y.nextRunAt))).slice(0, 5);
   const callsToday = data.limits.usage.reduce((n, u) => n + u.calls, 0);
-  const realPending = pendingApprovals.filter(a => !a.detail.includes("Sample approval"));
+  const realPending = pendingApprovals.filter(a => !a.detail.startsWith("Sample approval"));
   // The channel is reached from the bench, so the bench stays on screen while the channel is open.
   const section: Pane | "agents" = !pane || pane === "channel" ? "agents" : pane;
   const panelTitle = { overview: "Shortcuts", agents: "The bench", org: "Reporting lines", scheduler: "Routines", tools: "Surfaces", settings: "Workspace", research: "Projects" }[section];
@@ -842,9 +862,10 @@ export default function Workbench() {
       recordRows.push({ id: `e${e.id}`, label: e.type.replace(/\./g, " · ").replace(/_/g, " "), note: e.detail, tone: "idle", time: e.createdAt });
     }
     for (const a of data.approvals) {
-      const sample = a.detail.includes("Sample approval");
+      const sample = a.detail.startsWith("Sample approval");
       if (a.status === "PENDING" && !sample) continue; // already actionable under Needs attention
-      recordRows.push({ id: `a${a.id}`, label: a.title, note: sample ? "seeded sample request · nothing was asked by a model" : `${seatNote(a.agentId)}your decision was recorded`, tone: sample ? "idle" : toneOf(a.status), sample, state: sample ? undefined : a.status, time: a.createdAt });
+      const note = a.status === "EXPIRED" ? "expired without a decision" : ["APPROVED", "REJECTED"].includes(a.status) ? "your decision was recorded" : "no longer actionable";
+      recordRows.push({ id: `a${a.id}`, label: a.title, note: sample ? "seeded sample request · nothing was asked by a model" : `${seatNote(a.agentId)}${note}`, tone: sample ? "idle" : toneOf(a.status), sample, state: sample ? undefined : a.status, time: a.createdAt });
     }
     recordRows.sort((x, y) => y.time.localeCompare(x.time));
   }
@@ -1321,10 +1342,15 @@ export default function Workbench() {
                     <div className="consult-head"><ArrowLeft size={13} /><span><b>{String(m.metadata.handoffFrom)}</b> handed this turn to <b>{String(m.metadata?.authoredByName ?? agent.name)}</b></span><time className="mono">{clock(m.createdAt)}</time></div>
                     <p className="consult-q">{String(m.metadata?.reason ?? "")}</p>
                   </div> : null}
-                  {m.kind === "approval_request" ? <div className="propose">
-                    <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
-                    <span className="propose-actions"><button className="ghost" disabled={busy} onClick={() => act("decideApproval", { approvalId: String(m.metadata?.approvalId), decision: "REJECTED" }, "Rejected")}>Reject</button><button className="primary" disabled={busy} onClick={() => act("decideApproval", { approvalId: String(m.metadata?.approvalId), decision: "APPROVED" }, "Recorded. Nothing was sent.")}>Approve</button></span>
-                  </div> : null}
+                  {m.kind === "approval_request" ? (() => {
+                    const approval = data.approvals.find(a => a.id === String(m.metadata?.approvalId));
+                    const pending = approval?.status === "PENDING" && !approval.detail.startsWith("Sample approval");
+                    return <div className="propose">
+                      <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
+                      {pending && approval ? <span className="propose-actions"><button className="ghost" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected")}>Reject</button><button className="primary" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent.")}>Approve</button></span>
+                        : <span className="hint">{approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
+                    </div>;
+                  })() : null}
                   {m.kind === "routine_proposal" && <div className="propose">
                     <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span></div>
                     <button className="primary" disabled={busy} onClick={() => act("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>

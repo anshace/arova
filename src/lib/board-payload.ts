@@ -15,6 +15,8 @@ import { suitePassRate } from "@/lib/suite";
 import { dailyCallLimit, num, usageToday } from "@/lib/budget";
 import { maxDelegations } from "@/lib/board-core";
 import { costUsd, parsePricing } from "@/lib/cost";
+import { effectiveApprovalStatus } from "@/lib/approval-state";
+import { realActionableApprovalAt } from "@/lib/approval-query";
 
 /** What the browser may know about a provider: never the key, and never the raw base URL. */
 function publicProfiles(profiles: ProviderProfile[]) {
@@ -23,8 +25,14 @@ function publicProfiles(profiles: ProviderProfile[]) {
 
 /** The board payload: one read of everything the workbench renders. No request state lives here. */
 export async function board(workspaceId: string) {
-  const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+  const [record] = await db.select({ workspace: workspaces, approvalClockMs: sql<number>`(extract(epoch from statement_timestamp()) * 1000)::float8` })
+    .from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+  if (!record) throw new Error("Workspace not found.");
+  const workspace = record.workspace;
   const profiles = loadProfiles();
+  // All approval displays and aggregates use one database-clock snapshot. Expiry is a view state, not a write.
+  const approvalNow = new Date(record.approvalClockMs);
+  const pendingApprovalFilter = realActionableApprovalAt(workspaceId, approvalNow);
   // The message window is the newest rows; older history stays in Postgres and opens through the
   // loadEarlier action. The completed-runs total is counted in SQL over ALL rows, so windowing the
   // payload never changes a number the board claims.
@@ -35,7 +43,8 @@ export async function board(workspaceId: string) {
     db.select().from(routines).where(eq(routines.workspaceId, workspaceId)).orderBy(desc(routines.createdAt)),
     db.select().from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(RUN_WINDOW),
     db.select().from(runSteps).where(eq(runSteps.workspaceId, workspaceId)).orderBy(desc(runSteps.createdAt)).limit(STEP_WINDOW),
-    db.select().from(approvals).where(eq(approvals.workspaceId, workspaceId)).orderBy(desc(approvals.createdAt)).limit(APPROVAL_WINDOW),
+    db.select().from(approvals).where(eq(approvals.workspaceId, workspaceId))
+      .orderBy(desc(sql`case when ${pendingApprovalFilter} then 1 else 0 end`), desc(approvals.createdAt), desc(approvals.id)).limit(APPROVAL_WINDOW),
     db.select().from(connections).where(eq(connections.workspaceId, workspaceId)),
     db.select().from(sandboxes).where(eq(sandboxes.workspaceId, workspaceId)),
     db.select().from(events).where(eq(events.workspaceId, workspaceId)).orderBy(desc(events.createdAt)).limit(30),
@@ -68,13 +77,14 @@ export async function board(workspaceId: string) {
       lastStatus: sql<string | null>`(array_agg(${runs.status} order by ${runs.startedAt} desc))[1]`,
     }).from(runs).where(eq(runs.workspaceId, workspaceId)).groupBy(runs.agentId),
     db.select({ agentId: approvals.agentId, count: sql<number>`count(*)::int` }).from(approvals)
-      .where(and(eq(approvals.workspaceId, workspaceId), eq(approvals.status, "PENDING"))).groupBy(approvals.agentId),
+      .where(pendingApprovalFilter).groupBy(approvals.agentId),
     db.select({ agentId: routines.agentId, count: sql<number>`count(*)::int` }).from(routines)
       .where(and(eq(routines.workspaceId, workspaceId), eq(routines.enabled, true))).groupBy(routines.agentId),
     db.select({
       n: sql<number>`(select count(*)::int from runs where workspace_id = ${workspaceId} and status = 'COMPLETED' and summary not like 'Sample run:%')`,
       today: sql<number>`(select count(*)::int from messages where workspace_id = ${workspaceId} and role = 'user' and created_at >= date_trunc('day', now() at time zone 'utc'))`,
-      pending: sql<number>`(select count(*)::int from approvals where workspace_id = ${workspaceId} and status = 'PENDING' and detail not like 'Sample approval%')`,
+      pending: sql<number>`(select count(*)::int from ${approvals} where ${pendingApprovalFilter})`,
+      nextApprovalExpiryMs: sql<number | null>`(select (extract(epoch from min(${approvals.expiresAt})) * 1000)::float8 from ${approvals} where ${pendingApprovalFilter})`,
     }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1),
     db.select().from(goals).where(eq(goals.workspaceId, workspaceId)).orderBy(desc(goals.createdAt)),
     db.select().from(watches).where(eq(watches.workspaceId, workspaceId)).orderBy(desc(watches.createdAt)),
@@ -116,9 +126,11 @@ export async function board(workspaceId: string) {
       enabledRoutines: routineList.filter(r => r.enabled).length,
       completedRuns: completedRunsCount,
       pendingApprovals: pendingApprovalsCount,
+      approvalCheckedAtMs: approvalNow.getTime(),
+      nextApprovalExpiryMs: totalsRows[0]?.nextApprovalExpiryMs ?? null,
       messagesToday: messagesTodayCount,
     },
-    agents: agentList.map(a => ({ ...a, capabilities: normaliseCapabilities(a.capabilities) })), messages: messageList, routines: routineList, runs: runList, steps: stepList, approvals: approvalList, connections: connectionList, sandboxes: sandboxList, events: eventList, memories: memoryList,
+    agents: agentList.map(a => ({ ...a, capabilities: normaliseCapabilities(a.capabilities) })), messages: messageList, routines: routineList, runs: runList, steps: stepList, approvals: approvalList.map(a => ({ ...a, status: effectiveApprovalStatus(a, approvalNow) })), connections: connectionList, sandboxes: sandboxList, events: eventList, memories: memoryList,
     // `token` is a digest (spec 40): the payload exposes the preview a human can recognise and
     // never the value a webhook replays.
     triggers: triggerList.map(t => ({ ...t, tokenPreview: t.tokenPreview || null, token: undefined })),

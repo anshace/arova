@@ -16,7 +16,7 @@ loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { agents, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
+import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { EVAL_GATE_DEFAULT_PASS } from "@/lib/eval-gate-config";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
@@ -32,6 +32,7 @@ import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
 import { executeRoutine } from "@/lib/routine-runner";
 import { renderDigest } from "@/lib/digest";
+import { realActionableApprovalAt } from "@/lib/approval-query";
 import { sendPush } from "@/lib/push";
 import { deliverToChannel } from "@/lib/channels";
 import { recordDelivery, vaultAuthorization as vaultAuthForDelivery } from "@/lib/board-core";
@@ -330,7 +331,10 @@ async function execute(job: JobRow) {
         if (e.passRate >= gate && !dropped) return [];
         return [{ suite: suiteNames.get(suiteId) ?? suiteId.slice(0, 8), passRate: e.passRate, previous: e.previous }];
       });
+      const [approvalCount] = await db.select({ count: sql<number>`count(*)::int` }).from(approvals)
+        .where(realActionableApprovalAt(job.workspaceId));
       const facts = {
+        pendingApprovals: Number(approvalCount?.count ?? 0),
         attention: openAttention.map(a => ({ title: a.title, severity: a.severity, body: a.body })),
         paused: [
           ...pausedWatches.map(w => ({ kind: "watch" as const, title: w.title, why: w.lastError ? `paused after ${w.failStreak} failures: ${w.lastError.slice(0, 80)}` : `paused after ${w.failStreak} failures` })),

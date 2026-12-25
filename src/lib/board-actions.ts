@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
-import { agentInboxes, agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
+import { agentInboxes, agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { deliverToChannel, isChannelKind, newChannelToken, redactTarget, validateChannelTarget, type ChannelEvent } from "@/lib/channels";
 import { completionText, ensureServedModel, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson } from "@/lib/model-gateway";
@@ -34,8 +34,9 @@ import { buildReply, streamReply } from "@/lib/chat-runner";
 import { randomBytes } from "node:crypto";
 import { streamBrief } from "@/lib/brief-runner";
 import { streamReply as streamSeatReply } from "@/lib/chat-runner";
-import { approvalExpiry, assertFetchableUrl, argumentsHash, decideToolCall, hashToken, parseAllowlist, tokenPreview, tokenVerdict } from "@/lib/policy";
+import { assertFetchableUrl, argumentsHash, decideToolCall, hashToken, parseAllowlist, tokenPreview } from "@/lib/policy";
 import { decryptSecret, encryptSecret, hasCredentialKey } from "@/lib/credentials";
+import { realActionableApprovalAt } from "@/lib/approval-query";
 import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments } from "@/lib/mcp";
 import { nextVersion, skillExport, skillImport, slugify } from "@/lib/saved-skills";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
@@ -676,15 +677,20 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
   } else if (action === "decideApproval") {
     const approvalId = uuid.parse(body.approvalId);
     const decision = z.enum(["APPROVED", "REJECTED"]).parse(body.decision);
-    void decision;
-    const [approval] = await db.select().from(approvals).where(and(eq(approvals.id, approvalId), eq(approvals.workspaceId, workspaceId))).limit(1);
-    if (!approval || approval.status !== "PENDING") throw new Error("Approval is no longer pending");
-    // Spec 40 — the verdict decides, not the row's age in someone's memory: consumed is final,
-    // expired means the ask went stale and the seat must raise it again.
-    const verdict = tokenVerdict(approval, { hash: approval.argumentsHash, target: approval.target, now: new Date() });
-    if (!verdict.ok) throw new Error(verdict.reason === "expired" ? "This approval expired — stale requests do not decide. Ask the seat to raise it again." : "This approval was already decided.");
-    await db.update(approvals).set({ status: decision, consumedAt: new Date() }).where(and(eq(approvals.id, approval.id), eq(approvals.status, "PENDING")));
-    await audit(workspaceId, approval.agentId, `approval.${decision.toLowerCase()}`, approval.title);
+    // Lock the exact workspace row first. The next statement's clock is measured after the lock,
+    // so a request queued behind another decision cannot spend a token after its expiry.
+    await db.transaction(async tx => {
+      const [approval] = await tx.select().from(approvals)
+        .where(and(eq(approvals.id, approvalId), eq(approvals.workspaceId, workspaceId))).limit(1).for("update");
+      if (!approval || approval.status !== "PENDING" || approval.consumedAt) throw new Error("Approval is no longer pending");
+      if (approval.detail.startsWith("Sample approval")) throw new Error("Sample approvals cannot be decided.");
+      const [decided] = await tx.update(approvals).set({ status: decision, consumedAt: sql`statement_timestamp()` })
+        .where(and(eq(approvals.id, approval.id), realActionableApprovalAt(workspaceId)))
+        .returning({ id: approvals.id });
+      if (!decided) throw new Error("This approval expired — stale requests do not decide. Ask the seat to raise it again.");
+      // Decision and its evidence commit together. No action is executed by approving this record.
+      await tx.insert(events).values({ workspaceId, agentId: approval.agentId, type: `approval.${decision.toLowerCase()}`, detail: approval.title });
+    });
   } else if (action === "deleteProposalMessage") {
     // Spec 48 — dismissing a proposal removes only that proposal row; org memory is untouched.
     const messageId = uuid.parse(body.messageId);
