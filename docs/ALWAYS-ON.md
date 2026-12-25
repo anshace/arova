@@ -72,6 +72,13 @@ error. The in-process clock keeps checking on its configured interval and resume
 schema is ready again. This is an intake check, not a migration or a substitute for stopping all writers
 before changing schema.
 
+**Workspace pause.** Pausing automatic work stops new scheduled intake (including board-load fallback)
+and new queue-worker claims. A paused workspace keeps its existing due times and queued records;
+resuming lets the next clock and worker poll admit them under the normal single catch-up and
+occurrence-deduplication rules. Already-claimed or executing work may finish: pause is not cancellation,
+does not permanently disable routines, and does not prohibit explicit manual actions. Historical
+run reconciliation remains independent of the automatic intake boundary.
+
 The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
 in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
 SIGTERM. The consumer refreshes its heartbeat independently of job duration; during graceful
