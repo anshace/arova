@@ -85,6 +85,7 @@ test("discovery-only sessions close without executing; expiry and uncertain call
     await assert.rejects(client.call("lookup",{},seat),/HTTP 404/);
     await assert.rejects(client.call("lookup",{},seat),/scope/);await client.close();
     assert.equal(f.wires.filter(w=>w.method==="initialize").length,1);assert.equal(f.wires.filter(w=>w.method==="tools/call").length,1);
+    assert.equal(f.wires.filter(w=>w.method==="DELETE").length,0,"do not reuse a terminated session handle for cleanup");
   });
 });
 test("negotiation, response identity, ambiguous discovery and initialization acknowledgement fail closed",async()=>{
@@ -96,5 +97,21 @@ test("negotiation, response identity, ambiguous discovery and initialization ack
     const seat=scope("w","a");const client=await openMcpInvocation(base,undefined,seat);
     await assert.rejects(client.call("lookup",{},seat),/discovered/);await client.close();
     assert.equal(f.wires.some(w=>w.method==="tools/call"),false);
+  });
+});
+
+test("elapsed admission window refuses new dispatch without a refresh or replay",async()=>{
+  await simulate("ok",async f=>{
+    const original=Date.now,time=original();let now=time;
+    Date.now=()=>now;
+    try {
+      const seat=scope("w","a");
+      const client=await openMcpInvocation(base,undefined,seat);
+      now+=30_001;
+      await assert.rejects(client.call("lookup",{},seat),/expired/);
+      await client.close();
+      assert.equal(f.wires.some(w=>w.method==="tools/call"),false);
+      assert.equal(f.wires.filter(w=>w.method==="initialize").length,1);
+    } finally {Date.now=original;}
   });
 });

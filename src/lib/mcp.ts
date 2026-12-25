@@ -156,6 +156,8 @@ export function parseMcpSseResponse(text: string, expectedId: number): McpRespon
   return frame();
 }
 
+class McpSessionEndedError extends Error {}
+
 /** Shared bounded JSON/SSE request transport. Redirects are never followed. */
 async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: number; method: string; params: unknown }, authorization: string | undefined, timeoutMs: number, sessionOptions?: { headers?: Record<string,string>; onHeaders?: (headers:Headers) => void }): Promise<McpResponse> {
   const res = await fetch(endpoint.url, {
@@ -174,6 +176,7 @@ async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: 
   });
   if (!res.ok) {
     void res.body?.cancel().catch(() => {});
+    if (sessionOptions?.headers && [404,410].includes(res.status)) throw new McpSessionEndedError(`MCP server answered HTTP ${res.status}; the session ended`);
     if ([301, 302, 303, 307, 308].includes(res.status)) throw new Error("MCP endpoint redirected; configure its final URL");
     throw new Error(`MCP server answered HTTP ${res.status}`);
   }
@@ -262,6 +265,7 @@ export async function openMcpInvocation(endpoint: McpEndpoint, authorization: st
     try { const r = await fetch(local.url,{method:"DELETE",headers:cleanup,redirect:"manual",signal:AbortSignal.timeout(1500)});
       void r.body?.cancel().catch(() => {}); } catch { /* no cleanup replay */ }
   };
+  const dropEnded = (error:unknown) => { if (error instanceof McpSessionEndedError) { session=undefined; closed=true; } };
   const assertLive = () => { if (closed || (local.ephemeralSession && Date.now() >= deadline)) throw new Error("MCP operation expired"); };
   try {
     let tools: McpTool[];
@@ -307,10 +311,12 @@ export async function openMcpInvocation(endpoint: McpEndpoint, authorization: st
         session=undefined; closed=true; throw new Error("MCP configuration or authorization changed");
       }
       assertLive();
-      const result = await mcpRequest(local,buildToolsCallRequest(name,args),authorization,20_000,{headers:headers()});
+      let result: McpResponse;
+      try { result = await mcpRequest(local,buildToolsCallRequest(name,args),authorization,20_000,{headers:headers()}); }
+      catch (error) { dropEnded(error); throw error; }
       const text=parseToolResult(result);
       if (text===null) throw new Error("MCP session tool failed or returned an invalid result");
       return session ? text.replaceAll(session,"[redacted]") : text;
     }};
-  } catch (error) { await close(); throw error; }
+  } catch (error) { dropEnded(error); await close(); throw error; }
 }
