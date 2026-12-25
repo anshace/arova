@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { channelEventText, deliverToChannel, isChannelKind, newChannelToken, redactTarget, webhookPayload } from "./channels.ts";
+import { sealWebhookTarget } from "./channel-target.ts";
 
 const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 
@@ -107,4 +108,36 @@ test("a thrown fetch is retried, then reported as a failure rather than an excep
   assert.equal(result.ok, false);
   assert.equal(result.status, "FAILED");
   assert.match(result.detail, /did not answer/);
+});
+
+test("encrypted webhook targets open only for outbound delivery and still redact for UI/export/audit", async () => {
+  const key = "a".repeat(64);
+  const url = "https://hooks.example.invalid/fixture-path?token=fixture";
+  const stored = sealWebhookTarget(url, key, true);
+  assert.equal(redactTarget(stored), "hooks.example.invalid/…");
+  for (const kind of ["webhook", "slack", "teams"] as const) {
+    const captured: string[] = [];
+    const result = await deliverToChannel(
+      { name: "hook", kind, target: stored },
+      { kind: "test", title: "t", status: "TEST", summary: "s" },
+      { credentialKey: key, lookup: publicLookup, fetchImpl: async target => { captured.push(String(target)); return new Response("ok"); } },
+    );
+    assert.equal(result.status, "DELIVERED");
+    assert.deepEqual(captured, [url]);
+    assert.ok(!result.detail.includes("fixture-path") && !result.detail.includes(stored));
+  }
+});
+
+test("encrypted destinations with a bad key or envelope refuse before DNS or outbound fetch", async () => {
+  const stored = sealWebhookTarget("https://hooks.example.invalid/fixture-path", "a".repeat(64), true);
+  for (const [target, key] of [[stored, ""], [stored, "b".repeat(64)], ["arova-webhook-v1:bad", "a".repeat(64)]]) {
+    const result = await deliverToChannel(
+      { name: "hook", kind: "webhook", target },
+      { kind: "test", title: "t", status: "TEST", summary: "s" },
+      { credentialKey: key, lookup: async () => { throw new Error("unexpected DNS"); }, fetchImpl: async () => { throw new Error("unexpected outbound fetch"); } },
+    );
+    assert.equal(result.status, "REFUSED");
+    assert.match(result.detail, /CREDENTIAL_ENCRYPTION_KEY/);
+    assert.ok(!result.detail.includes("fixture-path") && !result.detail.includes(stored));
+  }
 });

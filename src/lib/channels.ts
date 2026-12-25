@@ -9,6 +9,7 @@
 import { randomBytes } from "node:crypto";
 import { validateFetchTarget, type FetchPolicy } from "./web-fetch.ts";
 import { sendMail, type SmtpConfig } from "./smtp.ts";
+import { openWebhookTarget, redactStoredChannelTarget } from "./channel-target.ts";
 
 export type ChannelKind = "webhook" | "slack" | "teams" | "telegram" | "email";
 export const CHANNEL_KINDS: ChannelKind[] = ["webhook", "slack"];
@@ -35,12 +36,7 @@ export function isChannelKind(value: string): value is ChannelKind {
 
 /** What the browser may know about a target: its host, never its path or query. */
 export function redactTarget(raw: string): string {
-  try {
-    const url = new URL(raw);
-    return `${url.hostname}${url.pathname && url.pathname !== "/" ? "/…" : ""}`;
-  } catch {
-    return "invalid target";
-  }
+  return redactStoredChannelTarget(raw);
 }
 
 /** One sentence a human can read in Slack without opening Arova. */
@@ -65,7 +61,7 @@ export function webhookPayload(kind: ChannelKind, event: ChannelEvent): Record<s
     : { text, event: event.kind, title: event.title, status: event.status, runId: event.runId ?? null, approvalId: event.approvalId ?? null };
 }
 
-export type DeliveryDeps = FetchPolicy & { fetchImpl?: typeof fetch; timeoutMs?: number; attempts?: number; retryDelayMs?: number; smtpConfig?: SmtpConfig };
+export type DeliveryDeps = FetchPolicy & { fetchImpl?: typeof fetch; timeoutMs?: number; attempts?: number; retryDelayMs?: number; smtpConfig?: SmtpConfig; credentialKey?: string };
 export type DeliveryResult = { ok: boolean; status: "DELIVERED" | "FAILED" | "REFUSED"; detail: string };
 
 /** Check a target without sending: same policy as delivery, so the form can refuse before saving. */
@@ -106,7 +102,9 @@ export async function deliverToChannel(
       return { ok: false, status: "FAILED", detail: `Telegram did not answer (${error instanceof Error ? error.name : "network error"}).` };
     }
   }
-  const target = await validateChannelTarget(channel.target, deps);
+  const opened = openWebhookTarget(channel.target, deps.credentialKey ?? process.env.CREDENTIAL_ENCRYPTION_KEY);
+  if (!opened.ok) return { ok: false, status: "REFUSED", detail: opened.error };
+  const target = await validateChannelTarget(opened.target, deps);
   if ("error" in target) return { ok: false, status: "REFUSED", detail: target.error };
   const doFetch = deps.fetchImpl ?? fetch;
   const attempts = Math.max(1, Math.min(3, deps.attempts ?? 2));

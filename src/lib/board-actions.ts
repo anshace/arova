@@ -7,6 +7,7 @@ import { db } from "@/db";
 import { agentInboxes, agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, memories, messages, researchFindings, researchProjects, researchSources, routines, runSteps, runs, sandboxes, skillVersions, skills, suiteRuns, teams, toolCalls, triggers, watches, workspaces } from "@/db/schema";
 import { sandboxProvider } from "@/lib/sandbox";
 import { deliverToChannel, isChannelKind, newChannelToken, redactTarget, validateChannelTarget, type ChannelEvent } from "@/lib/channels";
+import { sealWebhookTarget } from "@/lib/channel-target";
 import { completionText, ensureServedModel, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson } from "@/lib/model-gateway";
 import { DEFAULT_CAPABILITIES, TOOL_REGISTRY, normaliseCapabilities, planBlocks, resolveTools } from "@/lib/tools";
 import { decollide, extractJsonObject, normaliseRoster } from "@/lib/orchestration";
@@ -313,7 +314,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       // The same SSRF policy as web_fetch: https, 443, public address, no credentials in the URL.
       const target = await validateChannelTarget(input.target);
       if ("error" in target) throw new Error(target.error);
-      const [row] = await db.insert(channels).values({ workspaceId, teamId: input.teamId ?? null, name: input.name, kind: input.kind, target: input.target, token: newChannelToken() }).returning();
+      const storedTarget = sealWebhookTarget(input.target, process.env.CREDENTIAL_ENCRYPTION_KEY, process.env.REQUIRE_SIGNIN === "1");
+      const [row] = await db.insert(channels).values({ workspaceId, teamId: input.teamId ?? null, name: input.name, kind: input.kind, target: storedTarget, token: newChannelToken() }).returning();
       await audit(workspaceId, null, "channel.created", `${row.name} → ${redactTarget(row.target)}`);
       result = { channelId: row.id, token: row.token };
     }
