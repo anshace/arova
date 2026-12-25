@@ -47,6 +47,29 @@ function buildUrl(profile: SearchProfile, query: string): { url: URL } | { error
   return { url };
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** A malformed provider entry is not evidence and must not discard its valid neighbours. */
+function decodeSearchResult(entry: unknown): SearchResult | null {
+  const row = asRecord(entry);
+  if (!row) return null;
+  const url = typeof row.url === "string" ? row.url.trim() : "";
+  if (!/^https?:\/\//i.test(url)) return null;
+  for (let i = 0; i < url.length; i++) {
+    const code = url.charCodeAt(i);
+    if (code < 32 || (code >= 127 && code <= 159) || code === 0x2028 || code === 0x2029) return null;
+  }
+  try {
+    const parsed = new URL(url);
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !parsed.hostname || parsed.username || parsed.password) return null;
+  } catch { return null; }
+  const title = typeof row.title === "string" ? row.title.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+  const snippet = typeof row.snippet === "string" ? row.snippet : typeof row.content === "string" ? row.content : typeof row.description === "string" ? row.description : "";
+  return { title: title || url, url, snippet: snippet.replace(/\s+/g, " ").trim().slice(0, 500) };
+}
+
 export async function searchWeb(query: string, profile: SearchProfile, deps: SearchDeps = {}): Promise<{ ok: true; results: SearchResult[] } | { ok: false; error: string }> {
   if (!profile.configured) return { ok: false, error: "No search provider is configured. Set SEARCH_PROVIDER and SEARCH_BASE_URL (Brave also needs SEARCH_API_KEY)." };
   const q = query.trim();
@@ -61,16 +84,17 @@ export async function searchWeb(query: string, profile: SearchProfile, deps: Sea
   try {
     const response = await (deps.fetchImpl ?? fetch)(built.url.toString(), { headers, signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000) });
     if (!response.ok) return { ok: false, error: `The search provider answered ${response.status}.` };
-    const body = await response.json() as { results?: unknown; web?: { results?: unknown } };
-    const raw = profile.provider === "brave" ? body.web?.results : body.results;
-    const results = (Array.isArray(raw) ? raw : []).map(entry => {
-      const row = entry as { title?: unknown; url?: unknown; snippet?: unknown; content?: unknown; description?: unknown };
-      const title = typeof row.title === "string" ? row.title.trim().slice(0, 200) : "";
-      const url = typeof row.url === "string" ? row.url.trim() : "";
-      const snippet = typeof row.snippet === "string" ? row.snippet : typeof row.content === "string" ? row.content : typeof row.description === "string" ? row.description : "";
-      if (!/^https?:\/\//i.test(url)) return null;
-      return { title: title || url, url, snippet: snippet.replace(/\s+/g, " ").trim().slice(0, 500) };
-    }).filter((result): result is SearchResult => Boolean(result)).slice(0, 5);
+    let body: unknown;
+    try { body = await response.json(); } catch { return { ok: false, error: "The search provider returned unreadable JSON." }; }
+    const envelope = asRecord(body);
+    const raw = profile.provider === "brave" ? asRecord(envelope?.web)?.results : envelope?.results;
+    const results: SearchResult[] = [];
+    for (const entry of Array.isArray(raw) ? raw : []) {
+      const result = decodeSearchResult(entry);
+      if (!result) continue;
+      results.push(result);
+      if (results.length >= 5) break;
+    }
     if (!results.length) return { ok: false, error: "The search provider returned no usable results." };
     return { ok: true, results };
   } catch (error) {
