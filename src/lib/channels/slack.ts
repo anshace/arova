@@ -8,12 +8,12 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 const FRESH_WINDOW_MS = 5 * 60_000;
 
-export function verifySlackSignature(signingSecret: string, headers: { timestamp: string | null; signature: string | null }, body: string, nowMs: number): boolean {
+export function verifySlackSignature(signingSecret: string, headers: { timestamp: string | null; signature: string | null }, body: string | Uint8Array, nowMs: number): boolean {
   if (!signingSecret || !headers.timestamp || !headers.signature) return false;
   const ts = Number(headers.timestamp);
   if (!Number.isFinite(ts)) return false;
   if (Math.abs(nowMs - ts * 1000) > FRESH_WINDOW_MS) return false;
-  const expected = `v0=${createHmac("sha256", signingSecret).update(`v0:${headers.timestamp}:${body}`).digest("hex")}`;
+  const expected = `v0=${createHmac("sha256", signingSecret).update(`v0:${headers.timestamp}:`).update(body).digest("hex")}`;
   const a = Buffer.from(expected);
   const b = Buffer.from(headers.signature);
   return a.length === b.length && timingSafeEqual(a, b);

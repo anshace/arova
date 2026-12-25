@@ -6,6 +6,7 @@ import { credentials } from "@/db/schema";
 import { channels, messages, teams } from "@/db/schema";
 import { decryptSecret } from "@/lib/credentials";
 import { enqueueJob } from "@/lib/work-queue";
+import { parseSignedJsonObject, readSignedBody } from "@/lib/channels/signed-body";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +18,7 @@ export const dynamic = "force-dynamic";
  * authorization + authentication, by default). The email becomes the same durable trigger_brief
  * job the other doors use, idempotent on the provider's Message-ID.
  */
-function verify(secret: string, raw: string, header: string | null): boolean {
+function verify(secret: string, raw: Uint8Array, header: string | null): boolean {
   if (!secret || !header) return false;
   const expected = createHmac("sha256", secret).update(raw).digest("hex");
   const a = Buffer.from("sha256=" + expected);
@@ -26,13 +27,17 @@ function verify(secret: string, raw: string, header: string | null): boolean {
 }
 
 export async function POST(request: NextRequest) {
-  const raw = await request.text();
-  const payload = JSON.parse(raw || "{}") as { channelId?: string; from?: string; subject?: string; text?: string; messageId?: string };
-  const [channel] = payload.channelId
-    ? await db.select().from(channels).where(and(eq(channels.id, String(payload.channelId)), eq(channels.kind, "email"), eq(channels.enabled, true))).limit(1)
-    : [];
+  const body = await readSignedBody(request);
+  if (!body.ok) return NextResponse.json({ error: body.status === 413 ? "The signed webhook body exceeds 1 MiB." : "The body is not valid JSON." }, { status: body.status });
+  const payload = parseSignedJsonObject(body.bytes);
+  // The normalized adapter identifies a channel by UUID; optional text fields may be absent/null.
+  if (!payload || typeof payload.channelId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.channelId)
+    || ["from", "subject", "text", "messageId"].some(key => payload[key] != null && typeof payload[key] !== "string")) {
+    return NextResponse.json({ error: "The body is not valid JSON." }, { status: 400 });
+  }
+  const [channel] = await db.select().from(channels).where(and(eq(channels.id, payload.channelId), eq(channels.kind, "email"), eq(channels.enabled, true))).limit(1);
   if (!channel) return NextResponse.json({ ok: true, ignored: "No enabled email channel carries that id." }, { status: 404 });
-  const signed = verify(channel.token, raw, request.headers.get("x-arova-signature"));
+  const signed = verify(channel.token, body.bytes, request.headers.get("x-arova-signature"));
   if (!signed) return NextResponse.json({ error: "The signature did not verify." }, { status: 401 });
 
   const from = String(payload.from ?? "");
