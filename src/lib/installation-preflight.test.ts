@@ -63,3 +63,42 @@ test("the pure report does not call fetch or attempt runtime verification", () =
     assert.equal(report.runtimeVerified, false);
   } finally { globalThis.fetch = original; }
 });
+
+test("enrollment checks are disabled when required sign-in is off", () => {
+  const s = states({ AUTH_BOOTSTRAP_OWNER_EMAIL: "bad", AUTH_ALLOWED_SIGNIN_EMAILS: "*" });
+  assert.equal(s["owner-bootstrap"], "disabled");
+  assert.equal(s["operator-enroll"], "disabled");
+});
+
+test("owner bootstrap absence or malformed configuration remains a contextual warning", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", REQUIRE_SIGNIN: "1", AUTH_PROVIDERS: "google", GOOGLE_CLIENT_ID: "fixture", GOOGLE_CLIENT_SECRET: "fixture" };
+  for (const [value, state] of [[undefined, "not-configured"], ["not_an_address", "incomplete"], ["owner@fixture.invalid", "configured-unverified"]] as const) {
+    const report = installationPreflight({ ...env, AUTH_BOOTSTRAP_OWNER_EMAIL: value });
+    const owner = report.checks.find(c => c.id === "owner-bootstrap");
+    assert.equal(owner?.state, state);
+    assert.equal(owner?.blocker, false);
+    assert.equal(report.blockers, 0, "Doctor cannot know whether an owner already exists");
+    assert.match(owner?.nextCheck ?? "", /fresh or ownerless/i);
+  }
+});
+
+test("operator allowlist diagnostics reveal only counts and distinguish deliberately closed enrollment", () => {
+  const env = { REQUIRE_SIGNIN: "1", AUTH_BOOTSTRAP_OWNER_EMAIL: "owner@PRIVATE.invalid" };
+  const inspect = (value: string) => installationPreflight({ ...env, AUTH_ALLOWED_SIGNIN_EMAILS: value });
+  const closed = inspect("");
+  const row = (report: ReturnType<typeof inspect>) => report.checks.find(c => c.id === "operator-enroll");
+  assert.equal(row(closed)?.state, "not-configured");
+  assert.match(row(closed)?.nextCheck ?? "", /intentionally closed/i);
+  const allowed = inspect("alpha@PRIVATE.invalid, ALPHA@private.invalid, beta@private.invalid");
+  assert.equal(row(allowed)?.state, "configured-unverified");
+  assert.match(row(allowed)?.nextCheck ?? "", /2 valid unique addresses; 0 invalid entries/);
+  const invalid = inspect("alpha@PRIVATE.invalid, *@private.invalid, bad_PRIVATE_TOKEN");
+  assert.equal(row(invalid)?.state, "incomplete");
+  assert.match(row(invalid)?.nextCheck ?? "", /1 valid unique addresses; 2 invalid entries/);
+  assert.match(row(invalid)?.nextCheck ?? "", /prevent new-operator admission/);
+  assert.equal(row(invalid)?.blocker, false);
+  for (const report of [closed, allowed, invalid]) {
+    assert.equal(report.runtimeVerified, false);
+    assert.doesNotMatch(JSON.stringify(report), /private\.invalid|PRIVATE_TOKEN/i);
+  }
+});
