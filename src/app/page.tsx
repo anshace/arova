@@ -30,6 +30,7 @@ import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/works
 import { decideWorkspaceAccess } from "@/lib/workspace-access-policy";
 import { credentialRevealScope, secretRevealContext, newSecretReveal, newRevealTicket, readSecretReveal, beginSecretReveal, completeSecretReveal, hideSecretReveal } from "@/lib/secret-reveal";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
+import { ApprovalFocusBoundary } from "./ApprovalFocusBoundary";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, removeComposerAttachment, branchBlocksAttachments, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
@@ -1212,7 +1213,7 @@ export default function Workbench() {
     recordRows.sort((x, y) => y.time.localeCompare(x.time));
   }
 
-  return <div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${drawerVisible ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
+  return <ApprovalFocusBoundary scope={JSON.stringify([data.workspace.id, data.identity.signedIn?.role, pane, agentId, channelId, activity])} approvals={data.approvals}><div className={`workbench ${activity ? "show-activity" : ""} ${panelOpen ? "" : "panel-closed"} ${drawerVisible ? "mpanel" : ""}`} data-section={section} style={{ ["--sec" as string]: sectionColor(section) }}>
     <nav className="iconrail" aria-label="Sections">
       <button className="rail-logo" title={`Arova · ${data.workspace.name}`} onClick={() => { setPane("overview"); setPanelOpen(true); setRail(false); }}><Sparkles size={18} strokeWidth={2.2} /></button>
       <div className="rail-items">
@@ -1751,8 +1752,8 @@ export default function Workbench() {
                     const pending = approval?.status === "PENDING" && !approval.detail.startsWith("Sample approval");
                     return <div className="propose">
                       <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
-                      {pending && approval ? <span className="propose-actions"><button className="ghost" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected")}>Reject</button><button className="primary" disabled={busy} onClick={() => act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent.")}>Approve</button></span>
-                        : <span className="hint">{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
+                      {pending && approval ? <span className="propose-actions"><button className="ghost" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button className="primary" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
+                        : <span className="hint" id={`approval-message-${m.id}`} tabIndex={-1}>{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
                     </div>;
                   })() : null}
                   {m.kind === "routine_proposal" && <div className="propose">
@@ -2384,7 +2385,7 @@ export default function Workbench() {
           {realPending.map(a => <div className="bd-row" key={a.id}>
             <span className={`st ${toneOf(a.status)}`}><i /></span>
             <span className="bd-main"><b>{a.title}</b><em>{a.detail}</em>
-              <span className="bd-actions"><button className="ghost" disabled={busy} onClick={() => act("decideApproval", { approvalId: a.id, decision: "REJECTED" }, "Rejected")}>Reject</button><button className="primary" disabled={busy} onClick={() => act("decideApproval", { approvalId: a.id, decision: "APPROVED" }, "Recorded. Nothing was sent.")}>Approve</button></span>
+              <span className="bd-actions"><button className="ghost" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button className="primary" aria-disabled={busy} data-approval-id={a.id} data-approval-destination={`approval-record-a${a.id}`} data-approval-fallback="approval-record-heading" onClick={() => { if (!busy) void act("decideApproval", { approvalId: a.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
             </span>
             <time className="mono">{stamp(a.createdAt)}</time>
           </div>)}
@@ -2411,13 +2412,13 @@ export default function Workbench() {
         </div>
 
         <div className="board-sec">
-          <div className="group-label"><Activity size={11} /><span>Record</span><span className="group-count">{recordRows.length}</span></div>
+          <div className="group-label" id="approval-record-heading" tabIndex={-1}><Activity size={11} /><span>Record</span><span className="group-count">{recordRows.length}</span></div>
           {!recordRows.length && <div className="blank"><h3>Nothing recorded yet</h3><p>Send a reply, schedule a routine, build a team. This board prints what the server stored, nothing else.</p></div>}
           {recordRows.slice(0, 24).map(row => row.open ? <button className="bd-row" key={row.id} onClick={row.open}>
             <span className={`st ${row.tone}`}><i /></span>
             <span className="bd-main"><b>{row.label}</b><em>{row.note}</em></span>
             <span className="bd-side">{row.sample ? <span className="chip idle"><i />sample</span> : row.state ? <State status={row.state} /> : null}<time className="mono">{stamp(row.time)}</time></span>
-          </button> : <div className="bd-row" key={row.id}>
+          </button> : <div className="bd-row" key={row.id} id={row.id.startsWith("a") ? `approval-record-${row.id}` : undefined} tabIndex={row.id.startsWith("a") ? -1 : undefined}>
             <span className={`st ${row.tone}`}><i /></span>
             <span className="bd-main"><b>{row.label}</b><em>{row.note}</em></span>
             <span className="bd-side">{row.sample ? <span className="chip idle"><i />sample</span> : row.state ? <State status={row.state} /> : null}<time className="mono">{stamp(row.time)}</time></span>
@@ -2540,7 +2541,7 @@ export default function Workbench() {
     </AccessibleDialog>}
 
     {toast && <div className="toast"><CircleHelp size={16} style={{ color: "var(--ink-2)" }} /><span>{toast}</span><button className="x" onClick={() => setToast(null)} aria-label="Dismiss"><X size={15} /></button></div>}
-  </div>;
+  </div></ApprovalFocusBoundary>;
 }
 
 /** The team's chart, drawn from stored `manager_id` rows: every node is a seat you can open,
