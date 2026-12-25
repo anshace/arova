@@ -148,6 +148,8 @@ SEARCH_ALLOW_LOCAL=1
 
 **Automations → Evals** scores prompts by case-insensitive expected-fragment checks (not an LLM judge). Tasks can be grouped into suites, including scheduled suites with call ceilings. `npm run evals` runs the regression gate against stored suites. Skipped attempts (for example, a missing provider or insufficient budget) are not passes; a gate that skipped all suites did not verify model quality. Use it as a reproducible smoke/regression harness, not a general capability benchmark.
 
+For an actual CI regression requirement, run `npm run evals -- --require-complete` (optionally add `--suite "Suite name"`). The default pass rate is still scored passes divided by scored attempts, and default mode permits explicit skips; partial or unscored evidence is reported as such, not a full pass. Strict mode exits 1 when no suites exist, any selected task is missing, skipped, errored or unstarted, or a suite is below `EVAL_GATE_MIN_PASS` (a fraction from 0 to 1, default 0.9). Invalid arguments/settings or an unmatched named suite exit 2. These commands use the configured database and model, record eval history, and can consume model calls; run them only against the intended test installation.
+
 ## Agent registry
 
 **Settings → Agent registry** lists every seat with team and manager, provider, tool count, permission mode, last run and status, exact run and routine counts, and pending approvals. The counts are SQL aggregates, not the board's 60-row window; the view does not invent a health score. It is read-only, and it adds no data beyond what the workspace already exposes to its members.
