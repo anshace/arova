@@ -6,7 +6,7 @@ import { agents, jobs, messages } from "../db/schema.ts";
 import type { ChatAgent, Reply, Turn } from "./board-core.ts";
 
 export type InboxJobClaim = { jobId: string; workspaceId: string; workerId: string; attempt: number };
-type InboxJobDatabase = Pick<NodePgDatabase, "select" | "insert" | "update">;
+type InboxJobDatabase = Pick<NodePgDatabase, "select" | "update" | "transaction">;
 type Refusal = "legacy" | "invalid" | "seat" | "message";
 type InboxBinding = { ok: true; agent: ChatAgent; messageId: string; history: Turn[] } | { ok: false; reason: Refusal | "not-owned" };
 type JobResult = "completed" | "refused" | "not-owned" | "uncertain";
@@ -30,7 +30,7 @@ async function claimCurrent(database: InboxJobDatabase, claim: InboxJobClaim): P
   return !!job;
 }
 
-async function finish(database: InboxJobDatabase, claim: InboxJobClaim, status: "SUCCEEDED" | "FAILED", reason: string | null): Promise<boolean> {
+async function finish(database: Pick<InboxJobDatabase, "update">, claim: InboxJobClaim, status: "SUCCEEDED" | "FAILED", reason: string | null): Promise<boolean> {
   const [row] = await database.update(jobs).set({ status, lastError: reason, leaseUntil: null, updatedAt: new Date() })
     .where(owned(claim)).returning({ id: jobs.id });
   return !!row;
@@ -68,7 +68,7 @@ async function readBinding(database: InboxJobDatabase, claim: InboxJobClaim, sub
 /**
  * The owned, bound inbox job may dispatch only for its admitted message. A known pre-dispatch
  * database failure can bubble to the normal queue retry path; once reply work may run, retain a
- * truthful terminal/uncertain outcome instead. Atomic reply+job terminal persistence is separate.
+ * truthful terminal/uncertain outcome instead. Commit the reply and success together, after dispatch.
  */
 export async function runBoundInboxJob(
   database: InboxJobDatabase, claim: InboxJobClaim, subjectId: string | null, payload: unknown,
@@ -84,10 +84,18 @@ export async function runBoundInboxJob(
   try {
     // Treat the whole reply path as potentially effectful, including a lost model acknowledgement.
     const reply = await replyFor(binding.agent, binding.history);
-    if (!await claimCurrent(database, claim)) return "uncertain";
-    await database.insert(messages).values({ workspaceId: claim.workspaceId, agentId: binding.agent.id,
-      role: "assistant", content: reply.content, kind: reply.kind, metadata: { ...reply.metadata, replyToInboxMessageId: binding.messageId } });
-    return await finish(database, claim, "SUCCEEDED", null) ? "completed" : "uncertain";
+    // The conditional UPDATE takes the row lock and fences the original attempt. Under
+    // PostgreSQL MVCC it is not observable as SUCCEEDED until the reply insert commits too.
+    // No model/tool work runs inside this short transaction.
+    return await database.transaction<JobResult>(async tx => {
+      if (!await finish(tx, claim, "SUCCEEDED", null)) return "uncertain";
+      const [stored] = await tx.insert(messages).values({
+        workspaceId: claim.workspaceId, agentId: binding.agent.id, role: "assistant",
+        content: reply.content, kind: reply.kind, metadata: { ...reply.metadata, replyToInboxMessageId: binding.messageId },
+      }).returning({ id: messages.id });
+      if (!stored?.id) throw new Error("Inbox reply persistence was not acknowledged.");
+      return "completed";
+    });
   } catch {
     // Do not send an uncertain reply through generic retries. If even the terminal write is
     // unavailable, leave the RUNNING claim for inspection instead of creating a second reply.

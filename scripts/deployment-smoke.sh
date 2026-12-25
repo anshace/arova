@@ -689,6 +689,18 @@ echo "PASS queued suite completion is atomic; late audit and job update refusals
   fail "scheduler queue fixture modified the original recovery queue"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "scheduler queue fixture left a long-running writer"
 
+# Exercise the real inbox completion transaction using synthetic replies only.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_inbox_completion_fixture
+"${restore[@]}" run --rm --no-deps --pull never -T \
+  -e "DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_inbox_completion_fixture" \
+  -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  -e "AROVA_SMOKE_PROJECT=$restore_project" -e SCHEDULER_WORKER=off \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/fixtures/inbox-completion-smoke.ts
+[[ "$(restoresql -Atqc 'SELECT count(*) FROM public.jobs')" == 0 ]] ||
+  fail "inbox completion fixture modified the original recovery queue"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "inbox completion fixture left a long-running writer"
+
 # Exercise manual suite finalization through the board action and actual PostgreSQL writes.
 "${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_manual_suite_fixture
 "${restore[@]}" run --rm --no-deps --pull never -T \

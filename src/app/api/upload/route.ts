@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
@@ -34,17 +34,34 @@ export async function POST(request: NextRequest) {
   if (!files.length) return NextResponse.json({ error: "No files were sent." }, { status: 400 });
   if (files.length > MAX_UPLOAD_FILES) return NextResponse.json({ error: `At most ${MAX_UPLOAD_FILES} files per message.` }, { status: 400 });
 
-  const refs: { id: string; name: string; mime: string; size: number }[] = [];
   for (const file of files) {
     if (file.size > MAX_UPLOAD_FILE_BYTES) return NextResponse.json({ error: `${file.name} is over the 10 MB cap.` }, { status: 413 });
     if (!ALLOWED.some(re => re.test(file.type))) return NextResponse.json({ error: `${file.name}: ${file.type || "unknown type"} is not an image or readable text this server accepts.` }, { status: 415 });
     if (!VISIBLE_NAME.test(file.name)) return NextResponse.json({ error: `${file.name}: the name carries characters this server refuses.` }, { status: 400 });
-    const id = randomUUID();
-    const dir = path.join(process.cwd(), ".data", "attachments", workspaceId);
+  }
+
+  const dir = path.join(process.cwd(), ".data", "attachments", workspaceId);
+  const refs: { id: string; name: string; mime: string; size: number }[] = [];
+  const owned: string[] = [];
+  try {
     await mkdir(dir, { recursive: true });
-    const bytes = Buffer.from(await file.arrayBuffer());
-    await writeFile(path.join(dir, id), bytes);
-    refs.push({ id, name: file.name, mime: file.type, size: file.size });
+    for (const file of files) {
+      const id = randomUUID();
+      const dest = path.join(dir, id);
+      // Never truncate or remove an existing file, even on an ID collision.
+      const handle = await open(dest, "wx", 0o600);
+      owned.push(dest); // includes this file if writing or closing fails midway
+      try {
+        await handle.writeFile(Buffer.from(await file.arrayBuffer()));
+      } finally {
+        await handle.close();
+      }
+      refs.push({ id, name: file.name, mime: file.type, size: file.size });
+    }
+  } catch {
+    const cleanup = await Promise.allSettled(owned.map(file => unlink(file)));
+    if (cleanup.some(item => item.status === "rejected")) console.error("Attachment batch cleanup needs operator attention.");
+    return NextResponse.json({ error: "The attachment batch could not be stored." }, { status: 500 });
   }
   return NextResponse.json({ ok: true, attachments: refs });
 }
