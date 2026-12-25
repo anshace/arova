@@ -165,6 +165,14 @@ assert_worker
 assert_no_jobs
 echo "PASS fresh Compose bootstrap, readiness and worker heartbeat"
 
+# Run the application entry points against a second empty database in this disposable server.
+# The fixture launches the same built Next artifact and its model/MCP gateway on loopback only.
+dbsql -qc 'CREATE DATABASE arova_agent_acceptance'
+"${stack[@]}" run --rm --no-deps -T \
+  -e AROVA_ACCEPTANCE_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_agent_acceptance \
+  app node --test scripts/fixtures/agent-acceptance.mjs
+echo "PASS synthetic agent HTTP acceptance, model/MCP refusals, partials and durable evidence"
+
 # The host-only CLI and its independent package must not be present in either default image.
 for service in app worker; do
   "${stack[@]}" exec -T "$service" sh -ec '

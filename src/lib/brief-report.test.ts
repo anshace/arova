@@ -168,3 +168,20 @@ test("length finish stays explicit for the existing output-budget warning", asyn
   assert.deepEqual(f.billed, [[32, 2, false]]);
   assert.deepEqual(f.posts, []);
 });
+
+test("a clean EOF without a terminal marker is only a partial brief", async () => {
+  const f = fixture({ request: async () => response([delta("Partial report"), usage(7, 3)]) });
+  assert.equal(await f.read(), null);
+  assert.equal(f.posts.length, 1);
+  assert.equal(f.posts[0].status, "FAILED");
+  assert.equal(f.posts[0].reply.metadata.incomplete, true);
+  assert.equal(f.posts[0].reply.content, "Partial report");
+  assert.deepEqual(f.billed, [[7, 3, true]]);
+});
+
+test("a compatible provider's DONE sentinel closes a response even without a finish reason", async () => {
+  const f = fixture({ request: async () => response([delta("Finished report") + "data: [DO", "NE]\n\n"]) });
+  assert.deepEqual(await f.read(), { text: "Finished report", finish: "" });
+  assert.deepEqual(f.posts, []);
+  assert.equal(f.billed.length, 1);
+});
