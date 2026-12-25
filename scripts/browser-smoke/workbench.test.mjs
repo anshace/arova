@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
 import { approvalFocusCases, assertApprovalFocus } from "../fixtures/approval-focus-smoke.mjs";
+import { assertLegacyDialogs } from "../fixtures/legacy-dialog-smoke.mjs";
 import { assertWorkbenchAccess } from "../fixtures/workbench-access-smoke.mjs";
 import { boardFixture, seat } from "./fixture.mjs";
 
@@ -374,6 +375,15 @@ test("Workbench Chromium smoke (built client, synthetic same-origin APIs, no ext
     assert.equal(await usage.inputValue(), "");
     assert.equal(requests.length, 1);
   });
+
+  for (const width of [390, 1280]) {
+    await t.test(`legacy settings, nested confirmation, Run and team dialog focus at ${width}px`, async t => {
+      const board = boardFixture();
+      const { page, url } = await openFixture(t, browser, appPort, width, { board });
+      await assertLegacyDialogs(page, url, board);
+      await noOverflow(page);
+    });
+  }
 
   for (const role of ["viewer", "operator", "member", "owner", null]) {
     await t.test(`Workbench permissions for ${role ?? "cookie demo"}`, async t => {

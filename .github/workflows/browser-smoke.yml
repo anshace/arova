@@ -8,6 +8,13 @@ on:
       - ".github/workflows/browser-smoke.yml"
       - "scripts/browser-smoke/**"
       - "scripts/fixtures/approval-focus-smoke.mjs"
+      - "scripts/fixtures/legacy-dialog-smoke.mjs"
+      - "src/app/*.tsx"
+      - "src/app/globals.css"
+      - "src/lib/composer-*.ts"
+      - "src/lib/dialog-focus.ts"
+      - "src/lib/approval-state.ts"
+      - "src/lib/panel-navigation.ts"
       - "scripts/fixtures/workbench-access-smoke.mjs"
 
 permissions:

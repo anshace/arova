@@ -24,7 +24,7 @@ The Playwright command installs the Chromium revision pinned by the test lock; a
 on a disposable Linux runner that is missing Chromium system libraries. An existing trusted
 Chromium executable can be selected with `AROVA_BROWSER_EXECUTABLE` for a local diagnostic.
 Use the pinned CI browser for release evidence. Optional Actions runs can be started on demand;
-fixture PRs run them automatically without changing the required Verify or deployment-smoke checks.
+fixture or Workbench-source PRs run them automatically without changing the required Verify or deployment-smoke checks.
 
 ## What it covers
 
@@ -34,6 +34,7 @@ fixture PRs run them automatically without changing the required Verify or deplo
 - Team brief Stop and retained channel evidence.
 - Routine form failure keeps inputs, retry preserves the schedule, and a late result cannot dismiss another draft.
 - Explicit zero versus blank retention settings.
+- Agent settings, nested destructive confirmation, run details, and team form focus at 390 and 1280 px.
 - Approval, rejection, automatic expiry, off-window records and unrelated keyboard focus.
 - Viewer, operator, legacy member, owner and cookie-demo controls; no viewer mutation request.
 
