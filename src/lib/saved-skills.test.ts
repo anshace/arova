@@ -66,3 +66,56 @@ test("a Claude SKILL.md imports with allowed-tools mapped to grants", () => {
   assert.ok(skill, "the Claude shape imports");
   assert.deepEqual(skill!.toolGrants, ["web_fetch", "calc"]);
 });
+
+test("portable skill metadata round-trips multiline text and frontmatter-like delimiters", () => {
+  const original = {
+    name: "Release: review\n---\nnotes",
+    description: "First line\r\nscope: org\n---\nUnicode\u2028line and # tag.",
+    scope: "team",
+    instructions: "Check the deployment.\n\nRecord results.",
+    toolGrants: ["web_fetch", "calc"],
+    version: 4,
+  };
+  const markdown = skillExport(original);
+  assert.equal(markdown.split(/\r?\n/).filter(line => line === "---").length, 2);
+  assert.equal(markdown.includes("Unicode\u2028line"), false, "a metadata field never introduces an extra line separator");
+  assert.ok(markdown.includes("tools: web_fetch, calc"), "ordinary grant lists stay in the existing portable format");
+  assert.deepEqual(skillImport(markdown), original);
+});
+
+test("quoted scalar fields and JSON-style tool lists import without literal quote characters", () => {
+  const skill = skillImport([
+    "---",
+    'name: "Release notes"',
+    "description: 'Team''s checklist'",
+    'scope: "seat"',
+    'version: "3"',
+    'allowed-tools: ["web_fetch", "calc"]',
+    "---",
+    "Check the tag.",
+  ].join("\n"));
+  assert.deepEqual(skill, { name: "Release notes", description: "Team's checklist", scope: "seat", version: 3, toolGrants: ["web_fetch", "calc"], instructions: "Check the tag." });
+});
+
+test("ambiguous grant entries stay individual metadata values rather than splitting into other grants", () => {
+  const original = {
+    name: "Review",
+    description: "Check the source.",
+    scope: "seat",
+    instructions: "Review.",
+    toolGrants: ["web_fetch, calc", "line\nbreak", "mcp:docs:search"],
+    version: 1,
+  };
+  const imported = skillImport(skillExport(original));
+  assert.ok(imported);
+  assert.deepEqual(imported.toolGrants, original.toolGrants);
+  assert.deepEqual(effectiveSkillGrants(imported.toolGrants, { tools: ["web_fetch", "calc", "mcp:docs:search"], deniedTools: [] }), ["mcp:docs:search"]);
+});
+
+test("unsupported or mixed-type structured grant lists fail closed rather than splitting", () => {
+  for (const tools of ['["web_fetch", calc]', '["web_fetch", 1]', '["web_fetch"']) {
+    const skill = skillImport(["---", "name: Review", "tools: " + tools, "---", "Read."].join("\n"));
+    assert.ok(skill);
+    assert.deepEqual(skill.toolGrants, []);
+  }
+});
