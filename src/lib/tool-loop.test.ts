@@ -120,7 +120,7 @@ test("the loop is bounded and says it stopped", async () => {
     complete: async () => ({ content: "", toolCalls: [call("calc", { expression: "1+1" })] }),
   });
   assert.equal(result.partial, true);
-  assert.match(result.content, /Stopped after 2 tool steps/);
+  assert.match(result.content, /Stopped after 2 model turns/);
   assert.equal(result.used.length, 2);
   assert.equal(result.stepLimit, true, "the step cap is named as itself, not as the output-token budget");
 });
@@ -517,4 +517,152 @@ test("an advertised MCP tool still goes through its existing executor refusal, n
   assert.equal(called, 1);
   assert.match(feedback, /write requires approval/);
   assert.equal(result.content, "Approval is required.");
+});
+
+test("one oversized model batch cannot exceed the hard run-wide tool-request ceiling", async () => {
+  const name = "mcp:docs:search";
+  const processed: number[] = [], events: string[] = [], audits: string[] = [];
+  let modelTurns = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [], maxSteps: 1,
+    deps: { mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
+    onEvent: e => events.push(e.status),
+    audit: detail => audits.push(detail),
+    complete: async () => {
+      modelTurns++;
+      return { content: "Partial text.", toolCalls: Array.from({ length: 20 }, (_, index) => call(name, { index }, String(index))) };
+    },
+  });
+  assert.deepEqual(processed, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(modelTurns, 1);
+  assert.equal(events.length, 16);
+  assert.equal(audits.length, 8);
+  assert.equal(result.used.length, 8);
+  assert.equal(result.partial, true);
+  assert.equal(result.stepLimit, true);
+  assert.equal(result.toolRequestLimit, true);
+  assert.match(result.content, /Partial text\.\n\nStopped after 8 processed tool requests/);
+  assert.match(result.content, /Remaining requests were not executed/);
+  const meta = toolLoopMetadata(result, { name: "fake", model: "model" }, null, { count: 0, ids: [], chars: 0, line: null });
+  assert.equal(meta.incomplete, true);
+  assert.equal(meta.stepLimit, true);
+  assert.equal(meta.toolRequestLimit, true);
+});
+
+test("request ceiling spans different batches and model turns", async () => {
+  const name = "mcp:docs:search";
+  const processed: number[] = [];
+  let turns = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+    deps: { mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
+    complete: async () => {
+      const start = turns++ * 3;
+      return { content: "", toolCalls: Array.from({ length: 3 }, (_, i) => call(name, { index: start + i }, String(start + i))) };
+    },
+  });
+  assert.equal(turns, 3);
+  assert.deepEqual(processed, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(result.toolRequestLimit, true);
+  assert.equal(result.repetitionLimit, false);
+});
+
+test("exactly reaching the request limit still allows an answer with no tools in the remaining model turn", async () => {
+  const name = "mcp:docs:search";
+  let processed = 0, turns = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+    deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
+    complete: async (messages, tools) => {
+      turns++;
+      if (turns === 1) return { content: "", toolCalls: Array.from({ length: 8 }, (_, index) => call(name, { index }, String(index))) };
+      assert.equal(messages.filter(m => m.role === "tool").length, 8);
+      assert.deepEqual(tools, [], "the final synthesis must not be offered additional tools after the request ceiling");
+      return { content: "Complete synthesis", toolCalls: [] };
+    },
+  });
+  assert.equal(turns, 2);
+  assert.equal(processed, 8);
+  assert.equal(result.partial, false);
+  assert.equal(result.toolRequestLimit, undefined);
+  assert.equal(result.content, "Complete synthesis");
+});
+
+test("unadvertised and refused requests count toward the ceiling without running or inventing evidence", async () => {
+  const name = "mcp:docs:search";
+  let processed = 0;
+  const audits: string[] = [], events: string[] = [];
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false, [{ name, description: "Read" }]), allowed: [],
+    deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "actual evidence" }; } },
+    audit: detail => audits.push(detail),
+    onEvent: event => events.push(event.name + ":" + event.status),
+    complete: async () => ({ content: "", toolCalls: [
+      ...Array.from({ length: 6 }, (_, index) => call("mcp:unadvertised:" + index, {}, "hidden-" + index)),
+      call("calc", { expression: "2+2" }, "denied-static"),
+      call(name, { index: 1 }, "valid"),
+      call(name, { index: 2 }, "overflow"),
+    ] }),
+  });
+  assert.equal(processed, 1);
+  assert.equal(audits.length, 8);
+  assert.equal(events.filter(e => e === "Unadvertised tool:failed").length, 6);
+  assert.equal(events.filter(e => e === name + ":running").length, 1);
+  assert.deepEqual(result.used, ["calc", name]);
+  assert.equal(result.toolRequestLimit, true);
+  assert.deepEqual(result.sources, []);
+});
+
+test("a reader stop takes precedence over the request limit, before another tool starts", async () => {
+  const name = "mcp:docs:search";
+  let stop = false, processed = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+    deps: { mcpExecutor: async () => { if (++processed === 8) stop = true; return { ok: true, output: "actual" }; } },
+    shouldStop: () => stop,
+    complete: async () => ({ content: "partial", toolCalls: Array.from({ length: 12 }, (_, index) => call(name, { index }, String(index))) }),
+  });
+  assert.equal(processed, 8);
+  assert.equal(result.stopped, true);
+  assert.equal(result.stepLimit, false);
+  assert.equal(result.toolRequestLimit, undefined);
+});
+
+test("source ledger contains only pages actually requested before the hard ceiling", async () => {
+  let fetched = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["web_search"], true), allowed: ["web_search"],
+    deps: {
+      searchProfile: loadSearchProfile({ SEARCH_PROVIDER: "searxng", SEARCH_BASE_URL: "https://search.example" }),
+      fetchImpl: async () => {
+        const n = ++fetched;
+        return Response.json({ results: [{ title: "Source " + n, url: "https://source" + n + ".example/", content: "Evidence " + n }] });
+      },
+    },
+    complete: async () => ({ content: "From [1] and [9].", toolCalls: Array.from({ length: 10 }, (_, index) => call("web_search", { query: "topic " + index }, String(index))) }),
+  });
+  assert.equal(fetched, 8);
+  assert.equal(result.sources.length, 8);
+  assert.deepEqual(result.sources.map(s => s.index), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(result.citations.cited, [1]);
+  assert.deepEqual(result.citations.unresolved, [9]);
+  assert.equal(result.toolRequestLimit, true);
+});
+
+test("a final model response that arrives after reader stop is not classified as a completed tool-loop answer", async () => {
+  let turns = 0, stopped = false;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false), allowed: ["calc"],
+    shouldStop: () => stopped,
+    complete: async () => {
+      if (++turns === 1) return { content: "", toolCalls: [call("calc", { expression: "1+1" })] };
+      stopped = true;
+      return { content: "Answer arrived after stop", toolCalls: [] };
+    },
+  });
+  assert.equal(turns, 2);
+  assert.equal(result.stopped, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.stepLimit, false);
+  assert.equal(result.content, "Answer arrived after stop");
 });
