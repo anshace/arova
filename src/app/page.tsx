@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type FormEvent, type MouseEvent } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Bot, CalendarDays, Check, CircleHelp, Compass, Copy,
   Globe2, LayoutDashboard, Menu, Network, Pause, Play, Plus, RotateCcw, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Square, Sun,
@@ -27,6 +27,7 @@ import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
 import { RETENTION_MAX_DAYS, retentionFormValues, parseRetentionForm, type RetentionForm } from "@/lib/retention-policy";
 import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/workspace-context";
+import { decideWorkspaceAccess } from "@/lib/workspace-access-policy";
 import { credentialRevealScope, secretRevealContext, newSecretReveal, newRevealTicket, readSecretReveal, beginSecretReveal, completeSecretReveal, hideSecretReveal } from "@/lib/secret-reveal";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
@@ -236,6 +237,16 @@ export default function Workbench() {
   const [data, setData] = useState<Board | null>(null);
   const displayedWorkspace = useRef<string | null>(null);
   const restoreAvailability = authenticatedRestoreAvailability(!!data?.auth.requireSignin, data?.identity.signedIn?.role ?? null);
+  // This is an affordance derived from the rendered board, never authorization. The server
+  // resolves the real current session/demo cookie again for every mutation.
+  const composerAccess = data ? decideWorkspaceAccess(
+    data.identity.signedIn ? { workspaceId: data.workspace.id, role: data.identity.signedIn.role } : null,
+    data.workspace.id, data.auth.requireSignin, "write"
+  ) : null;
+  const canCompose = composerAccess?.ok === true;
+  const composerBlockedReason = data?.identity.signedIn?.role === "viewer"
+    ? "Read-only workspace. Ask its owner for operator access to send messages or briefs."
+    : composerAccess && !composerAccess.ok ? composerAccess.error : "A writable workspace is required to send messages or briefs.";
   const [workspaceChoice, setWorkspaceChoice] = useState("");
   const [restoreNotice, setRestoreNotice] = useState("");
   const selectedWorkspace = data?.identity.workspaces?.some(w => w.id === workspaceChoice) ? workspaceChoice : data?.workspace.id ?? "";
@@ -347,32 +358,81 @@ export default function Workbench() {
   };
   const [retentionForm, setRetentionForm] = useState<RetentionForm>({ events: "", usage: "" });
   const [dictating, setDictating] = useState(false);
-  const dictationRef = useRef<MediaRecorder | null>(null);
-  /** Spec 52 — the microphone transcribes into the draft box; a person reviews before sending, always. */
+  const dictationRef = useRef<{ address: DraftAddress; stream: MediaStream | null; recorder: MediaRecorder | null } | null>(null);
+  const dictationContext = useRef({ allowed: canCompose, epoch: { scope: draftSession.scope, generation: draftSession.generation } });
+  const discardCapture = useCallback(() => {
+    const capture = dictationRef.current;
+    dictationRef.current = null;
+    if (!capture) return;
+    const recorder = capture.recorder;
+    if (recorder) {
+      recorder.onstop = null;
+      recorder.ondataavailable = null;
+      recorder.onerror = null;
+      try { if (recorder.state !== "inactive") recorder.stop(); } catch { /* the tracks still must stop */ }
+    }
+    capture.stream?.getTracks().forEach(track => track.stop());
+  }, []);
+  useLayoutEffect(() => {
+    dictationContext.current = { allowed: canCompose, epoch: { scope: draftSession.scope, generation: draftSession.generation } };
+    const capture = dictationRef.current;
+    // A recorder must never remain active behind a read-only or different conversation.
+    if (capture && (!canCompose || !draftAddress || !sameEpoch(capture.address, draftAddress) || capture.address.key !== draftAddress.key)) {
+      discardCapture();
+      setDictating(false);
+    }
+  });
+  useEffect(() => () => discardCapture(), [discardCapture]);
+  /** Spec 52 — the microphone transcribes into the original draft; only an intentional stop
+   * sends audio. Losing the source conversation/session discards any pending capture. */
   const toggleDictation = async () => {
-    if (dictating) { dictationRef.current?.stop(); return; }
+    if (!canCompose || !draftAddress) return;
+    const previous = dictationRef.current;
+    if (previous) {
+      if (previous.recorder && previous.recorder.state !== "inactive") {
+        try { previous.recorder.stop(); } catch { discardCapture(); setDictating(false); }
+      } else { discardCapture(); setDictating(false); }
+      return;
+    }
+    const address = draftAddress;
+    const capture = { address, stream: null as MediaStream | null, recorder: null as MediaRecorder | null };
+    dictationRef.current = capture;
+    setDictating(true); // the permission request itself can be cancelled
+    const currentSession = () => dictationContext.current.allowed && sameEpoch(address, dictationContext.current.epoch);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (dictationRef.current !== capture) { stream.getTracks().forEach(track => track.stop()); return; }
+      capture.stream = stream;
       const recorder = new MediaRecorder(stream);
+      capture.recorder = recorder;
       const chunks: Blob[] = [];
       recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+      recorder.onerror = () => {
+        if (dictationRef.current !== capture) return;
+        discardCapture(); setDictating(false); setToast("The microphone recording failed.");
+      };
       recorder.onstop = async () => {
-        stream.getTracks().forEach(t => t.stop());
+        stream.getTracks().forEach(track => track.stop());
+        if (dictationRef.current !== capture) return;
+        dictationRef.current = null;
         setDictating(false);
+        if (!currentSession()) return;
         const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
         const form = new FormData();
         form.append("audio", blob, "dictation.webm");
         setToast("Transcribing…");
         const r = await fetch("/api/transcribe", { method: "POST", headers: expectedWorkspaceHeaders(data?.workspace.id), body: form }).catch(() => null);
         const j = r ? await r.json().catch(() => ({})) : {};
-        if (!r?.ok) { if (r?.status === 401) clearDraftSession(draftSession); setToast(j.error ?? "The transcription failed."); return; }
-        setDraft(d => (d ? d + " " : "") + String(j.text ?? "").trim());
-        setToast("Transcribed into the draft — review it, then send.");
+        if (!currentSession()) return;
+        if (!r?.ok) { if (r?.status === 401) clearDraftSession(address); setToast(j.error ?? "The transcription failed."); return; }
+        updateDraftAt(address, current => ({ ...current, text: (current.text ? current.text + " " : "") + String(j.text ?? "").trim() }));
+        setToast("Transcribed into the original draft — review it, then send.");
       };
-      dictationRef.current = recorder;
       recorder.start();
-      setDictating(true);
     } catch {
+      if (dictationRef.current !== capture) return;
+      discardCapture();
+      setDictating(false);
       setToast("The microphone is not available in this browser or was refused.");
     }
   };
@@ -389,7 +449,7 @@ export default function Workbench() {
   const [activity, setActivity] = useState(false);
   const pickFiles = async (list: FileList | null) => {
     const address = draftAddress; // captured before the upload; switching seats cannot move its result
-    if (!list?.length || !address) return;
+    if (!canCompose || !list?.length || !address) return;
     const form = new FormData();
     for (const f of Array.from(list).slice(0, 4)) form.append("files", f);
     const r = await fetch("/api/upload", { method: "POST", headers: expectedWorkspaceHeaders(data?.workspace.id), body: form }).catch(() => null);
@@ -909,7 +969,7 @@ export default function Workbench() {
   const submitBrief = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || turnRequest.current || !briefLead || !draftAddress) return;
+    if (!canCompose || !content || busy || turnRequest.current || !briefLead || !draftAddress) return;
     if (!briefReadiness.ready) { setToast(briefReadiness.reason); return; }
     const address = draftAddress;
     const submitted = activeDraft;
@@ -1099,7 +1159,7 @@ export default function Workbench() {
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || turnRequest.current || agent?.status !== "ACTIVE" || !draftAddress) return;
+    if (!canCompose || dictating || !content || busy || turnRequest.current || agent?.status !== "ACTIVE" || !draftAddress) return;
     if (branchAttachmentsBlocked) {
       setToast("Re-asks cannot include attachments. Remove the files or send as a new message.");
       return;
@@ -1647,7 +1707,7 @@ export default function Workbench() {
               <div style={mine ? undefined : hue} className={`entry ${mine ? "entry-user" : "entry-assistant"} ${fault ? "entry-fault" : ""}`}>
                 <span className="entry-face">{mine ? <User size={15} /> : <FaceIcon agent={agent} />}</span>{mine && (m.metadata?.branchFrom || m === thread.filter(x => x.role === "user" && !x.metadata?.branchFrom).at(-1)) ? null : null}
                 <div className="entry-main">
-                  <div className="entry-head"><strong>{mine ? "You" : String(m.metadata?.authoredByName ?? agent.name)}</strong>{m.metadata?.branchFrom ? <span className="who">branched re-ask · the original stays</span> : null}{m.metadata?.handoffFrom ? <span className="who">via {String(m.metadata.handoffFrom)}</span> : null}<time>{clock(m.createdAt)}</time>{mine && <span className="entry-tools"><button className="icon-btn" type="button" title="Edit and re-ask — opens a branch; the original is never rewritten" disabled={busy} onClick={() => { updateDraftAt(draftAddress, current => ({ ...current, branching: { id: m.id, content: m.content }, text: m.content })); document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(); }}><Pencil size={13} /></button></span>}{m.metadata?.scheduled ? <span className="tag" style={{ color: "var(--ink-2)" }}>scheduled</span> : null}{fault ? <span className="tag" style={{ color: "var(--fault)" }}>not answered</span> : m.metadata?.stepLimit ? <span className="tag" style={{ color: "var(--waiting)" }}>tool-step cap</span> : m.metadata?.truncated ? <span className="tag" style={{ color: "var(--waiting)" }}>budget reached</span> : m.metadata?.incomplete ? <span className="tag" style={{ color: m.metadata.stopped ? "var(--ink-2)" : "var(--waiting)" }}>{m.metadata.stopped ? "stopped" : "partial"}</span> : null}<span className="entry-tools">{!mine && !fault && <CopyBtn text={m.content} label="Copy" />}</span></div>
+                  <div className="entry-head"><strong>{mine ? "You" : String(m.metadata?.authoredByName ?? agent.name)}</strong>{m.metadata?.branchFrom ? <span className="who">branched re-ask · the original stays</span> : null}{m.metadata?.handoffFrom ? <span className="who">via {String(m.metadata.handoffFrom)}</span> : null}<time>{clock(m.createdAt)}</time>{mine && <span className="entry-tools"><button className="icon-btn" type="button" title="Edit and re-ask — opens a branch; the original is never rewritten" disabled={busy || !canCompose} onClick={() => { updateDraftAt(draftAddress, current => ({ ...current, branching: { id: m.id, content: m.content }, text: m.content })); document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus(); }}><Pencil size={13} /></button></span>}{m.metadata?.scheduled ? <span className="tag" style={{ color: "var(--ink-2)" }}>scheduled</span> : null}{fault ? <span className="tag" style={{ color: "var(--fault)" }}>not answered</span> : m.metadata?.stepLimit ? <span className="tag" style={{ color: "var(--waiting)" }}>tool-step cap</span> : m.metadata?.truncated ? <span className="tag" style={{ color: "var(--waiting)" }}>budget reached</span> : m.metadata?.incomplete ? <span className="tag" style={{ color: m.metadata.stopped ? "var(--ink-2)" : "var(--waiting)" }}>{m.metadata.stopped ? "stopped" : "partial"}</span> : null}<span className="entry-tools">{!mine && !fault && <CopyBtn text={m.content} label="Copy" />}</span></div>
                   {(() => { const r = splitReasoning(m.content); return <> <ReasoningFold text={m.content} model={m.metadata?.model ? String(m.metadata.model) : undefined} truncated={Boolean(m.metadata?.truncated)} />{r.answer || fault ? <div className="entry-text">{fault ? r.answer : <RichText text={r.answer} />}</div> : <div className="entry-text muted">{m.metadata?.truncated ? "The output budget this server gives the agent ran out while it was still reasoning. Raise it in Agent › Capabilities (effort or max tokens), or ask something shorter." : "The model wrote reasoning and stopped before answering. Nothing was invented to fill the gap — the block above is all it produced."}</div>}</>; })()}
                   {attachmentNotice && <p className="hint" role="note">{attachmentNotice}</p>}
                   {fault && <div className="fault-detail mono">provider: {String(m.metadata.provider)}{m.metadata.detail ? ` · ${String(m.metadata.detail).slice(0, 110)}` : ""}{m.metadata.quota ? " · daily budget reached" : ""}</div>}
@@ -2243,7 +2303,7 @@ export default function Workbench() {
 
       {!pane && agent && <>
         {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Answering below" : "Latest reply"}</button>}
-        <form className="composer" onSubmit={submit} style={hue}>
+        {canCompose ? <form className="composer" onSubmit={submit} style={hue}>
           {branching && <div className="composer-files">
             <span className="chip waiting"><i />Re-asking earlier message</span>
             <button type="button" className="ghost" onClick={() => updateDraftAt(draftAddress, current => ({ ...current, branching: null }))}>Send as new message</button>
@@ -2265,10 +2325,10 @@ export default function Workbench() {
               onKeyDown={submitComposerOnEnter} />
             {!activeTurn && <>
                 <button className="icon-btn" type="button" title={branching ? "Re-asks cannot include attachments. Choose Send as new message." : "Attach files (images for a vision model, text for the prompt)"} disabled={busy || !!branching} onClick={() => document.getElementById("composer-files-input")?.click()}><Plus size={15} /></button>
-                <button className="icon-btn" type="button" title="Dictate — the transcript lands in the draft box for review" disabled={busy} onClick={() => void toggleDictation()}>{dictating ? <Square size={15} fill="currentColor" /> : <Mic size={15} />}</button>
+                <button className="icon-btn" type="button" title={dictating ? "Stop dictation" : "Dictate — the transcript lands in the draft box for review"} disabled={busy && !dictating} onClick={() => void toggleDictation()}>{dictating ? <Square size={15} fill="currentColor" /> : <Mic size={15} />}</button>
                 <input id="composer-files-input" type="file" multiple hidden disabled={!!branching} accept="image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/csv,application/xml" onChange={e => { void pickFiles(e.target.files); e.target.value = ""; }} />
               </>}
-            <ComposerAction key={composerActionKey} running={!!activeTurn} disabled={busy || branchAttachmentsBlocked || !draft.trim() || agent.status !== "ACTIVE"}
+            <ComposerAction key={composerActionKey} running={!!activeTurn} disabled={busy || dictating || branchAttachmentsBlocked || !draft.trim() || agent.status !== "ACTIVE"}
               sendLabel="Send message" stopLabel="Stop this reply" stopTitle="Stop this reply; what has already arrived is kept" onStop={stop} />
           </div>
           <div className="composer-bar">
@@ -2276,12 +2336,12 @@ export default function Workbench() {
             <span className="composer-note"><CircleHelp size={12} />{agent.capabilities.toolLoop ? "read-only tool loop on · no shell" : "no browser, files, or connectors"}</span>
             <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : activeTurn ? <>Stop keeps what has arrived</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
           </div>
-        </form>
+        </form> : <div className="composer" style={hue}><div className="composer-files"><span className="composer-file-hint" role="status">{composerBlockedReason}</span></div></div>}
       </>}
 
       {pane === "channel" && channel && briefLead && <>
         {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Reporting below" : "Latest post"}</button>}
-        <form className="composer" onSubmit={submitBrief} style={hueOf(briefLead.id)}>
+        {canCompose ? <form className="composer" onSubmit={submitBrief} style={hueOf(briefLead.id)}>
           {!briefReadiness.ready && <div className="composer-files">
             <span className="composer-file-hint" id="brief-readiness-hint" role="status">{briefReadiness.reason} You can keep a draft here.</span>
             <button className="ghost" type="button" onClick={() => setSettingsFor(briefLead.id)}>Lead settings</button>
@@ -2300,7 +2360,7 @@ export default function Workbench() {
             {briefReadiness.ready && <span className="composer-note"><Users size={12} />{leadCeiling === 0 ? `${briefLead.name} answers alone` : `up to ${leadCeiling} teammate posts land here`}</span>}
             <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : activeTurn ? <>one turn · posts land as they finish</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
           </div>
-        </form>
+        </form> : <div className="composer" style={hueOf(briefLead.id)}><div className="composer-files"><span className="composer-file-hint" role="status">{composerBlockedReason}</span></div></div>}
       </>}
     </main>
 
