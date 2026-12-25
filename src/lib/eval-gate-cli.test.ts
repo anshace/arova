@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { EvalGateReport } from "./eval-gate-report.ts";
 
 const script = fileURLToPath(new URL("../../scripts/eval-gate.ts", import.meta.url));
 const suiteRunner = new URL("./suite.ts", import.meta.url).href;
@@ -21,21 +22,29 @@ const fixtureModules = {
     const mode = process.env.EVAL_GATE_FIXTURE_MODE;
     const expected = ['first', 'second'];
     const tasks = mode === 'deleted' ? [{id:'first'}] : expected.map(id=>({id}));
-    const suites = mode === 'empty' ? [] : [{id:'s',name:'Fixture suite',agentId:'a',workspaceId:'w',taskIds:expected,callCeiling:mode==='ceiling'?1:2}];
+    const first = {id:'s',name:'Fixture suite',agentId:'a',workspaceId:'w',taskIds:expected,callCeiling:mode==='ceiling'?1:2};
+    const suites = mode === 'empty' ? [] : mode === 'runtime-error' ? [first,{...first,id:'second',name:'Second fixture suite',workspaceId:'w2'}] : [first];
     const rows = {suite:suites, agent:[{id:'a',provider:'fixture'}], task:tasks};
     export const db = {
       select(){ return { from(table){ return { where(condition){
         if (!(table.id in rows)) throw new Error('Unexpected fixture query');
+        if (mode==='query-error' && table.id==='suite') throw new Error('PRIVATE_FIXTURE_PROVIDER_DETAIL');
         let resultRows=rows[table.id];
         if(table.id==='suite'&&condition&&condition.a==='suiteName')resultRows=resultRows.filter(r=>r.name===condition.b);
         const result=Promise.resolve(resultRows);
         result.limit=async n=>resultRows.slice(0,n);
         return result;
       } }; } }; },
-      insert(table){if(table.id!=='history')throw new Error('Unexpected fixture insert');return{values:async row=>{
+      insert(table){if(table.id!=='history')throw new Error('Unexpected fixture insert');return{values:row=>{
         if(row.trigger!=='ci')throw new Error('Missing CI history trigger');
-        console.log('fixture-history:'+row.status+':'+[row.passed,row.failed,row.skipped,row.errored,row.modelCalls].join(','));
-        console.log('fixture-evidence:'+ [row.expectedTaskCount,row.availableTaskCount,row.gateThreshold,row.gateRequireComplete,row.gateVerdict].join(','));
+        if(!process.argv.includes('--json')) {
+          console.log('fixture-history:'+row.status+':'+[row.passed,row.failed,row.skipped,row.errored,row.modelCalls].join(','));
+          console.log('fixture-evidence:'+ [row.expectedTaskCount,row.availableTaskCount,row.gateThreshold,row.gateRequireComplete,row.gateVerdict].join(','));
+        }
+        return {returning:async selection=>{
+          if(selection.id!=='history')throw new Error('Wrong history ID projection');
+          return mode==='no-ack'?[]:[{id:'fixture-history-'+row.suiteId}];
+        }};
       }};}
     };
   `,
@@ -48,7 +57,7 @@ const fixtureModules = {
       return {outcome:{status,called:true}};
     }
   `,
-  "@/lib/board-core": "export async function systemPromptFor(){ return 'fixture instructions'; }",
+  "@/lib/board-core": "export async function systemPromptFor(workspaceId){ if(process.env.EVAL_GATE_FIXTURE_MODE==='runtime-error'&&workspaceId==='w2') throw new Error('PRIVATE_FIXTURE_PROVIDER_DETAIL'); return 'fixture instructions'; }",
   "@/lib/model-gateway": "export function loadProfiles(){return []} export function resolveForAgent(){return {name:'fixture',configured:process.env.EVAL_GATE_FIXTURE_MODE!=='skipped'};}",
 };
 const mapping = Object.fromEntries(Object.entries(fixtureModules).map(([name, value]) => [name, name === "@/lib/suite" ? value : moduleUrl(value)]));
@@ -130,4 +139,108 @@ test("actual eval-gate fixture separates partial measured rate from complete ver
   assert.equal(below.status, 1);
   assert.match(below.stdout, /gate .*below threshold.*evidence complete → FAIL/);
   assert.match(below.stdout, /fixture-evidence:2,2,0\.9,false,FAIL/);
+});
+
+function jsonReport(result: ReturnType<typeof run>): EvalGateReport {
+  assert.equal(result.stdout.trim().split("\n").length, 1, "JSON stdout must contain one report only");
+  const report = JSON.parse(result.stdout) as EvalGateReport;
+  assert.equal(report.kind, "arova-eval-gate-report");
+  assert.equal(report.version, 1);
+  assert.equal(report.exitCode, result.status);
+  assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_FIXTURE_PROVIDER_DETAIL|fixture instructions|postgresql:\/\/|DATABASE_URL/);
+  return report;
+}
+
+test("actual CLI JSON reports acknowledged history ID, policy and coverage with no mixed human stdout", () => {
+  const result = run(["--json", "--require-complete", "--suite", "Fixture suite"], "complete", "0");
+  assert.equal(result.status, 0);
+  assert.equal(result.stderr, "");
+  const report = jsonReport(result);
+  assert.equal(report.outcome, "completed");
+  assert.deepEqual(report.policy, { minimumPassRate: 0, requireComplete: true });
+  assert.equal(report.selectedSuites, 1);
+  assert.equal(report.recordedSuites, 1);
+  assert.equal(report.allSuitesPassed, true);
+  const row = report.suites[0];
+  assert.equal(row.suiteId, "s");
+  assert.equal(row.historyId, "fixture-history-s");
+  assert.equal(row.expectedTasks, 2);
+  assert.equal(row.availableTasks, 2);
+  assert.equal(row.missingTasks, 0);
+  assert.equal(row.unstartedTasks, 0);
+  assert.equal(row.verdict, "PASS");
+  assert.deepEqual(row.counts, { passed: 2, failed: 0, skipped: 0, errored: 0, modelCalls: 2 });
+  assert.equal(row.skipReason, null);
+  assert.ok(Number.isFinite(Date.parse(row.startedAt)) && Number.isFinite(Date.parse(row.finishedAt)));
+  assert.doesNotMatch(result.stdout, /fixture-evidence:|fixture-history:|provider|prompt|credential/);
+});
+
+test("actual CLI JSON distinguishes permissive exit zero from strict complete evidence", () => {
+  const partial = run(["--json"], "deleted");
+  assert.equal(partial.status, 0);
+  assert.equal(partial.stderr, "");
+  const report = jsonReport(partial);
+  assert.equal(report.allSuitesPassed, false);
+  assert.equal(report.suites[0].passRate, 1);
+  assert.equal(report.suites[0].verdict, "PARTIAL");
+  assert.equal(report.suites[0].missingTasks, 1);
+  assert.equal(report.suites[0].unstartedTasks, 0);
+  const ceiling = run(["--json", "--require-complete"], "ceiling");
+  assert.equal(ceiling.status, 1);
+  const strict = jsonReport(ceiling);
+  assert.equal(strict.suites[0].missingTasks, 0);
+  assert.equal(strict.suites[0].unstartedTasks, 1);
+  assert.equal(strict.suites[0].verdict, "FAIL");
+  const skipped = run(["--json"], "skipped");
+  assert.equal(skipped.status, 0);
+  const noEvidence = jsonReport(skipped);
+  assert.equal(noEvidence.suites[0].skipReason, "unconfigured-model");
+  assert.equal(noEvidence.suites[0].passRate, null);
+  assert.equal(noEvidence.suites[0].verdict, "NO_EVIDENCE");
+  assert.equal(noEvidence.allSuitesPassed, false);
+  const empty = run(["--json", "--require-complete"], "empty");
+  assert.equal(empty.status, 1);
+  const none = jsonReport(empty);
+  assert.equal(none.outcome, "no-suites");
+  assert.equal(none.selectedSuites, 0);
+  assert.equal(none.recordedSuites, 0);
+  assert.equal(none.allSuitesPassed, false);
+});
+
+test("actual CLI JSON usage/configuration errors report fixed outcome and never echo input values", () => {
+  const bad = run(["--json", "--PRIVATE_BAD_OPTION"]);
+  assert.equal(bad.status, 2);
+  assert.equal(jsonReport(bad).outcome, "invalid-options");
+  assert.doesNotMatch(bad.stdout + bad.stderr, /PRIVATE_BAD_OPTION/);
+  const invalid = run(["--json"], undefined, "PRIVATE_BAD_THRESHOLD");
+  assert.equal(invalid.status, 2);
+  assert.equal(jsonReport(invalid).outcome, "invalid-configuration");
+  assert.doesNotMatch(invalid.stdout + invalid.stderr, /PRIVATE_BAD_THRESHOLD/);
+  const unmatched = run(["--json", "--suite", "PRIVATE_UNMATCHED"], "complete");
+  assert.equal(unmatched.status, 2);
+  assert.equal(jsonReport(unmatched).outcome, "unmatched-suite");
+  assert.doesNotMatch(unmatched.stdout + unmatched.stderr, /PRIVATE_UNMATCHED/);
+});
+
+test("actual CLI JSON runtime errors fail closed, preserving only acknowledged history rows", () => {
+  const interrupted = run(["--json"], "runtime-error");
+  assert.equal(interrupted.status, 1);
+  const report = jsonReport(interrupted);
+  assert.equal(report.outcome, "runtime-error");
+  assert.equal(report.selectedSuites, 2);
+  assert.equal(report.recordedSuites, 1);
+  assert.equal(report.suites[0].historyId, "fixture-history-s");
+  assert.equal(report.allSuitesPassed, false);
+  assert.match(interrupted.stderr, /execution did not complete/);
+  const queryError = run(["--json"], "query-error");
+  assert.equal(queryError.status, 1);
+  const none = jsonReport(queryError);
+  assert.equal(none.selectedSuites, null);
+  assert.equal(none.recordedSuites, 0);
+  const noAck = run(["--json"], "no-ack");
+  assert.equal(noAck.status, 1);
+  const noAckReport = jsonReport(noAck);
+  assert.equal(noAckReport.selectedSuites, 1);
+  assert.equal(noAckReport.recordedSuites, 0);
+  assert.equal(noAckReport.allSuitesPassed, false);
 });
