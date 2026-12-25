@@ -21,6 +21,7 @@ import { detectRoutineRequest } from "@/lib/routine-intent";
 import { receiveChatCompletion } from "@/lib/chat-stream";
 import { receiveUnaryHandoff } from "@/lib/handoff-reply";
 import { attemptConsultation, consultationFailureMessages, consultationNotice, UNANSWERED_CONSULTATION_REQUEST, withConsultationFailure, type ConsultFailure } from "@/lib/consultation";
+import { realApprovalDecisionHistory } from "@/lib/approval-query";
 import { board } from "@/lib/board-payload";
 import { chatMessages, failureReply, maxDelegations, MEMORY_SYSTEM, notifyChannels, peersOf, quotaReply, readAttachments, recentTurns, recallMemories, requestTimeoutMs, requireBudget, savedSkillsBlock, vaultAuthorization, QuotaExceeded, streamTimeoutMs, type ChatAgent, type Peer, type Reply, type Turn } from "@/lib/board-core";
 
@@ -269,13 +270,18 @@ export function integrateMessages(chat: ModelMessage[], peer: Peer, question: st
  * Both reply paths use this, so a seat cannot ask around the breaker by which client asked it.
  */
 export async function approvalReply(workspaceId: string, agent: ChatAgent, title: string, detail: string): Promise<Reply> {
-  const decided = await db.select({ status: approvals.status }).from(approvals)
-    .where(and(eq(approvals.workspaceId, workspaceId), eq(approvals.agentId, agent.id), sql`${approvals.status} <> 'PENDING'`))
-    .orderBy(desc(approvals.createdAt)).limit(50);
+  const history = realApprovalDecisionHistory(workspaceId, agent.id);
+  const decided = await db.select({ status: approvals.status, consumedAt: approvals.consumedAt }).from(approvals)
+    .where(history.filter).orderBy(...history.order).limit(50);
   const breaker = denialBreaker(decided.map(r => r.status as ApprovalOutcome));
   if (breaker.tripped) {
-    await audit(workspaceId, agent.id, "approval.withheld", `${title}: ${breaker.reason ?? "denial breaker"}`);
-    return { content: `I stopped short of asking again: ${breaker.reason}, so I have not raised “${title}”. Nothing was done and nothing is waiting on you. Ask me directly when you want me to propose something.`, kind: "approval_withheld", metadata: { consecutive: breaker.consecutive, denials: breaker.denials, considered: breaker.considered, title } };
+    // Legacy terminal rows still count toward the refusal limit, but have no known chronology.
+    const chronologyUnknown = decided.some(r => r.consumedAt === null);
+    const reason = chronologyUnknown
+      ? "the recorded refusal history reached its limit (some decisions have no recorded decision time)"
+      : breaker.reason ?? "denial breaker";
+    await audit(workspaceId, agent.id, "approval.withheld", `${title}: ${reason}`);
+    return { content: `I stopped short of asking again: ${reason}, so I have not raised “${title}”. Nothing was done and nothing is waiting on you. Ask me directly when you want me to propose something.`, kind: "approval_withheld", metadata: { consecutive: breaker.consecutive, denials: breaker.denials, considered: breaker.considered, title, ...(chronologyUnknown ? { chronologyUnknown: true } : {}) } };
   }
   // Spec 40 — the approval is a token: bound to exactly this ask, expiring so a stale card never
   // decides. The verdict rules live in policy.ts and are tested there; this is the binding.
