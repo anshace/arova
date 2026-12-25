@@ -6,6 +6,7 @@ import { sandboxProvider } from "@/lib/sandbox";
 import { redactTarget } from "@/lib/channels";
 import { WORKER_STALE_MS, workerIsStale } from "@/lib/jobs";
 import { stalledJobPredicate, queueStatusCounts } from "@/lib/queue-status-sql";
+import { observedRunOwner } from "./queue-run-ownership.ts";
 import { countLongRunningRuns, longRunningRunPredicateAt } from "@/lib/run-age-observation";
 import { parseAllowlist } from "@/lib/policy";
 import { buildRegistry, type RegistryStats } from "@/lib/registry";
@@ -56,7 +57,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     db.select().from(agents).where(and(eq(agents.workspaceId, workspaceId), isNull(agents.deletedAt))).orderBy(agents.createdAt),
     db.select().from(messages).where(eq(messages.workspaceId, workspaceId)).orderBy(desc(messages.createdAt), desc(messages.id)).limit(MESSAGE_WINDOW + 1),
     db.select().from(routines).where(eq(routines.workspaceId, workspaceId)).orderBy(desc(routines.createdAt)),
-    db.select({ ...getTableColumns(runs), longRunning: longRunningPredicate.as("long_running") }).from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(RUN_WINDOW),
+    db.select({ ...getTableColumns(runs), longRunning: longRunningPredicate.as("long_running"), queueOwnership: observedRunOwner().as("queue_ownership") }).from(runs).where(eq(runs.workspaceId, workspaceId)).orderBy(desc(runs.startedAt)).limit(RUN_WINDOW),
     countLongRunningRuns(db, workspaceId, approvalNow),
     db.select().from(runSteps).where(eq(runSteps.workspaceId, workspaceId)).orderBy(desc(runSteps.createdAt)).limit(STEP_WINDOW),
     db.select().from(approvals).where(eq(approvals.workspaceId, workspaceId))

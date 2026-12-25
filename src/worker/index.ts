@@ -16,6 +16,7 @@ loadEnv({ path: ".env", quiet: true });
 
 import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
+import type { RunQueueClaim } from "@/lib/queue-run-ownership";
 import { claimJobSql } from "@/worker/claim";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
@@ -65,6 +66,10 @@ type JobRow = typeof jobs.$inferSelect;
  * first write, not a silent bug.
  */
 type RawJob = { id: string; workspace_id: string; kind: string; subject_id: string | null; payload: Record<string, unknown>; status: string; attempts: number; max_attempts: number; run_at: Date; lease_until: Date | null; worker_id: string | null; run_id: string | null; last_error: string | null; idempotency_key: string | null; created_by: string | null; created_at: Date; updated_at: Date };
+
+const runClaim = (job: JobRow, kind: RunQueueClaim["kind"]): RunQueueClaim => ({
+  jobId: job.id, workspaceId: job.workspaceId, workerId, attempt: job.attempts, kind,
+});
 
 const toJob = (r: RawJob): JobRow => ({
   id: r.id, workspaceId: r.workspace_id, kind: r.kind, subjectId: r.subject_id, payload: r.payload,
@@ -184,7 +189,7 @@ async function execute(job: JobRow) {
         : undefined;
       if (!await currentAttempt(job)) return;
       dispatchPossible = true;
-      const outcome = await executeRoutine(job.workspaceId, routine, new Date(), nextRun, manual);
+      const outcome = await executeRoutine(job.workspaceId, routine, new Date(), nextRun, manual, false, runClaim(job, job.kind));
       const finalStatus = await finalize(job, outcome);
       if (!finalStatus) return;
       // The tick marked the routine QUEUED when it enqueued this job; a dead-lettered or cancelled
@@ -203,7 +208,7 @@ async function execute(job: JobRow) {
       // answer, and the idempotency key makes a retried attempt return the run already on record.
       if (!await currentAttempt(job)) return;
       dispatchPossible = true;
-      const outcome = await runBrief(job.workspaceId, team, lead, payload.text, () => {}, () => false, "trigger", undefined, payload.key ?? `job:${job.id}`);
+      const outcome = await runBrief(job.workspaceId, team, lead, payload.text, () => {}, () => false, "trigger", undefined, payload.key ?? `job:${job.id}`, runClaim(job, "trigger_brief"));
       // The cooldown runs from the end of the work, not its start — the request path already gated
       // the fire; this refresh keeps a slow brief from letting the next webhook straight through.
       if (payload.triggerId) await db.update(triggers).set({ lastFiredAt: new Date() }).where(and(eq(triggers.id,payload.triggerId),eq(triggers.workspaceId,job.workspaceId),eq(triggers.teamId,team.id)));
@@ -288,7 +293,7 @@ async function execute(job: JobRow) {
           const system = await systemPromptFor(job.workspaceId, agent, []);
           const outcome = await runSuiteTasks(tasks, suite.callCeiling, async task => {
             if (!await queuedSuiteClaimCurrent(db, claim)) throw new Error("Scheduled suite ownership changed.");
-            return (await executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system })).outcome;
+            return (await executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system, queueClaim:runClaim(job,"eval_suite") })).outcome;
           });
           counts = outcome.counts;
           status = outcome.status;
