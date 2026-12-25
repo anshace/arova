@@ -5,9 +5,11 @@
  * actually asks — who exists, who owns them, what can they do, what did they last do, and what is
  * waiting on a human — without inventing a score or a health colour that the data does not support.
  *
- * Counts arrive as exact aggregates from SQL, not from the board's 60-row window, because a
- * registry that undercounts is worse than no registry.
+ * Run, routine and pending-decision counts arrive as exact SQL aggregates, not the board window.
+ * Static built-in tool grants use the same normalization and deny rules as execution; they are
+ * not a count of actual available runtime tools.
  */
+import { normaliseCapabilities, staticBuiltInGrants } from "./tools.ts";
 
 export type RegistryAgent = {
   id: string;
@@ -36,6 +38,7 @@ export type RegistryRow = {
   teamName: string | null;
   managerName: string | null;
   provider: string;
+  /** Static built-in grants after normalization and denials, not runtime availability. */
   tools: number;
   permissionMode: string;
   lastRunAt: string | null;
@@ -47,7 +50,6 @@ export type RegistryRow = {
 
 const EMPTY: RegistryStats = { lastRunAt: null, lastRunStatus: null, runCount: 0, pendingApprovals: 0, routineCount: 0 };
 const asIso = (value: Date | string) => (value instanceof Date ? value.toISOString() : new Date(value).toISOString());
-const capsOf = (raw: unknown): { tools?: unknown; permissionMode?: unknown } => (raw && typeof raw === "object" ? raw as { tools?: unknown; permissionMode?: unknown } : {});
 
 export function buildRegistry(
   agents: RegistryAgent[],
@@ -58,7 +60,7 @@ export function buildRegistry(
   const nameById = new Map(agents.map(a => [a.id, a.name]));
   return agents.map(agent => {
     const mine = stats.get(agent.id) ?? EMPTY;
-    const caps = capsOf(agent.capabilities);
+    const caps = normaliseCapabilities(agent.capabilities);
     return {
       id: agent.id,
       name: agent.name,
@@ -67,8 +69,8 @@ export function buildRegistry(
       teamName: agent.teamId ? teamName.get(agent.teamId) ?? null : null,
       managerName: agent.managerId ? nameById.get(agent.managerId) ?? null : null,
       provider: agent.provider,
-      tools: Array.isArray(caps.tools) ? caps.tools.length : 0,
-      permissionMode: typeof caps.permissionMode === "string" ? caps.permissionMode : "default",
+      tools: staticBuiltInGrants(caps).length,
+      permissionMode: caps.permissionMode,
       lastRunAt: mine.lastRunAt ? asIso(mine.lastRunAt) : null,
       lastRunStatus: mine.lastRunStatus,
       runCount: mine.runCount,

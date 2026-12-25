@@ -164,12 +164,17 @@ export function normaliseCapabilities(raw: unknown): Capabilities {
   };
 }
 
-export function resolveTools(caps: Capabilities, ctx: { hasTeam: boolean }): string[] {
+/** Normalized, static built-in grants: not a promise that a particular runtime can expose them. */
+export function staticBuiltInGrants(caps: Capabilities): string[] {
   const spec = new Map(TOOL_REGISTRY.map(t => [t.id, t]));
   return Array.from(new Set(caps.tools))
     .filter(id => spec.get(id)?.available)
-    .filter(id => (DELEGATION_IDS.includes(id) ? ctx.hasTeam : true))
     .filter(id => !caps.deniedTools.includes(id));
+}
+
+export function resolveTools(caps: Capabilities, ctx: { hasTeam: boolean }): string[] {
+  return staticBuiltInGrants(caps)
+    .filter(id => (DELEGATION_IDS.includes(id) ? ctx.hasTeam : true));
 }
 
 export function toolLabel(id: string): string {
