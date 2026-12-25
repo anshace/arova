@@ -47,6 +47,10 @@ try {
   ] as const;
   for(const [index,[ws,kind,subject,payload,createdBy]] of cases.entries())
     await pool.query("INSERT INTO jobs(id,workspace_id,kind,subject_id,payload,created_by) VALUES ($1,$2,$3,$4,$5,$6)",[id(100+index),ws,kind,subject,payload,createdBy]);
+  const skipDigest=id(51), skipJob=id(52);
+  await pool.query("INSERT INTO digests(id,workspace_id) VALUES ($1,$2)",[skipDigest,owner]);
+  await pool.query("INSERT INTO jobs(id,workspace_id,kind,subject_id,payload,created_by) VALUES ($1,$2,'digest',$3,$4,'tick')",
+    [skipJob,owner,skipDigest,{digestId:skipDigest}]);
   // Stop any HTTP transport before it can leave this process; a regression that attempts
   // a network request still fails the fixture, independently of job status.
   const denyFetch="data:text/javascript,"+encodeURIComponent('globalThis.fetch=async()=>{console.error("UNEXPECTED_FIXTURE_FETCH");throw Error("Fixture network disabled")}');
@@ -59,12 +63,16 @@ try {
   let all=false;
   for(let n=0;n<240;n++){
     const [r]=(await pool.query("SELECT count(*)::int AS n FROM jobs WHERE status='FAILED' AND attempts=1 AND last_error LIKE 'The queued subject or its references are unavailable%'")).rows;
-    if(r.n===cases.length){all=true;break;}
+    if(r.n===cases.length){
+      const [skip]=(await pool.query("SELECT status FROM jobs WHERE id=$1",[skipJob])).rows;
+      if(skip?.status==="SUCCEEDED"){all=true;break;}
+    }
     if(worker.exitCode!==null) break;
     await delay(100);
   }
   assert.equal(all,true,"every refused subject must be terminal on its first claim");
   worker.kill("SIGTERM");assert.equal(await closed,0);assert.doesNotMatch(logs,/UNEXPECTED_FIXTURE_FETCH/);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM events WHERE workspace_id=$1 AND type='digest.skipped'",[owner])).rows[0]?.n,1);
   const [evidence]=(await pool.query("SELECT (SELECT count(*) FROM runs)=0 AND (SELECT count(*) FROM model_usage)=0 AND (SELECT count(*) FROM channel_deliveries)=0 AND (SELECT count(*) FROM attention_items)=0 AND (SELECT last_checked_at IS NULL FROM watches WHERE id=$1) AND (SELECT last_sent_at IS NULL FROM digests WHERE id=$2) AS safe",[watch,digest])).rows;
   assert.equal(evidence.safe,true,"no provider, run, delivery, digest or watch activity");
   console.log("PASS scoped queue subjects: valid references resolve; 11 disabled, foreign, malformed or conflicting jobs refuse before work, with no provider attempts");

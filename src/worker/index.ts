@@ -372,8 +372,13 @@ async function execute(job: JobRow) {
       };
       const text = renderDigest(ws?.name ?? "workspace", facts, new Date());
       if (!channel) {
-        await db.insert(events).values({ workspaceId: job.workspaceId, agentId: null, type: "digest.skipped", detail: "No channel chosen for the digest — set one in Automations › Goals." });
-        await finalize(job, { status: "COMPLETED" });
+        // Record a deliberate non-delivery only for the attempt that actually finished.
+        await db.transaction(async tx => {
+          const [done] = await tx.update(jobs).set({ status: "SUCCEEDED", lastError: null, leaseUntil: null, updatedAt: new Date() })
+            .where(ownedAttempt(job)).returning({ id: jobs.id });
+          if (done) await tx.insert(events).values({ workspaceId: job.workspaceId, agentId: null,
+            type: "digest.skipped", detail: "No channel chosen for the digest — set one in Automations › Goals." });
+        });
         return;
       }
       const event = { kind: "digest" as const, title: "Morning digest", status: "SENT", summary: text };
