@@ -206,7 +206,7 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
       try {
         // A summons answers the question it was asked: it does not run a chain of its own, so
         // one brief stays inside the calls it planned no matter how the peer is configured.
-        answer = await consultPeer(workspaceId, leadSeat, peer, question2, { depth: NO_SUB_CONSULT, visited: [lead.id, ...summons.map(s => s.peer.id), peer.id], send: () => {}, signal, beforeRequest: requireRunning });
+        answer = await consultPeer(workspaceId, leadSeat, peer, question2, { depth: NO_SUB_CONSULT, ceiling: 0, visited: [lead.id, ...summons.map(s => s.peer.id), peer.id], send: () => {}, signal, beforeRequest: requireRunning });
       } catch {
         // A stop is not a gap in the org's answer, and it must not be stored as one.
         if (await checkStopped()) { await stopBrief(); return outcome; }
