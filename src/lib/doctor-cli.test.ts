@@ -88,3 +88,27 @@ test("unreadable environment file is reported without raw errors or automatic fi
     assert.deepEqual(readdirSync(dir), [".env.local"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("actual CLI checks enrollment without printing configured addresses or blocking existing owners", () => {
+  const env = { DATABASE_URL: "postgres://fixture.invalid/db", REQUIRE_SIGNIN: "1", AUTH_PROVIDERS: "google", GOOGLE_CLIENT_ID: "fixture", GOOGLE_CLIENT_SECRET: "fixture" };
+  for (const enrollment of [
+    {},
+    { AUTH_BOOTSTRAP_OWNER_EMAIL: "owner@PRIVATE.invalid", AUTH_ALLOWED_SIGNIN_EMAILS: "operator@PRIVATE.invalid, *_PRIVATE_TOKEN" },
+  ]) {
+    const values: Record<string, string> = { ...env };
+    for (const [name, value] of Object.entries(enrollment)) if (value !== undefined) values[name] = value;
+    for (const args of [["--env-only", "--json"], ["--env-only"]]) {
+      const result = run(values, args);
+      assert.equal(result.status, 0);
+      assert.equal(result.stderr, "");
+      assert.match(result.stdout, /owner-bootstrap/);
+      assert.match(result.stdout, /operator-enroll/);
+      assert.doesNotMatch(result.stdout, /private\.invalid|PRIVATE_TOKEN/i);
+      if (args.includes("--json")) {
+        const report = reportOf(result);
+        assert.equal(report.runtimeVerified, false);
+        assert.equal(report.blockers, 0);
+      }
+    }
+  }
+});
