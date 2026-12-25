@@ -11,7 +11,7 @@ import { completionText, ensureServedModel, estimateTokens, loadProfiles, reques
 import { DEFAULT_CAPABILITIES, TOOL_REGISTRY, normaliseCapabilities, planBlocks, resolveTools } from "@/lib/tools";
 import { decollide, extractJsonObject, normaliseRoster } from "@/lib/orchestration";
 import { MAX_MEMBERS, decollideOrg, normaliseOrg } from "@/lib/org";
-import { nextRunAt } from "@/lib/scheduler";
+import { nextRunAt, routineNextRunAt } from "@/lib/scheduler";
 import { schedulerIntervalSeconds, workerEnabled } from "@/lib/worker-config";
 import { removePerson, setPersonRole, type Actor } from "@/lib/auth-sessions";
 import { runSandboxCommand } from "@/lib/sandbox-run";
@@ -606,7 +606,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const agent = await ownedAgent(workspaceId, body.agentId);
     if (planBlocks("create_routine", normaliseCapabilities(agent.capabilities).permissionMode)) throw new Error(`${agent.name} is in plan mode: it can advise and propose, but not save routines. Switch its permission mode to act.`);
     const input = z.object({ name: z.string().trim().min(1).max(100), description: text, schedule: z.string().trim().min(1).max(120) }).parse(body);
-    const [routine] = await db.insert(routines).values({ workspaceId, agentId: agent.id, ...input, timezone: workspace.timezone, nextRunAt: nextRunAt(input.schedule, workspace.timezone, new Date()) }).returning();
+    const next = routineNextRunAt(input.schedule, workspace.timezone, new Date());
+    const [routine] = await db.insert(routines).values({ workspaceId, agentId: agent.id, ...input, timezone: workspace.timezone, nextRunAt: next }).returning();
     await db.insert(messages).values({ workspaceId, agentId: agent.id, role: "assistant", content: `Done — “${routine.name}” is on your schedule (${routine.schedule}). ${workerEnabled() ? "The always-on scheduler checks for due routines every " + schedulerIntervalSeconds() + " seconds while this server is running." : "The in-process scheduler is switched off on this server, so it fires only when an outside clock calls /api/cron or when you open the workspace."} Run now executes it immediately.` });
     await audit(workspaceId, agent.id, "routine.created", routine.name);
   } else if (["toggleRoutine", "deleteRoutine", "runRoutine"].includes(action)) {
@@ -619,7 +620,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       // It also resets the fatigue streak — a person who switched it back on has just fixed
       // something and gets the full ten-failure silence again before anything re-announces itself.
       const resume = !routine.enabled;
-      await db.update(routines).set({ enabled: resume, failStreak: resume ? 0 : routine.failStreak, nextRunAt: resume ? nextRunAt(routine.schedule, routine.timezone, new Date()) : null }).where(eq(routines.id, routine.id));
+      const next = resume ? routineNextRunAt(routine.schedule, routine.timezone, new Date()) : null;
+      await db.update(routines).set({ enabled: resume, failStreak: resume ? 0 : routine.failStreak, nextRunAt: next }).where(eq(routines.id, routine.id));
       await audit(workspaceId, routine.agentId, "routine.toggled", routine.name);
     }
     if (action === "deleteRoutine") { await db.delete(routines).where(and(eq(routines.id, routine.id), eq(routines.workspaceId, workspaceId))); await audit(workspaceId, routine.agentId, "routine.deleted", routine.name); }

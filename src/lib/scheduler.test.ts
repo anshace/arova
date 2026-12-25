@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { describeSchedule, isDue, missedIntervalMs, nextRunAt, parseSchedule } from "./scheduler.ts";
+import { describeSchedule, isDue, missedIntervalMs, nextRunAt, parseSchedule, routineNextRunAt } from "./scheduler.ts";
 
 const at = (iso: string) => new Date(iso);
 const utc = (d: Date | null) => (d ? d.toISOString() : null);
@@ -98,4 +98,14 @@ test("the labels the dialog has offered all resolve to a real schedule", () => {
   assert.deepEqual(parseSchedule("Every week"), { minute: 0, hour: 9, weekdays: [1], everyHours: null });
   assert.equal(parseSchedule("Every hour")?.everyHours, 1);
   assert.equal(describeSchedule("Every hour", "UTC"), "every hour");
+});
+
+test("enabling a routine requires a real next occurrence, unlike a preview", () => {
+  const now = at("2026-03-02T07:59:00Z");
+  assert.throws(() => routineNextRunAt("Every fortnight", "UTC", now), /schedule.*Every 6 hours/);
+  assert.throws(() => routineNextRunAt("Every 4 minutes", "UTC", now), /schedule/);
+  assert.throws(() => routineNextRunAt("Every hour", "Not/A_Zone", now), /time zone/);
+  assert.throws(() => routineNextRunAt("Every day at 8:00 AM", "", now), /time zone/);
+  assert.equal(utc(routineNextRunAt("Every day at 8:00 AM", "Asia/Kolkata", now)), "2026-03-03T02:30:00.000Z");
+  assert.equal(utc(routineNextRunAt("Every day at 2:30 AM", "America/New_York", at("2026-03-08T05:00:00Z"))), "2026-03-09T06:30:00.000Z");
 });

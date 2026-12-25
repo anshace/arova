@@ -132,6 +132,15 @@ export function nextRunAt(label: string, timeZone: string, after: Date | null): 
   return null;
 }
 
+/** A saved or resumed routine must have a real due time; nullable previews are not a write contract. */
+export function routineNextRunAt(label: string, timeZone: string, after: Date): Date {
+  // Interval math does not need a zone, but the UI needs one to display the first occurrence.
+  if (!timeZone || !partsOf(after, timeZone)) throw new Error("Choose a valid time zone for the routine, such as Asia/Kolkata.");
+  const next = nextRunAt(label, timeZone, after);
+  if (!next) throw new Error("Choose a supported schedule, such as Every 6 hours or Weekdays at 8:00 AM.");
+  return next;
+}
+
 export const isDue = (nextRun: Date | null, now: Date): boolean => !!nextRun && now.getTime() >= nextRun.getTime();
 
 /** Late is normal. Later than a whole interval means the app was closed and some runs never happened. */
