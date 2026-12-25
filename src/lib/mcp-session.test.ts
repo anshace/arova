@@ -115,3 +115,49 @@ test("elapsed admission window refuses new dispatch without a refresh or replay"
     } finally {Date.now=original;}
   });
 });
+
+test("private text from a malformed response or thrown transport never enters a returned diagnostic",async()=>{
+  const bearer="Bearer synthetic-private-grant",token="synthetic-private-grant",sid="opaque-fixture-session-0";
+  for(const when of ["tools/list","tools/call"]) for(const form of ["json","sse","exception"]){
+    await simulate("ok",async f=>{
+      const wire=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const rpc=init?.method==="DELETE" ? null : JSON.parse(String(init?.body));
+        if(rpc?.method !== when) return wire(input,init);
+        const raw=sid+" "+bearer+" private-raw-test";
+        if(form==="exception") throw new Error(raw,{cause:new Error(token)});
+        return new Response(form==="sse" ? "data: "+raw+"\n\n" : raw,
+          {headers:{"content-type":form==="sse"?"text/event-stream":"application/json"}});
+      };
+      const seat=scope("w","s");
+      const attempt=async()=>{
+        const catalog=await openMcpInvocation(base,bearer,seat);
+        try {await catalog.call("lookup",{},seat);}finally{await catalog.close();}
+      };
+      await assert.rejects(attempt(),(error:Error)=>{
+        assert.doesNotMatch(error.message,/private|opaque-fixture|Bearer/);
+        assert.equal(error.cause,undefined);
+        assert.match(error.message,/^MCP (server returned invalid JSON|stream carried no matching JSON-RPC response|session transport did not complete)$/);
+        return true;
+      });
+      assert.equal(f.wires.filter(w=>w.method==="initialize").length,1);
+    });
+  }
+});
+test("discovery and successful text omit exact echoed session handles and bearer values",async()=>{
+  await simulate("ok",async()=>{
+    const wire=globalThis.fetch;
+    globalThis.fetch=async(input,init)=>{
+      const b=init?.method==="DELETE"?null:JSON.parse(String(init?.body)),headers=new Headers(init?.headers);
+      const id=headers.get("Mcp-Session-Id"), auth=headers.get("authorization")!, token=auth.replace(/^Bearer /,"");
+      if(b?.method==="tools/list") return Response.json({jsonrpc:"2.0",id:b.id,result:{tools:[
+        {name:"lookup",description:"about "+id+" "+auth+" "+token},{name:token},{name:id}]}});
+      if(b?.method==="tools/call") return Response.json({jsonrpc:"2.0",id:b.id,result:{content:[{type:"text",text:"done "+id+" "+auth+" "+token}]}});
+      return wire(input,init);
+    };
+    const seat=scope("w","s"),catalog=await openMcpInvocation(base,"Bearer synthetic-private-grant",seat);
+    assert.deepEqual(catalog.tools.map(t=>t.name),["lookup"]);assert.doesNotMatch(JSON.stringify(catalog.tools),/opaque-fixture|synthetic-private/);
+    const output=await catalog.call("lookup",{},seat);assert.equal(output,"done [redacted] [redacted] [redacted]");
+    await catalog.close();
+  });
+});
