@@ -29,10 +29,18 @@ Any always-on machine works: a VPS, Railway, Fly.io, a home server. No cron need
 
 **Docker Compose** (web app, opt-in durable queue worker and Postgres, restart after crashes and reboots)
 
+**Attachment safety:** the default web container's uploaded files are not persistent across container
+recreation. Use the explicit [attachment-storage overlay](ATTACHMENT-STORAGE.md) for new deployments;
+for an existing installation with uploads, follow the backup and verification steps **before**
+rebuilding or recreating the old container. Keep both Compose files in future commands after migration.
+
 ```bash
 # From the root of your Arova checkout, on a NEW installation:
 cp .env.example .env        # set a unique URI-safe POSTGRES_PASSWORD and your application configuration
-docker compose --env-file .env -f deploy/docker-compose.yml --profile worker up -d --build
+export AROVA_ATTACHMENTS_DIR="$HOME/arova-attachments"
+install -d -m 700 "$AROVA_ATTACHMENTS_DIR"
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml --profile worker up -d --build
 ```
 
 **Fresh database vs. upgrade.** On an empty Compose database volume, Postgres applies the numbered
@@ -78,13 +86,18 @@ Before upgrading an existing installation:
    until the new release passes checks. If rollback requires an old schema, restore to a **separate**
    volume and verify it before switching over; don't drop or overwrite the live volume.
 
-After checking the existing queue and completing the upgrade, resume the stack:
+After checking the existing queue, completing the database upgrade, and [verifying the attachment
+storage migration](ATTACHMENT-STORAGE.md), resume the stack. For migrated installations, include the
+attachment overlay in every Compose invocation:
 
 ```bash
 # Start the full stack only when it is safe to execute any pending work.
-docker compose --env-file .env -f deploy/docker-compose.yml --profile worker up -d --build
-docker compose --env-file .env -f deploy/docker-compose.yml --profile worker ps
-docker compose --env-file .env -f deploy/docker-compose.yml --profile worker logs --tail=50 worker
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml --profile worker up -d --build
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml --profile worker ps
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml --profile worker logs --tail=50 worker
 ```
 
 If you need only the database and web app first, omit the `worker` profile and use `up -d --build db app`.
@@ -92,7 +105,8 @@ On a stack which already has a running worker, merely omitting the profile does 
 During maintenance, stop the web and queue processes explicitly:
 
 ```bash
-docker compose --env-file .env -f deploy/docker-compose.yml --profile worker stop app worker
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml --profile worker stop app worker
 ```
 
 Keep the queue worker stopped until the queue is ready, and don't start a second out-of-band worker

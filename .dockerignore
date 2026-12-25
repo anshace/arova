@@ -6,3 +6,5 @@ node_modules
 *.pptx
 vibe_images
 .impeccable
+# Runtime upload bytes are private data, not image build inputs.
+.data/

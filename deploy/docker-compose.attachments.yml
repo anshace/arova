@@ -1,0 +1,16 @@
+# Opt in only after creating/restoring and verifying the existing host directory.
+# Merge with deploy/docker-compose.yml; see docs/ATTACHMENT-STORAGE.md.
+x-attachment-storage: &attachment-storage
+  type: bind
+  source: "${AROVA_ATTACHMENTS_DIR:?Set AROVA_ATTACHMENTS_DIR to the existing verified attachment directory}"
+  target: /app/.data/attachments
+  bind:
+    create_host_path: false
+
+services:
+  app:
+    volumes: [*attachment-storage]
+    command: ["sh", "-c", "node scripts/attachments-check.ts && exec node node_modules/next/dist/bin/next start"]
+  worker:
+    volumes: [*attachment-storage]
+    command: ["sh", "-c", "node scripts/attachments-check.ts && exec node --import ./scripts/worker-hooks.mjs src/worker/index.ts"]
