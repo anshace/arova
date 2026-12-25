@@ -5,6 +5,7 @@ import path from "node:path";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
+import { MAX_UPLOAD_BODY_BYTES, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES, readBoundedMultipart } from "@/lib/multipart-body";
 
 export const dynamic = "force-dynamic";
 
@@ -15,8 +16,6 @@ export const dynamic = "force-dynamic";
  * carries the bytes, and a ref is only usable by the workspace that uploaded it.
  */
 const writeBuckets: Map<string, Bucket> = ((globalThis as { __arovaUploadBuckets?: Map<string, Bucket> }).__arovaUploadBuckets ??= new Map());
-const MAX_FILE = 10 * 1024 * 1024;
-const MAX_FILES = 4;
 const ALLOWED = [/^image\/(png|jpeg|webp|gif)$/, /^text\//, /^application\/(json|csv|xml)/];
 const VISIBLE_NAME = /^[\w .()\-]{1,120}$/;
 
@@ -29,15 +28,15 @@ export async function POST(request: NextRequest) {
   if (!expected.ok) return NextResponse.json({ code: expected.code, error: expected.error }, { status: expected.status });
   if (!allowWrite(writeBuckets, workspaceId, { burst: 10, perMinute: 60 }).ok) return NextResponse.json({ error: "That is a lot of uploads at once — try again shortly." }, { status: 429 });
 
-  const form = await request.formData().catch(() => null);
-  if (!form) return NextResponse.json({ error: "The body must be multipart form data." }, { status: 400 });
-  const files = form.getAll("files").filter((f): f is File => f instanceof File);
+  const admitted = await readBoundedMultipart(request, MAX_UPLOAD_BODY_BYTES);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The multipart upload is over the 41 MiB request cap." : "The body must be valid multipart form data." }, { status: admitted.status });
+  const files = admitted.form.getAll("files").filter((f): f is File => f instanceof File);
   if (!files.length) return NextResponse.json({ error: "No files were sent." }, { status: 400 });
-  if (files.length > MAX_FILES) return NextResponse.json({ error: `At most ${MAX_FILES} files per message.` }, { status: 400 });
+  if (files.length > MAX_UPLOAD_FILES) return NextResponse.json({ error: `At most ${MAX_UPLOAD_FILES} files per message.` }, { status: 400 });
 
   const refs: { id: string; name: string; mime: string; size: number }[] = [];
   for (const file of files) {
-    if (file.size > MAX_FILE) return NextResponse.json({ error: `${file.name} is over the 10 MB cap.` }, { status: 413 });
+    if (file.size > MAX_UPLOAD_FILE_BYTES) return NextResponse.json({ error: `${file.name} is over the 10 MB cap.` }, { status: 413 });
     if (!ALLOWED.some(re => re.test(file.type))) return NextResponse.json({ error: `${file.name}: ${file.type || "unknown type"} is not an image or readable text this server accepts.` }, { status: 415 });
     if (!VISIBLE_NAME.test(file.name)) return NextResponse.json({ error: `${file.name}: the name carries characters this server refuses.` }, { status: 400 });
     const id = randomUUID();

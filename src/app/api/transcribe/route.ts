@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
+import { MAX_AUDIO_BODY_BYTES, MAX_AUDIO_BYTES, readBoundedMultipart } from "@/lib/multipart-body";
 
 export const dynamic = "force-dynamic";
 
@@ -14,7 +15,6 @@ export const dynamic = "force-dynamic";
  * exactly what is missing.
  */
 const writeBuckets: Map<string, Bucket> = ((globalThis as { __arovaTranscribeBuckets?: Map<string, Bucket> }).__arovaTranscribeBuckets ??= new Map());
-const MAX_AUDIO = 15 * 1024 * 1024;
 
 export async function POST(request: NextRequest) {
   if (!sameOrigin(request.headers.get("origin"), request.nextUrl.host)) return NextResponse.json({ error: "Cross-origin transcription is refused." }, { status: 403 });
@@ -30,10 +30,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: `No transcription provider is configured on this server${!base ? " — set TRANSCRIBE_BASE_URL" : ""}${!process.env.TRANSCRIBE_API_KEY ? `${!base ? " and " : " — set "}TRANSCRIBE_API_KEY` : ""}. The microphone stays off until one exists.` }, { status: 501 });
   }
 
-  const form = await request.formData().catch(() => null);
-  const audio = form?.get("audio");
+  const admitted = await readBoundedMultipart(request, MAX_AUDIO_BODY_BYTES);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The multipart recording is over the 16 MiB request cap." : "The body must be multipart form data with an `audio` file." }, { status: admitted.status });
+  const audio = admitted.form.get("audio");
   if (!(audio instanceof File)) return NextResponse.json({ error: "The body must be multipart form data with an `audio` file." }, { status: 400 });
-  if (audio.size > MAX_AUDIO) return NextResponse.json({ error: "That recording is over the 15 MB cap — dictation is for messages, not lectures." }, { status: 413 });
+  if (audio.size > MAX_AUDIO_BYTES) return NextResponse.json({ error: "That recording is over the 15 MB cap — dictation is for messages, not lectures." }, { status: 413 });
 
   const upstream = new FormData();
   upstream.append("file", audio, audio.name || "dictation.webm");
