@@ -53,6 +53,12 @@ The web process retains the scheduled clock; the `worker` service runs the queue
 no ports. It is gated behind the `worker` profile: with no profile enabled, `docker compose up` starts
 only `db` and `app`, so older deployments do not activate a queue consumer unexpectedly. Both wait
 for the database's startup healthcheck, including the queue and heartbeat tables.
+The web image's healthcheck calls `/api/ready`: this returns 200 only when the current application's
+declared public tables and columns are visible in PostgreSQL. It returns 503 for an incomplete,
+unreachable or slow database, with a short probe deadline and generic boolean response. The older
+`/api/health` connectivity check remains available. Readiness is not a migration tool, full constraint
+or type audit, attachment integrity check, or proof that a model provider or worker is functioning.
+
 The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
 in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
 SIGTERM. Jobs still marked `RUNNING` after the lease expiry need inspection: do not blindly replay
