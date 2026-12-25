@@ -12,7 +12,7 @@ const time="2026-12-25 00:00:00.123456+00";
 const reply:Reply={content:"Synthetic answer",kind:"message",metadata:{provider:"fixture"}};
 const refs={agentId:seat,messageId:target};
 type Row={id:string;workspaceId:string;agentId:string;role:string;content:string;kind:string;createdAt:string};
-function fixture(options:{paused?:boolean;missing?:boolean;loseBeforeDispatch?:boolean;failInsert?:boolean;lostSuccessAck?:boolean}={}){
+function fixture(options:{paused?:boolean;missing?:boolean;loseBeforeDispatch?:boolean;failInsert?:boolean;lostSuccessAck?:boolean;failUncertainWrite?:boolean;failSuccessWrite?:boolean}={}){
   const job={id:jobId,workspaceId:ws,kind:"inbox_message",status:"RUNNING",workerId:claim.workerId,attempts:claim.attempt,lastError:null as string|null};
   const rows:Row[]=[
     {id:lower,workspaceId:ws,agentId:seat,role:"assistant",content:"same-time prior",kind:"message",createdAt:time},
@@ -57,20 +57,32 @@ function fixture(options:{paused?:boolean;missing?:boolean;loseBeforeDispatch?:b
     if(sql.startsWith('insert into "messages"')){
       if(options.failInsert)throw Error("synthetic late persistence failure");
       const [workspaceId,agentId,role,content,kind,metadata]=params;
-      replies.push({workspaceId,agentId,role,content,kind,metadata:JSON.parse(String(metadata))});return {rows:[]};
+      replies.push({workspaceId,agentId,role,content,kind,metadata:JSON.parse(String(metadata))});return {rows:[["88000000-0000-4000-8000-000000000031"]]};
     }
     if(sql.startsWith('update "jobs"')){
       if(!owns(params.slice(-6)))return {rows:[]};
       const field=(name:string)=>params[Number(sql.match(new RegExp('"'+name+'" = \\$(\\d+)'))?.[1])-1];
-      const status=String(field("status"));job.status=status;job.lastError=field("last_error") as string|null;
-      if(options.lostSuccessAck&&status==="SUCCEEDED")throw Error("synthetic lost terminal acknowledgement");
+      const status=String(field("status"));
+      if(options.failSuccessWrite && status==="SUCCEEDED") throw Error("synthetic failure updating the terminal claim");
+      if(options.failUncertainWrite && status==="FAILED") throw Error("synthetic failure recording uncertainty");
+      job.status=status;job.lastError=field("last_error") as string|null;
       return {rows:[[job.id]]};
     }
     throw Error("Unexpected synthetic inbox worker SQL");
   });
+  const database = Object.assign(Object.create(proxy), {
+    async transaction<T>(fn: (tx: typeof proxy) => Promise<T>) {
+      const saved = structuredClone(job), length = replies.length;
+      let result: T;
+      try { result = await fn(proxy); }
+      catch (err) { Object.assign(job, saved); replies.length = length; throw err; }
+      if (options.lostSuccessAck) throw Error("synthetic lost commit acknowledgement");
+      return result;
+    },
+  });
   const history:Turn[][]=[];
   const run=(provided:unknown=refs,subject:string|null=seat,answer?:()=>Promise<Reply>)=>runBoundInboxJob(
-    proxy as unknown as Parameters<typeof runBoundInboxJob>[0],claim,subject,provided,async(agent,turns)=>{
+    database as Parameters<typeof runBoundInboxJob>[0],claim,subject,provided,async(agent,turns)=>{
       dispatches++;assert.equal(agent.id,seat);assert.equal(agent.workspaceId,ws);history.push(turns);
       return answer?answer():reply;
     });
@@ -108,4 +120,18 @@ test("lost ownership refuses before dispatch; uncertain dispatch or persistence 
   const late=fixture({failInsert:true});assert.equal(await late.run(),"uncertain");assert.equal(late.job.status,"FAILED");assert.equal(late.replies.length,0);
   const ack=fixture({lostSuccessAck:true});assert.equal(await ack.run(),"uncertain");assert.equal(ack.job.status,"SUCCEEDED");assert.equal(ack.replies.length,1);
   assert.equal(await ack.run(),"not-owned");assert.equal(ack.dispatches(),1);
+});
+
+test("late ownership change and failed completion cannot leave an orphaned assistant reply", async () => {
+  const changed=fixture();
+  assert.equal(await changed.run(refs,seat,async()=>{ changed.job.attempts++;return reply; }),"uncertain");
+  assert.equal(changed.replies.length,0);assert.equal(changed.job.status,"RUNNING");
+  assert.equal(await changed.run(),"not-owned");assert.equal(changed.dispatches(),1);
+  const refused=fixture({failSuccessWrite:true});
+  assert.equal(await refused.run(),"uncertain");assert.equal(refused.job.status,"FAILED");assert.equal(refused.replies.length,0);
+  assert.equal(await refused.run(),"not-owned");assert.equal(refused.dispatches(),1);
+  const unavailable=fixture({failInsert:true,failUncertainWrite:true});
+  assert.equal(await unavailable.run(),"uncertain");
+  assert.equal(unavailable.job.status,"RUNNING");assert.equal(unavailable.replies.length,0);
+  assert.equal(unavailable.dispatches(),1);
 });
