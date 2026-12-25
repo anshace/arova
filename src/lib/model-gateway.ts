@@ -456,6 +456,9 @@ export type CompletionRequest = {
   stream: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** For durable routines: recheck exact ownership before each outgoing request. No retry
+   * after a transport error or a transient response with an uncertain external outcome. */
+  admitTransport?: (kind: "catalog" | "completion") => Promise<boolean>;
   tools?: ToolDefinition[];
   /** Aborted when the reader leaves, so a stopped reply stops spending tokens. */
   signal?: AbortSignal;
@@ -465,12 +468,16 @@ export type CompletionRequest = {
  * Bounded retries for the transient class only (429/5xx/network/timeout). A stream that
  * already started yielding text is never retried: replaying it would duplicate output.
  */
-export async function requestCompletion({ profile, messages, maxTokens = 800, stream, timeoutMs = 45000, fetchImpl, tools, signal }: CompletionRequest): Promise<Response> {
+export async function requestCompletion({ profile, messages, maxTokens = 800, stream, timeoutMs = 45000, fetchImpl, tools, signal, admitTransport }: CompletionRequest): Promise<Response> {
   const doFetch = fetchImpl ?? fetch;
   // The configured model is only a guess when the owner pointed a vendor at a different gateway.
   // Proving it against the gateway's own catalogue costs one cached request and prevents a 404 on
   // the user's first message. Tests pass fetchImpl, so they never touch the network.
-  const active = fetchImpl ? profile : (await ensureServedModel(profile, { signal })).profile;
+  const catalogFetch: typeof fetch | undefined = admitTransport ? async (url, init) => {
+    if (!await admitTransport("catalog")) throw new Error("The routine no longer owns its request.");
+    return doFetch(url,init);
+  } : undefined;
+  const active = fetchImpl ? profile : (await ensureServedModel(profile, { signal, fetchImpl:catalogFetch })).profile;
   const key = apiKeyFor(active.name);
   if (!key) throw new Error(`${active.label} is selected, but its server API key is not configured.`);
   const endpoint = buildEndpoint(active.base);
@@ -490,6 +497,7 @@ export async function requestCompletion({ profile, messages, maxTokens = 800, st
     forcedWait = null;
     const body = JSON.stringify(completionPayload({ profile: effective, messages, maxTokens, stream, requestUsage, tools }));
     let response: Response;
+    if (admitTransport && !await admitTransport("completion")) throw new Error("This routine no longer owns its model request.");
     try {
       response = await doFetch(endpoint, {
         method: "POST",
@@ -500,6 +508,7 @@ export async function requestCompletion({ profile, messages, maxTokens = 800, st
     } catch (error) {
       // A stopped caller is not a transient failure: retrying would spend the same budget again.
       if (signal?.aborted) throw error;
+      if (admitTransport) throw new Error("The provider response was not confirmed; the request will not be replayed.");
       lastError = error instanceof Error ? error.name : "network error";
       continue;
     }
@@ -510,12 +519,14 @@ export async function requestCompletion({ profile, messages, maxTokens = 800, st
       const detail = truncate(await response.text().catch(() => ""));
       if (/model/i.test(detail) && /(not found|not available|does not exist|unknown|unavailable)/i.test(detail)) {
         catalogRetry = true;
-        const resolved = await ensureServedModel(effective, { force: true, signal });
+        const resolved = await ensureServedModel(effective, { force: true, signal, fetchImpl:catalogFetch });
         if (resolved.profile.model !== effective.model) { effective = resolved.profile; continue; }
       }
       throw new Error(`${effective.label} returned 404${detail ? `: ${detail}` : ""}`);
     }
     lastError = `HTTP ${response.status}`;
+    if (admitTransport && (response.status === 429 || response.status >= 500))
+      throw new Error(`The provider returned HTTP ${response.status}; the routine will not replay this request.`);
     // A server that rejects the stream_options field gets one retry of the same request
     // without it — losing the usage frame, not the user's message.
     if (requestUsage && (response.status === 400 || response.status === 422)) {

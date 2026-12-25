@@ -1,4 +1,5 @@
 import { isOwnerBoardAction } from "./board-action-permissions.ts";
+import { cancelRecordedRun } from "./routine-run-ownership.ts";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -652,9 +653,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       }
       else if (inFlight.has(routine.id)) throw new Error(`${routine.name} is already running. Wait for it to finish.`);
       else {
-        // The scheduler claims by setting lastStatus; Run now takes the same claim so a click and a
-        // tick, or two clicks in two processes, cannot both execute this routine.
-        if (!(await drizzleRunStore.claimRoutine(workspaceId, routine.id))) throw new Error(`${routine.name} is already running. Wait for it to finish.`);
+        // executeRoutine atomically claims its exact new run before dispatch.
         inFlight.add(routine.id);
         // Real execution: the same code path the scheduler uses, held open until the model answers so the
         // run row, the thread message and the board you get back all show the true outcome.
@@ -667,21 +666,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     }
   } else if (action === "cancelRun") {
     const runId = uuid.parse(body.runId);
-    const [run] = await db.select().from(runs).where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId))).limit(1);
-    if (!run) throw new Error("Run not found");
-    if (["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(run.status)) throw new Error("This run has already finished.");
-    // Name what actually happened before the stop. The old sentence claimed nothing external had
-    // run even after a model call or a sandbox command had already been made.
-    const steps = await db.select({ title: runSteps.title }).from(runSteps).where(eq(runSteps.runId, run.id));
-    const began = steps.map(s => s.title).filter(title => !["Claimed", "Started", "Run cancelled", "Missed the scheduled instant"].includes(title));
-    const summary = began.length
-      ? `Cancelled by user after: ${began.slice(-3).join(", ")}. Nothing further will run; what already ran is in this run's steps.`
-      : "Cancelled by user. No external actions were performed.";
-    const [cancelled] = await db.update(runs).set({ status: "CANCELLED", completedAt: new Date(), summary })
-      .where(and(eq(runs.id, run.id), eq(runs.status, "RUNNING"))).returning();
-    if (!cancelled) throw new Error("This run finished before the stop landed. Nothing was left running.");
-    await db.insert(runSteps).values({ workspaceId, runId: run.id, title: "Run cancelled", detail: summary, status: "CANCELLED" });
-    await audit(workspaceId, run.agentId, "run.cancelled", run.title);
+    await cancelRecordedRun(db, workspaceId, runId);
   } else if (action === "decideApproval") {
     const approvalId = uuid.parse(body.approvalId);
     const decision = z.enum(["APPROVED", "REJECTED"]).parse(body.decision);

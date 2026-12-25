@@ -15,7 +15,7 @@ test("the expected table list is exactly the tables the numbered migrations crea
     "channels", "connections", "credentials", "delegations", "digests", "eval_results", "eval_suites",
     "eval_tasks", "events", "external_effects", "goals", "jobs", "memberships", "memories",
     "messages", "model_usage", "push_subscriptions", "research_findings", "research_projects", "research_sources",
-    "routines", "run_queue_attempts", "run_steps", "runs", "sandboxes", "scheduler_heartbeats", "sessions",
+    "routine_run_claims", "routines", "run_queue_attempts", "run_steps", "runs", "sandboxes", "scheduler_heartbeats", "sessions",
     "skill_versions", "skills", "suite_runs", "teams", "tool_calls", "triggers", "users", "watches",
     "worker_heartbeats", "workspaces",
   ]);

@@ -10,7 +10,6 @@ export type FinishResult = "updated" | "already-finished";
 /** What the contract needs. Tests use a one-method fake; the app uses the Drizzle store. */
 export type RunStore = {
   finishIfRunning(runId: string, status: string, summary: string, completedAt: Date): Promise<boolean>;
-  claimRoutine(workspaceId: string, routineId: string): Promise<boolean>;
 };
 
 /** Returns "already-finished" without touching a row that a cancel (or a competing finish) owns. */

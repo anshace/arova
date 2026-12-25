@@ -1,14 +1,11 @@
-import { withRunAttempt, type RunQueueClaim } from "./queue-run-ownership.ts";
+import type { RunQueueClaim } from "./queue-run-ownership.ts";
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { digests, evalSuites, messages, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
-import { audit } from "@/lib/audit";
+import { digests, evalSuites, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
 import { occurrenceKey } from "@/lib/jobs";
-import { finishRun } from "@/lib/run-contract";
-import { drizzleRunStore } from "@/lib/run-contract-drizzle";
+import { admitRoutineDispatch, settleRoutineRun, startRoutineRun } from "./routine-run-ownership.ts";
 import { missedIntervalMs, nextRunAt, parseSchedule } from "@/lib/scheduler";
-import { nextFatigue } from "@/lib/fatigue";
 import { completionText, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson } from "@/lib/model-gateway";
 import { overQuota, recordUsage } from "@/lib/budget";
 import { normaliseCapabilities, tokenBudgetFor } from "@/lib/tools";
@@ -88,8 +85,8 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const schedule = parseSchedule(routine.schedule);
     const missed = schedule && routine.nextRunAt ? missedIntervalMs(schedule, routine.nextRunAt, now) : false;
     const claim = (executor: Pick<typeof db, "update">) => executor.update(routines)
-      .set({ lastRunAt: now, nextRunAt: next, lastStatus: queueLive ? "QUEUED" : "RUNNING" })
-      .where(and(eq(routines.id, routine.id), lte(routines.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
+      .set({ lastRunAt: now, nextRunAt: next, lastStatus: "QUEUED" })
+      .where(and(eq(routines.id, routine.id), eq(routines.workspaceId,workspaceId), sql`${routines.lastStatus} is distinct from 'RUNNING'`, lte(routines.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (queueLive) {
       // The occurrence instant is the idempotency key: however many ticks race, one job row exists
@@ -231,41 +228,19 @@ async function markWorkerStarted() {
 }
 
 /** One scheduled execution: a real run, real steps, and the answer posted into the agent's thread. */
-export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false, queueClaim?: RunQueueClaim): Promise<{ runId: string; status: string; summary: string }> {
-  const [run] = await withRunAttempt(db, workspaceId, queueClaim, tx => tx.insert(runs).values({ workspaceId, agentId: routine.agentId, routineId: routine.id, title: routine.name, status: "RUNNING", summary: manual ? "Started by you with Run now" : missed ? "The scheduled instant was missed; this is the single catch-up." : `Scheduled for ${startedAt.toISOString()}`, initiator: manual ? "person" : "routine", idempotencyKey: manual?.idempotencyKey, startedAt }).returning());
-  let outcome = { runId: run.id, status: "RUNNING", summary: "" };
+export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false, queueClaim?: RunQueueClaim): Promise<{ runId: string; status: string; summary: string; retryAllowed?:boolean }> {
+  const run = await startRoutineRun(db, workspaceId, routine, { workspaceId, agentId: routine.agentId, routineId: routine.id, title: routine.name, status: "RUNNING", summary: manual ? "Started by you with Run now" : missed ? "The scheduled instant was missed; this is the single catch-up." : `Scheduled for ${startedAt.toISOString()}`, initiator: manual ? "person" : "routine", idempotencyKey: manual?.idempotencyKey, startedAt }, queueClaim);
+  const identity = { workspaceId, routineId:routine.id, runId:run.id };
+  let dispatchAdmitted=false;
+  let outcome = { runId: run.id, status: "RUNNING", summary: "", retryAllowed:true };
   let agentName = "";
   let teamId: string | null = null;
   const step = (title: string, detail = "") => db.insert(runSteps).values({ workspaceId, runId: run.id, title, detail });
-  const finish = async (status: string, summary: string): Promise<{ runId: string; status: string; summary: string }> => {
-    const storedSummary = missed ? `Missed the scheduled slot; caught up once. ${summary}`.slice(0, 280) : summary;
-    // A cancel that already landed wins: the run row is only ours while it is still RUNNING.
-    const stored = await finishRun(drizzleRunStore, run.id, status, storedSummary);
-    if (stored === "already-finished") {
-      if (!manual) await db.update(routines).set({ lastStatus: "CANCELLED" }).where(eq(routines.id, routine.id));
-      return { runId: run.id, status: "CANCELLED", summary: "Cancelled by a person while this run was in flight. Nothing further was sent; what already ran is in its steps." };
-    }
-    outcome = { runId: run.id, status, summary: storedSummary };
-    void notifyChannels(workspaceId, teamId, { kind: "run", title: routine.name, status, summary: storedSummary, agentName, runId: run.id });
-    if (manual) {
-      // A person pressing Run now neither moves the schedule nor counts toward the fatigue streak.
-      await db.update(routines).set({ lastStatus: status, lastRunAt: new Date() }).where(eq(routines.id, routine.id));
-      await audit(workspaceId, routine.agentId, "routine.ran", `${routine.name}: ${status.toLowerCase()} (run now)`);
-      return outcome;
-    }
-    // The fatigue rule: one message on the first failure after a success, silence through the
-    // streak, and ten in a row switches the routine off — an expired key fires cleanly forever,
-    // and only switching off, and saying so, ends it.
-    const f = nextFatigue(status, routine.failStreak, true);
-    await db.update(routines).set({ lastStatus: status, nextRunAt: nextRun ?? routine.nextRunAt, failStreak: f.streak, ...(f.off ? { enabled: false } : {}) }).where(eq(routines.id, routine.id));
-    await audit(workspaceId, routine.agentId, "routine.ran", `${routine.name}: ${status.toLowerCase()}`);
-    if (f.message === "first") {
-      await db.insert(messages).values({ workspaceId, agentId: routine.agentId, role: "assistant", content: `${routine.name} did not produce an answer: ${storedSummary} This is the first failure since it last worked, so it is reported once. Nine more in a row and the routine switches itself off.`, kind: "message", metadata: { fatigue: "first", routineId: routine.id, runId: run.id, scheduled: true } });
-    }
-    if (f.message === "final") {
-      await db.insert(messages).values({ workspaceId, agentId: routine.agentId, role: "assistant", content: `${routine.name} has failed ${f.streak} runs in a row, so it is switched off and nothing more will fire. Last failure: ${storedSummary} Fix what it needs — a paused seat, a missing key, the daily budget — then switch it back on.`, kind: "message", metadata: { fatigue: "final", routineId: routine.id, runId: run.id, scheduled: true } });
-      await audit(workspaceId, routine.agentId, "routine.fatigued", `${routine.name}: switched off after ${f.streak} consecutive failures`);
-    }
+  const finish = async (status: string, summary: string, reply?: {content:string;metadata:Record<string,unknown>}) => {
+    const storedSummary=missed ? `Missed the scheduled slot; caught up once. ${summary}`.slice(0,280) : summary;
+    const result=await settleRoutineRun(db,identity,routine,{status,summary:storedSummary,manual:!!manual,nextRun,reply});
+    outcome={runId:run.id,status:result.status,summary:result.summary,retryAllowed:!dispatchAdmitted && result.status!=="UNKNOWN"};
+    if(result.stored)void notifyChannels(workspaceId,teamId,{kind:"run",title:routine.name,status,summary:storedSummary,agentName,runId:run.id});
     return outcome;
   };
   await step(manual ? "Started" : "Claimed", manual ? "Run now" : `${routine.schedule} · ${routine.timezone}`);
@@ -274,7 +249,7 @@ export async function executeRoutine(workspaceId: string, routine: typeof routin
     const agent = await ownedAgent(workspaceId, routine.agentId);
     agentName = agent.name;
     teamId = agent.teamId;
-    await db.update(runs).set({ agentVersionId: await ensureAgentVersion(agent) }).where(eq(runs.id, run.id));
+    await db.update(runs).set({ agentVersionId: await ensureAgentVersion(agent) }).where(and(eq(runs.id,run.id),eq(runs.workspaceId,workspaceId)));
     if (agent.status !== "ACTIVE") return finish("FAILED", `${agent.name} is paused, so the schedule did not run. Resume the agent to continue.`);
     const profile = resolveForAgent(agent.provider, loadProfiles());
     if (!profile.configured) return finish("FAILED", `${profile.label} has no key on this server, so nothing was executed.`);
@@ -284,20 +259,25 @@ export async function executeRoutine(workspaceId: string, routine: typeof routin
     const task = `${routine.description}
 
 (This is a scheduled run of "${routine.name}", not a message from the user. Answer it directly; state anything you could not verify.)`;
-    await step("Calling the model", profile.label);
     const peers = await peersOf(workspaceId, agent);
-    const response = await requestCompletion({ profile, messages: [{ role: "system", content: await systemPromptFor(workspaceId, agent, peers) }, ...history.filter(m => m.role === "user" || m.role === "assistant").slice(-8).map(m => ({ role: m.role, content: m.content })), { role: "user", content: task }], maxTokens: tokenBudgetFor(caps), stream: false, timeoutMs: requestTimeoutMs() });
+    const system = await systemPromptFor(workspaceId, agent, peers);
+    const response = await requestCompletion({ profile, admitTransport:async kind=>{
+      const admitted=await admitRoutineDispatch(db,identity,profile.label,kind);
+      if(admitted && kind==="completion")dispatchAdmitted=true;
+      return admitted;
+    }, messages: [{ role: "system", content: system }, ...history.filter(m => m.role === "user" || m.role === "assistant").slice(-8).map(m => ({ role: m.role, content: m.content })), { role: "user", content: task }], maxTokens: tokenBudgetFor(caps), stream: false, timeoutMs: requestTimeoutMs() });
     const body = await response.json();
     const answer = completionText(body).trim();
     if (!answer) return finish("FAILED", "The model returned no text.");
     const counted = usageFromJson(body);
     await recordUsage(workspaceId, profile.name, counted?.input ?? estimateTokens(task), counted?.output ?? estimateTokens(answer), Boolean(counted));
     // Spec 46 — the run carries its own tokens, so cost is derivable from stored rows alone.
-    await db.update(runs).set({ inputTokens: counted?.input ?? estimateTokens(task), outputTokens: counted?.output ?? estimateTokens(answer) }).where(eq(runs.id, run.id));
+    await db.update(runs).set({ inputTokens: counted?.input ?? estimateTokens(task), outputTokens: counted?.output ?? estimateTokens(answer) }).where(and(eq(runs.id,run.id),eq(runs.workspaceId,workspaceId)));
     const said = splitReasoning(answer).rest;
     await step("Answered", `${said.length} characters from ${profile.model}`);
-    await db.insert(messages).values({ workspaceId, agentId: routine.agentId, role: "assistant", content: answer, kind: "message", metadata: { provider: profile.name, model: profile.model, scheduled: !manual, routineId: routine.id, runId: run.id } });
-    await finish("COMPLETED", said ? said.slice(0, 280) : "The model returned reasoning only, so there is no answer to show. The stored message keeps exactly what it produced.");
+    return await finish("COMPLETED", said ? said.slice(0, 280) : "The model returned reasoning only; the stored message keeps what it produced.", {
+      content:answer, metadata:{provider:profile.name,model:profile.model,scheduled:!manual,routineId:routine.id,runId:run.id},
+    });
   } catch (error) {
     await step("Failed", error instanceof Error ? error.message.slice(0, 200) : "unknown error");
     await finish("FAILED", error instanceof Error ? error.message.slice(0, 280) : "The scheduled run failed.");

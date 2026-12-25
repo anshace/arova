@@ -47,7 +47,10 @@ try {
   ] as const;
   for(const [index,[ws,kind,subject,payload,createdBy]] of cases.entries())
     await pool.query("INSERT INTO jobs(id,workspace_id,kind,subject_id,payload,created_by) VALUES ($1,$2,$3,$4,$5,$6)",[id(100+index),ws,kind,subject,payload,createdBy]);
-  const skipDigest=id(51), skipJob=id(52);
+  const skipDigest=id(51), skipJob=id(52), busyJob=id(53);
+  await pool.query("UPDATE routines SET last_status='RUNNING' WHERE id=$1",[routine]);
+  await pool.query("INSERT INTO jobs(id,workspace_id,kind,subject_id,payload,created_by) VALUES ($1,$2,'manual_run',$3,$4,'person')",
+    [busyJob,owner,routine,{routineId:routine,key:"synthetic-busy"}]);
   await pool.query("INSERT INTO digests(id,workspace_id) VALUES ($1,$2)",[skipDigest,owner]);
   await pool.query("INSERT INTO jobs(id,workspace_id,kind,subject_id,payload,created_by) VALUES ($1,$2,'digest',$3,$4,'tick')",
     [skipJob,owner,skipDigest,{digestId:skipDigest}]);
@@ -65,7 +68,8 @@ try {
     const [r]=(await pool.query("SELECT count(*)::int AS n FROM jobs WHERE status='FAILED' AND attempts=1 AND last_error LIKE 'The queued subject or its references are unavailable%'")).rows;
     if(r.n===cases.length){
       const [skip]=(await pool.query("SELECT status FROM jobs WHERE id=$1",[skipJob])).rows;
-      if(skip?.status==="SUCCEEDED"){all=true;break;}
+      const [busy]=(await pool.query("SELECT status,attempts,last_error FROM jobs WHERE id=$1",[busyJob])).rows;
+      if(skip?.status==="SUCCEEDED" && busy?.status==="FAILED" && busy.attempts===1 && busy.last_error?.startsWith("No new routine run was admitted")){all=true;break;}
     }
     if(worker.exitCode!==null) break;
     await delay(100);

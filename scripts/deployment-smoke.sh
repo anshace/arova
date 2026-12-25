@@ -459,6 +459,8 @@ evalschema "$upgrade_eval_db" false || fail "current readiness accepted 0010 wit
 evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0011_eval_benchmark_identity.sql
 evalschema "$upgrade_eval_db" false || fail "pre-ownership schema unexpectedly ready"
 evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0012_run_queue_attempts.sql
+evalschema "$upgrade_eval_db" false || fail "pre-routine-ownership schema unexpectedly ready"
+evalsql "$upgrade_eval_db" --single-transaction -f - < drizzle/0013_routine_run_claims.sql
 evalschema "$upgrade_eval_db" true || fail "migrated schema not ready"
 evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-history-upgraded.sql
 evalsql "$upgrade_eval_db" --single-transaction -f - < scripts/fixtures/eval-benchmark-upgraded.sql
