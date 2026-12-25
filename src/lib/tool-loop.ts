@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 import type { ModelMessage, ToolCall, ToolDefinition } from "./model-gateway.ts";
+import type { McpToolBinding } from "./mcp.ts";
 import type { memoryProvenance } from "./memory.ts";
 import { runLocalTool } from "./local-tools.ts";
 import { webFetch, type FetchPolicy } from "./web-fetch.ts";
@@ -19,7 +20,7 @@ export type ToolLoopEvent = { type: "tool"; name: string; status: "running" | "c
 export type ToolExecution = { ok: boolean; output: string; sources?: CitationSource[] };
 export type ToolLoopCompletionFailure = "budget" | "completion";
 export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The model-turn or tool-request ceiling was reached, not the output-token cap. */ stepLimit: boolean; /** The run-wide tool-request dispatch ceiling was reached. */ toolRequestLimit?: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean; completionFailure?: ToolLoopCompletionFailure };
-export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Spec 31c — executes a discovered MCP read tool (`mcp:<server>:<tool>`). The loop stays DB-free: the caller binds the vault, the policy decision and the audit row. */ mcpExecutor?: (name: string, args: Record<string, unknown>) => Promise<ToolExecution> };
+export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Exact per-reply MCP roster, separate from static grants and the model-supplied name. */ mcpBindings?: ReadonlyMap<string, McpToolBinding>; /** The caller owns the vault, policy and audit. */ mcpExecutor?: (binding: McpToolBinding, args: Record<string, unknown>) => Promise<ToolExecution> };
 export type CompleteTurn = (messages: ModelMessage[], tools: ToolDefinition[]) => Promise<{ content: string; toolCalls: ToolCall[] }>;
 
 /**
@@ -69,7 +70,7 @@ const SCHEMAS: Record<string, { description: string; parameters: Record<string, 
   web_search: { description: "Search the public web and return numbered results with titles, URLs and snippets. Cite the results you use as [1], [2].", parameters: schema("Search the web.", { query: stringProp("The search query.") }, ["query"]) },
 };
 
-export function toolDefinitions(ids: string[], searchConfigured: boolean, mcpTools: { name: string; description: string }[] = []): ToolDefinition[] {
+export function toolDefinitions(ids: string[], searchConfigured: boolean, mcpTools: readonly McpToolBinding[] = []): ToolDefinition[] {
   const base = ids
     .filter(id => id !== "web_search" || searchConfigured)
     .map(id => {
@@ -125,11 +126,11 @@ export async function executeToolCall(call: ToolCall, allowed: string[], deps: T
   } catch {
     return { ok: false, output: "The tool arguments were not a JSON object." };
   }
-  // Spec 31c — MCP tools are granted through the executor's own policy decision, not the seat's
-  // static grant list: the executor re-decides every call and audits it either way.
-  if (name.startsWith("mcp:")) {
-    if (!deps.mcpExecutor) return { ok: false, output: `Tool "${name}" has no MCP executor wired in this context.` };
-    return deps.mcpExecutor(name, args);
+  // Only a binding supplied by discovery can reach the MCP executor; a prefix is never a grant.
+  const binding = deps.mcpBindings?.get(name);
+  if (binding) {
+    if (!deps.mcpExecutor) return { ok: false, output: "Tool " + binding.displayName + " has no MCP executor wired in this context." };
+    return deps.mcpExecutor(binding, args);
   }
   if (!allowed.includes(name)) return { ok: false, output: `Tool "${name}" is not granted to this seat.` };
 
@@ -257,13 +258,14 @@ export async function runToolLoop(input: {
         input.onEvent?.({ type: "tool", name: "Unadvertised tool", status: "failed", detail: refusal });
         continue;
       }
-      input.onEvent?.({ type: "tool", name: call.function.name, status: "running" });
+      const displayName = input.deps?.mcpBindings?.get(call.function.name)?.displayName ?? call.function.name;
+      input.onEvent?.({ type: "tool", name: displayName, status: "running" });
       const started = Date.now();
       const result = await executeToolCall(call, input.allowed, input.deps, ledger);
-      used.push(call.function.name);
+      used.push(displayName);
       messages.push({ role: "tool", tool_call_id: call.id, content: result.ok ? result.output : `Tool error: ${result.output}` });
-      input.audit?.(`${call.function.name}: ${result.ok ? "ok" : "refused"} (${Date.now() - started}ms)`);
-      input.onEvent?.({ type: "tool", name: call.function.name, status: result.ok ? "completed" : "failed", detail: result.ok ? undefined : result.output });
+      input.audit?.(`${displayName}: ${result.ok ? "ok" : "refused"} (${Date.now() - started}ms)`);
+      input.onEvent?.({ type: "tool", name: displayName, status: result.ok ? "completed" : "failed", detail: result.ok ? undefined : result.output });
     }
   }
 

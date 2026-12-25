@@ -1,8 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { executeToolCall, runToolLoop, toolDefinitions, toolLoopMetadata, toolLoopTurnLimit } from "./tool-loop.ts";
+import { bindMcpTools } from "./mcp.ts";
 import { loadSearchProfile } from "./web-search.ts";
 
+const mcpBindings = bindMcpTools(["search", "other", "write"].map(toolName => ({ serverName: "docs", toolName, description: toolName })));
+const [mcpSearch, mcpOther, mcpWrite] = [...mcpBindings.values()];
 const call = (name: string, args: Record<string, unknown>, id = "call-1") => ({ id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 
 test("search is offered only when a provider is configured", () => {
@@ -180,35 +183,36 @@ test("a tool error is fed back to the model, which can recover", async () => {
 
 // Spec 31c — MCP tools reach the loop only through the caller's executor.
 
-test("an mcp: tool call is delegated to the executor, verbatim", async () => {
-  const seen: { name: string; args: Record<string, unknown> }[] = [];
+test("an MCP alias delegates the exact binding and arguments to the executor", async () => {
+  const seen: { binding: typeof mcpSearch; args: Record<string, unknown> }[] = [];
   let turn = 0;
   const result = await runToolLoop({
     messages: [{ role: "user", content: "look it up" }],
-    tools: toolDefinitions([], false, [{ name: "mcp:docs:search", description: "Search the docs" }]),
+    tools: toolDefinitions([], false, [{ ...mcpSearch, description: "Search the docs" }]),
     allowed: [],
-    deps: { mcpExecutor: async (name, args) => { seen.push({ name, args }); return { ok: true, output: "42 results" }; } },
+    deps: { mcpBindings, mcpExecutor: async (binding, args) => { seen.push({ binding, args }); return { ok: true, output: "42 results" }; } },
     complete: async () => {
       turn++;
-      if (turn === 1) return { content: "", toolCalls: [call("mcp:docs:search", { q: "queues" })] };
+      if (turn === 1) return { content: "", toolCalls: [call(mcpSearch.name, { q: "queues" })] };
       return { content: "42 results", toolCalls: [] };
     },
     audit: () => {},
   });
-  assert.deepEqual(seen, [{ name: "mcp:docs:search", args: { q: "queues" } }], "the executor owns the vault, the policy decision and the audit row");
+  assert.deepEqual(seen, [{ binding: mcpSearch, args: { q: "queues" } }], "the executor owns the vault, the policy decision and the audit row");
   assert.equal(result.content, "42 results");
 });
 
-test("an mcp: call with no executor wired refuses honestly", async () => {
+test("an MCP alias with no executor wired refuses honestly", async () => {
   let toolFeedback = "";
   let turn = 0;
   const result = await runToolLoop({
     messages: [{ role: "user", content: "look it up" }],
-    tools: toolDefinitions([], false, [{ name: "mcp:docs:search", description: "" }]),
+    tools: toolDefinitions([], false, [{ ...mcpSearch, description: "" }]),
     allowed: [],
+    deps: { mcpBindings },
     complete: async messages => {
       turn++;
-      if (turn === 1) return { content: "", toolCalls: [call("mcp:docs:search", {})] };
+      if (turn === 1) return { content: "", toolCalls: [call(mcpSearch.name, {})] };
       const last = messages[messages.length - 1];
       if (last.role === "tool") toolFeedback = String(last.content);
       return { content: "I could not look it up.", toolCalls: [] };
@@ -220,8 +224,8 @@ test("an mcp: call with no executor wired refuses honestly", async () => {
 });
 
 test("mcp tool definitions ride as free-object function definitions", () => {
-  const defs = toolDefinitions(["calc"], false, [{ name: "mcp:docs:search", description: "" }]);
-  const mcp = defs.find(d => d.function.name === "mcp:docs:search");
+  const defs = toolDefinitions(["calc"], false, [{ ...mcpSearch, description: "" }]);
+  const mcp = defs.find(d => d.function.name === mcpSearch.name);
   assert.ok(mcp, "the mcp tool is in the set");
   assert.equal((mcp!.function.parameters as Record<string, unknown>).additionalProperties, true, "arguments are the tool's own shape");
 });
@@ -230,14 +234,14 @@ test("three requests for the same tool and canonical nested arguments pause befo
   let turns = 0, executed = 0;
   const events: string[] = [], audit: string[] = [];
   const secret = "fixture-key-must-not-be-logged";
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   const args = { query: { term: secret, limit: 2 }, flags: ["a", "b"] };
   const reordered = { flags: ["a", "b"], query: { limit: 2, term: secret } };
   const result = await runToolLoop({
     messages: [{ role: "user", content: "look it up" }],
-    tools: toolDefinitions([], false, [{ name, description: "Search" }]),
+    tools: toolDefinitions([], false, [mcpSearch]),
     allowed: [],
-    deps: { mcpExecutor: async () => { executed++; return { ok: true, output: "same" }; } },
+    deps: { mcpBindings, mcpExecutor: async () => { executed++; return { ok: true, output: "same" }; } },
     complete: async () => {
       turns++;
       return { content: turns === 3 ? "<think>Still working..." : "", toolCalls: [
@@ -249,7 +253,7 @@ test("three requests for the same tool and canonical nested arguments pause befo
   });
   assert.equal(turns, 3);
   assert.equal(executed, 2);
-  assert.deepEqual(result.used, [name, name]);
+  assert.deepEqual(result.used, [mcpSearch.displayName, mcpSearch.displayName]);
   assert.equal(result.partial, true);
   assert.equal(result.repetitionLimit, true);
   assert.equal(result.stopped, false, "not a stop by the reader");
@@ -262,12 +266,12 @@ test("three requests for the same tool and canonical nested arguments pause befo
 });
 
 test("the guard stops a repeated batch before any later request in that batch", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   const seen: unknown[] = [];
   const result = await runToolLoop({
     messages: [],
-    tools: toolDefinitions([], false, [{ name, description: "Search" }]), allowed: [],
-    deps: { mcpExecutor: async (_name, args) => { seen.push(args); return { ok: true, output: "same" }; } },
+    tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async (_name, args) => { seen.push(args); return { ok: true, output: "same" }; } },
     complete: async () => ({ content: "", toolCalls: [
       call(name, { q: "same" }, "a"), call(name, { q: "same" }, "b"), call(name, { q: "same" }, "c"), call(name, { q: "later" }, "d"),
     ] }),
@@ -279,18 +283,18 @@ test("the guard stops a repeated batch before any later request in that batch", 
 test("distinct nested values, array order and tool names do not count as repeated arguments", async () => {
   const seen: unknown[] = [];
   const calls = [
-    call("mcp:docs:search", { nested: { value: 1 }, list: [1, 2] }, "1"),
-    call("mcp:docs:search", { nested: { value: 2 }, list: [1, 2] }, "2"),
-    call("mcp:docs:search", { nested: { value: 1 }, list: [2, 1] }, "3"),
-    call("mcp:docs:other", { nested: { value: 1 }, list: [1, 2] }, "4"),
-    call("mcp:docs:other", { nested: { value: 1 }, list: [1, 2] }, "5"),
+    call(mcpSearch.name, { nested: { value: 1 }, list: [1, 2] }, "1"),
+    call(mcpSearch.name, { nested: { value: 2 }, list: [1, 2] }, "2"),
+    call(mcpSearch.name, { nested: { value: 1 }, list: [2, 1] }, "3"),
+    call(mcpOther.name, { nested: { value: 1 }, list: [1, 2] }, "4"),
+    call(mcpOther.name, { nested: { value: 1 }, list: [1, 2] }, "5"),
   ];
   let turn = 0;
   const result = await runToolLoop({
     messages: [],
-    tools: toolDefinitions([], false, [{ name: "mcp:docs:search", description: "Search" }, { name: "mcp:docs:other", description: "Other" }]),
+    tools: toolDefinitions([], false, [{ ...mcpSearch, description: "Search" }, { ...mcpOther, description: "Other" }]),
     allowed: [],
-    deps: { mcpExecutor: async (name, args) => { seen.push([name, args]); return { ok: true, output: "ok" }; } },
+    deps: { mcpBindings, mcpExecutor: async (name, args) => { seen.push([name, args]); return { ok: true, output: "ok" }; } },
     complete: async () => ++turn === 1 ? { content: "", toolCalls: calls } : { content: "Done", toolCalls: [] },
   });
   assert.equal(seen.length, 5);
@@ -395,11 +399,11 @@ test("a failed follow-up model turn preserves earlier tool sources and does not 
 
 test("budget refusal after tool work reports the real partial outcome without repeating the tool", async () => {
   const quota = new Error("private-quota-debug-detail");
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   let turns = 0, effects = 0;
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
-    deps: { mcpExecutor: async () => { effects++; return { ok: true, output: "result" }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async () => { effects++; return { ok: true, output: "result" }; } },
     complete: async () => {
       if (++turns === 1) return { content: "", toolCalls: [call(name, { q: "x" })] };
       throw quota;
@@ -448,21 +452,21 @@ test("a reader abort during the follow-up completion remains a stop, not a provi
 });
 
 test("unadvertised MCP names never enter the executor, while exact advertised names still do", async () => {
-  const allowedName = "mcp:docs:search";
+  const allowedName = mcpSearch.name;
   const seen: string[] = [], events: string[] = [], audits: string[] = [], feedback: string[] = [];
   let turn = 0;
   const result = await runToolLoop({
     messages: [],
-    tools: toolDefinitions([], false, [{ name: allowedName, description: "Search" }]),
+    tools: toolDefinitions([], false, [mcpSearch]),
     allowed: [],
-    deps: { mcpExecutor: async name => { seen.push(name); return { ok: true, output: "Actual evidence" }; } },
+    deps: { mcpBindings, mcpExecutor: async binding => { seen.push(binding.name); return { ok: true, output: "Actual evidence" }; } },
     onEvent: e => events.push(e.name + ":" + e.status),
     audit: detail => audits.push(detail),
     complete: async messages => {
       if (++turn === 1) return { content: "", toolCalls: [
         call("mcp:another-server:search", {}, "server"),
-        call("mcp:docs:unlisted", {}, "tool"),
-        call("mcp:docs:Search", {}, "case"),
+        call(mcpOther.name, {}, "bound-but-unadvertised"),
+        call(allowedName.toUpperCase(), {}, "case"),
         call(allowedName, { q: "allowed" }, "valid"),
       ] };
       feedback.push(...messages.filter(m => m.role === "tool").map(m => String(m.content)));
@@ -470,7 +474,7 @@ test("unadvertised MCP names never enter the executor, while exact advertised na
     },
   });
   assert.deepEqual(seen, [allowedName]);
-  assert.deepEqual(result.used, [allowedName]);
+  assert.deepEqual(result.used, [mcpSearch.displayName]);
   assert.deepEqual(feedback, [
     "Tool error: The requested tool was not advertised for this reply and was not executed.",
     "Tool error: The requested tool was not advertised for this reply and was not executed.",
@@ -479,7 +483,7 @@ test("unadvertised MCP names never enter the executor, while exact advertised na
   ]);
   assert.deepEqual(events, [
     "Unadvertised tool:failed", "Unadvertised tool:failed", "Unadvertised tool:failed",
-    allowedName + ":running", allowedName + ":completed",
+    mcpSearch.displayName + ":running", mcpSearch.displayName + ":completed",
   ]);
   assert.equal(audits.filter(x => x.includes("not offered")).length, 3);
   assert.equal(result.partial, false);
@@ -503,11 +507,11 @@ test("a static grant is not a substitute for the advertised roster", async () =>
 });
 
 test("an advertised MCP tool still goes through its existing executor refusal, not a preapproval", async () => {
-  const name = "mcp:docs:write";
+  const name = mcpWrite.name;
   let called = 0, turn = 0, feedback = "";
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Write" }]), allowed: [],
-    deps: { mcpExecutor: async received => { assert.equal(received, name); called++; return { ok: false, output: "The policy gateway refused: write requires approval." }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpWrite]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async received => { assert.equal(received, mcpWrite); called++; return { ok: false, output: "The policy gateway refused: write requires approval." }; } },
     complete: async messages => {
       if (++turn === 1) return { content: "", toolCalls: [call(name, {})] };
       feedback = String(messages.at(-1)?.content);
@@ -520,12 +524,12 @@ test("an advertised MCP tool still goes through its existing executor refusal, n
 });
 
 test("one oversized model batch cannot exceed the hard run-wide tool-request ceiling", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   const processed: number[] = [], events: string[] = [], audits: string[] = [];
   let modelTurns = 0;
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [], maxSteps: 1,
-    deps: { mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [], maxSteps: 1,
+    deps: { mcpBindings, mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
     onEvent: e => events.push(e.status),
     audit: detail => audits.push(detail),
     complete: async () => {
@@ -550,12 +554,12 @@ test("one oversized model batch cannot exceed the hard run-wide tool-request cei
 });
 
 test("request ceiling spans different batches and model turns", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   const processed: number[] = [];
   let turns = 0;
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
-    deps: { mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async (_name, args) => { processed.push(Number(args.index)); return { ok: true, output: "recorded" }; } },
     complete: async () => {
       const start = turns++ * 3;
       return { content: "", toolCalls: Array.from({ length: 3 }, (_, i) => call(name, { index: start + i }, String(start + i))) };
@@ -568,11 +572,11 @@ test("request ceiling spans different batches and model turns", async () => {
 });
 
 test("exactly reaching the request limit still allows an answer with no tools in the remaining model turn", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   let processed = 0, turns = 0;
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
-    deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
     complete: async (messages, tools) => {
       turns++;
       if (turns === 1) return { content: "", toolCalls: Array.from({ length: 8 }, (_, index) => call(name, { index }, String(index))) };
@@ -589,12 +593,12 @@ test("exactly reaching the request limit still allows an answer with no tools in
 });
 
 test("unadvertised and refused requests count toward the ceiling without running or inventing evidence", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   let processed = 0;
   const audits: string[] = [], events: string[] = [];
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions(["calc"], false, [{ name, description: "Read" }]), allowed: [],
-    deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "actual evidence" }; } },
+    messages: [], tools: toolDefinitions(["calc"], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async () => { processed++; return { ok: true, output: "actual evidence" }; } },
     audit: detail => audits.push(detail),
     onEvent: event => events.push(event.name + ":" + event.status),
     complete: async () => ({ content: "", toolCalls: [
@@ -607,18 +611,18 @@ test("unadvertised and refused requests count toward the ceiling without running
   assert.equal(processed, 1);
   assert.equal(audits.length, 8);
   assert.equal(events.filter(e => e === "Unadvertised tool:failed").length, 6);
-  assert.equal(events.filter(e => e === name + ":running").length, 1);
-  assert.deepEqual(result.used, ["calc", name]);
+  assert.equal(events.filter(e => e === mcpSearch.displayName + ":running").length, 1);
+  assert.deepEqual(result.used, ["calc", mcpSearch.displayName]);
   assert.equal(result.toolRequestLimit, true);
   assert.deepEqual(result.sources, []);
 });
 
 test("a reader stop takes precedence over the request limit, before another tool starts", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   let stop = false, processed = 0;
   const result = await runToolLoop({
-    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
-    deps: { mcpExecutor: async () => { if (++processed === 8) stop = true; return { ok: true, output: "actual" }; } },
+    messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
+    deps: { mcpBindings, mcpExecutor: async () => { if (++processed === 8) stop = true; return { ok: true, output: "actual" }; } },
     shouldStop: () => stop,
     complete: async () => ({ content: "partial", toolCalls: Array.from({ length: 12 }, (_, index) => call(name, { index }, String(index))) }),
   });
@@ -679,13 +683,13 @@ test("seat Max turns narrows but never raises the hard reply model-turn ceiling"
 });
 
 test("a lower seat turn allowance bounds actual model completions independently of the tool-attempt ceiling", async () => {
-  const name = "mcp:docs:search";
+  const name = mcpSearch.name;
   for (const [seatLimit, expected] of [[1, 1], [2, 2], [0, 1], [null, 4], [25, 4]] as const) {
     let completions = 0, processed = 0;
     const result = await runToolLoop({
-      messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+      messages: [], tools: toolDefinitions([], false, [mcpSearch]), allowed: [],
       maxSteps: toolLoopTurnLimit(seatLimit),
-      deps: { mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
+      deps: { mcpBindings, mcpExecutor: async () => { processed++; return { ok: true, output: "evidence" }; } },
       complete: async () => ({ content: "", toolCalls: [call(name, { turn: ++completions }, String(completions))] }),
     });
     assert.equal(completions, expected);
@@ -696,3 +700,72 @@ test("a lower seat turn allowance bounds actual model completions independently 
     assert.match(result.content, /model turns/);
   }
 });
+
+test("MCP aliases are stable provider-valid names with exact punctuation and long-name boundaries", () => {
+  const fixtures = [
+    { serverName: "A:B", toolName: "read", description: "First" },
+    { serverName: "A", toolName: "B:read", description: "Second" },
+    { serverName: "A", toolName: "read", description: "Third" },
+    { serverName: "another", toolName: "read", description: "Fourth" },
+    { serverName: "A B", toolName: "é / ".repeat(100), description: "Long" },
+    { serverName: "A%3AB", toolName: "read", description: "Percent" },
+  ];
+  const bindings = bindMcpTools(fixtures);
+  assert.equal(bindings.size, fixtures.length);
+  assert.equal(new Set([...bindings.values()].map(b => b.displayName)).size, fixtures.length);
+  assert.ok([...bindings.keys()].every(name => /^[A-Za-z0-9_-]{1,64}$/.test(name)));
+  assert.deepEqual([...bindings.values()].map(b => [b.serverName, b.toolName]), fixtures.map(f => [f.serverName, f.toolName]));
+  assert.deepEqual([...bindings.keys()].sort(), [...bindMcpTools([...fixtures].reverse()).keys()].sort());
+  assert.equal(bindings.get([...bindings.keys()][0])?.displayName, "mcp:A%3AB:read");
+  const duplicate = bindMcpTools([fixtures[0], fixtures[0], fixtures[1], fixtures[0]]);
+  assert.equal(duplicate.size, 1, "an ambiguous repeated identity is never restored by a later row");
+  assert.equal([...duplicate.values()][0].toolName, fixtures[1].toolName);
+});
+
+test("strict model fixture and actual MCP transport preserve exact per-run server/tool binding and human identity", async t => {
+  const { mcpCallTool } = await import("./mcp.ts");
+  const bindings = bindMcpTools([
+    { serverName: "docs:team", toolName: "read", description: "First" },
+    { serverName: "docs", toolName: "team:read", description: "Second" },
+    { serverName: "unoffered", toolName: "read", description: "Not advertised" },
+  ]);
+  const [first, second, unoffered] = [...bindings.values()];
+  const events: string[] = [];
+  const sent: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const packet = JSON.parse(String(init.body));
+    assert.equal(packet.method, "tools/call");
+    sent.push([url, packet.params.name, packet.params.arguments]);
+    return Response.json({ jsonrpc: "2.0", id: packet.id, result: { content: [{ type: "text", text: "synthetic evidence" }] } });
+  });
+  let turn = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false, [first, second]), allowed: ["calc"],
+    deps: {
+      mcpBindings: bindings,
+      mcpExecutor: async (binding, args) => ({
+        ok: true, output: await mcpCallTool({ url: binding.serverName === "docs:team" ? "https://first.invalid/mcp" : "https://second.invalid/mcp" }, binding.toolName, args, undefined),
+      }),
+    },
+    onEvent: e => events.push(e.name + ":" + e.status),
+    complete: async (messages, tools) => {
+      assert.ok(tools.every(t => /^[A-Za-z0-9_-]{1,64}$/.test(t.function.name)), "strict model refuses legacy colon names");
+      assert.deepEqual(tools.map(t => t.function.name), ["calc", first.name, second.name]);
+      if (++turn === 1) return {
+        content: "", toolCalls: [call(unoffered.name, {}, "unoffered"), call("mcp:docs:team:read", {}, "legacy"), call(first.name, { n: 1 }, "first"), call(second.name, { n: 2 }, "second")],
+      };
+      assert.deepEqual(messages.filter(m => m.role === "tool").map(m => m.content), [
+        "Tool error: The requested tool was not advertised for this reply and was not executed.",
+        "Tool error: The requested tool was not advertised for this reply and was not executed.",
+        "synthetic evidence", "synthetic evidence",
+      ]);
+      return { content: "Complete.", toolCalls: [] };
+    },
+  });
+  assert.deepEqual(sent, [["https://first.invalid/mcp", "read", { n: 1 }], ["https://second.invalid/mcp", "team:read", { n: 2 }]]);
+  assert.deepEqual(result.used, [first.displayName, second.displayName]);
+  assert.ok(events.includes(first.displayName + ":completed"));
+  assert.ok(events.includes(second.displayName + ":completed"));
+  assert.equal(result.partial, false);
+});
+
