@@ -45,16 +45,55 @@ export function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "skill";
 }
 
+/** JSON-compatible quoted metadata keeps line separators and fence-like text within one field. */
+function metadataJson(value: string | string[]): string {
+  return JSON.stringify(value).replace(/[\u0085\u2028\u2029]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+function writeScalar(value: string): string {
+  // Keep the old readable plain form where it is unambiguous YAML text.
+  const plain = /^[A-Za-z_][A-Za-z0-9 .,_/-]*$/.test(value) && value === value.trim() && !/^(?:true|false|null|yes|no|on|off)$/i.test(value);
+  return plain ? value : metadataJson(value);
+}
+
+function readScalar(value: string): string {
+  if (value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const decoded: unknown = JSON.parse(value);
+      if (typeof decoded === "string") return decoded;
+    } catch { /* Keep unsupported or malformed scalar syntax as literal text. */ }
+  } else if (value.startsWith("'") && value.endsWith("'")) {
+    const inside = value.slice(1, -1);
+    if (!inside.replace(/''/g, "").includes("'")) return inside.replace(/''/g, "'");
+  }
+  return value;
+}
+
+function writeToolList(grants: string[]): string {
+  // A normal identifier list remains compatible with existing Arova exports.
+  return grants.every(grant => /^[A-Za-z_][A-Za-z0-9_.:/-]*$/.test(grant)) ? grants.join(", ") : metadataJson(grants);
+}
+
+function readToolList(value: string): string[] {
+  if (value.startsWith("[")) {
+    try {
+      const list: unknown = JSON.parse(value);
+      return Array.isArray(list) && list.every((grant): grant is string => typeof grant === "string") ? list.map(grant => grant.trim()).filter(Boolean) : [];
+    } catch { return []; }
+  }
+  return value.split(",").map(grant => grant.trim()).filter(Boolean);
+}
+
 /** Markdown + frontmatter: the portable payload the agent-skill ecosystems share. */
 export function skillExport(skill: SavedSkillLike): string {
   const NL = String.fromCharCode(10);
   return [
     "---",
-    `name: ${skill.name}`,
-    `description: ${skill.description}`,
-    `scope: ${skill.scope}`,
+    `name: ${writeScalar(skill.name)}`,
+    `description: ${writeScalar(skill.description)}`,
+    `scope: ${writeScalar(skill.scope)}`,
     `version: ${skill.version}`,
-    `tools: ${skill.toolGrants.join(", ")}`,
+    `tools: ${writeToolList(skill.toolGrants)}`,
     "---",
     skill.instructions,
     "",
@@ -65,10 +104,10 @@ export function skillExport(skill: SavedSkillLike): string {
 export function skillImport(text: string): (SavedSkillLike & { description: string }) | null {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text.trim());
   if (!match) return null;
-  const meta: Record<string, string> = {};
+  const meta: Record<string, string> = Object.create(null);
   for (const line of match[1].split(/\r?\n/)) {
     const idx = line.indexOf(":");
-    if (idx > 0) meta[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    if (idx > 0) meta[line.slice(0, idx).trim()] = readScalar(line.slice(idx + 1).trim());
   }
   const name = meta.name?.trim();
   const instructions = match[2].trim();
@@ -80,7 +119,7 @@ export function skillImport(text: string): (SavedSkillLike & { description: stri
     instructions: instructions.slice(0, 4000),
     // Spec 37/53b — Claude SKILL.md files carry `allowed-tools`; Gemini Skills carry `tools`.
     // Both land in the same grant list, and both are intersected with the seat's own at use.
-    toolGrants: ((meta["allowed-tools"] ?? meta.tools ?? "") as string).split(",").map((t) => t.trim()).filter(Boolean),
+    toolGrants: readToolList(meta["allowed-tools"] ?? meta.tools ?? ""),
     version: Number.isFinite(Number(meta.version)) ? Number(meta.version) : 1,
   };
 }
