@@ -65,6 +65,13 @@ database is unreachable or the current application's required columns are missin
 migrations or attempt pending work. Finish and verify the applicable migration before restarting the
 worker. This startup check is not a continuous schema audit; quiesce all writers during upgrades.
 
+The in-process clock, authenticated external cron and board-load scheduling fallback also check the required
+schema before each scheduling pass. While readiness is unavailable they do not write a fresh scheduler
+heartbeat, reconcile runs or claim occurrences; authenticated `/api/cron` returns 503 with a generic
+error. The in-process clock keeps checking on its configured interval and resumes admission when the
+schema is ready again. This is an intake check, not a migration or a substitute for stopping all writers
+before changing schema.
+
 The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
 in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
 SIGTERM. The consumer refreshes its heartbeat independently of job duration; during graceful

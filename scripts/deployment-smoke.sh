@@ -425,3 +425,23 @@ legacy_unchanged="$(evalsql "$legacy_eval_db" -Atqc "SELECT
   sha256sum -c EVAL-SHA256SUMS
 )
 echo "PASS fresh eval evidence, archive-restored legacy upgrade, readiness, history and rollback writer compatibility"
+
+# Exercise scheduler admission on a separate clone of the verified synthetic recovery database.
+# Its due watch and stale run are inert fixture data; no queue consumer/provider is started.
+# The actual scheduler/cron entry points must refuse all writes while a required column is missing,
+# then resume in the same process when only the fixture's schema is repaired.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_scheduler_fixture
+timeout --kill-after=5s 60s "${restore[@]}" run --rm --no-deps --pull never -T \
+  -e 'DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_scheduler_fixture' \
+  -e SCHEDULER_WORKER=off -e CRON_SECRET=arova_scheduler_smoke_fixture \
+  -e "AROVA_SMOKE_PROJECT=$restore_project" -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" \
+  -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/scheduler-schema-smoke.ts
+[[ "$(restoresql -Atqc "SELECT
+  (SELECT count(*) FROM public.runs)=0
+  AND (SELECT count(*) FROM public.watches)=0
+  AND (SELECT count(*) FROM public.jobs)=0
+  AND EXISTS (SELECT 1 FROM public.workspaces WHERE id='$workspace' AND paused_at IS NOT NULL)")" == t ]] ||
+  fail "scheduler smoke modified the original recovery database"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "scheduler guard started a long-running writer"
