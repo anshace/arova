@@ -21,6 +21,7 @@ import { searchRegistry, type RegistryRow } from "@/lib/registry";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
+import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
@@ -347,7 +348,8 @@ export default function Workbench() {
   }, []);
   const [atBottom, setAtBottom] = useState(true);
   const [dialog, setDialog] = useState<null | "agent" | "routine" | "team" | "research" | Run>(null);
-  const [askDelete, setAskDelete] = useState<{ kind: "routine" | "agent" | "team" | "channel" | "eval" | "suite" | "sandbox" | "research" | "goal" | "watch" | "skill" | "credential" | "digest" | "inbox"; id: string; name: string } | null>(null);
+  const [askDelete, setAskDelete] = useState<DestructiveTarget | null>(null);
+  const deletePlan = askDelete ? destructivePlan(askDelete) : null;
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const [agentForm, setAgentForm] = useState({ name: "", role: "", instructions: "", provider: "auto" });
   const [routineForm, setRoutineForm] = useState({ name: "", description: "", schedule: "Every day at 8:00 AM", agentId: "" });
@@ -1723,7 +1725,7 @@ export default function Workbench() {
               <span className="row-face"><Webhook size={15} /></span>
               <span className="row-main"><strong>{c.name}</strong><span>{c.kind} · team {c.externalId || "unmapped"} · {data.teams.find(t => t.id === c.teamId)?.name ?? "no org"} · {c.allowedSenders.length} allowed sender(s)</span><span className="row-when">{c.lastEventAt ? `last event ${ago(c.lastEventAt)} ago` : "no events yet"} · created {stamp(c.createdAt)}</span></span>
               <span className="row-side"><span className={`chip ${c.enabled ? "ran" : "idle"}`}><i />{c.enabled ? "enabled" : "off"}</span></span>
-              <span className="row-actions"><button className="icon-btn" title="Revoke connection" disabled={busy} onClick={() => setAskDelete({ kind: "channel", id: c.id, name: `Slack · ${c.name}` })}><Trash2 size={15} /></button></span>
+              <span className="row-actions"><button className="icon-btn" title="Revoke connection" aria-label="Revoke Slack connection" disabled={busy} onClick={() => setAskDelete({ kind: "channelConnection", id: c.id, name: `Slack · ${c.name}` })}><Trash2 size={15} /></button></span>
             </div>)}</div> : <div className="blank"><h3>No Slack app connected</h3><p>The webhook channels above already deliver reports out; a Slack app adds @-mention briefs in. Nothing connects until the secrets are sealed here.</p></div>}
           </div>
           <div className={toolsTab === "mcp" ? "tool-surface" : "is-hidden"}>
@@ -2063,15 +2065,23 @@ export default function Workbench() {
       </div>}
     </div>}
 
-    {settingsFor && byId(settingsFor) && <AgentDialog key={settingsFor} agent={byId(settingsFor)!} team={(() => { const id = byId(settingsFor)?.teamId; return id ? data.teams.find(t => t.id === id) ?? null : null; })()} tierActive={!!data.workspace.creatorAgentId} profiles={data.profiles} teammates={(() => { const target = byId(settingsFor); if (!target?.teamId) return []; return data.agents.filter(a => a.teamId === target.teamId && a.id !== target.id).map(a => ({ id: a.id, name: a.name, role: a.role })); })()} busy={busy} act={act} toolNotes={data.toolNotes} inbox={data.inboxes.find(i => i.agentId === settingsFor) ?? null} origin={origin} notify={setToast} onClose={() => setSettingsFor(null)} onAskDelete={(id, name) => setAskDelete({ kind: "agent", id, name })} />}
+    {settingsFor && byId(settingsFor) && <AgentDialog key={settingsFor} agent={byId(settingsFor)!} team={(() => { const id = byId(settingsFor)?.teamId; return id ? data.teams.find(t => t.id === id) ?? null : null; })()} tierActive={!!data.workspace.creatorAgentId} profiles={data.profiles} teammates={(() => { const target = byId(settingsFor); if (!target?.teamId) return []; return data.agents.filter(a => a.teamId === target.teamId && a.id !== target.id).map(a => ({ id: a.id, name: a.name, role: a.role })); })()} busy={busy} act={act} toolNotes={data.toolNotes} inbox={data.inboxes.find(i => i.agentId === settingsFor) ?? null} origin={origin} notify={setToast} onClose={() => setSettingsFor(null)} onAskDelete={setAskDelete} />}
 
-    {askDelete && <AccessibleDialog role="alertdialog" labelledBy="delete-dialog-title" describedBy="delete-dialog-description"
+    {askDelete && deletePlan && <AccessibleDialog role="alertdialog" labelledBy="delete-dialog-title" describedBy="delete-dialog-description"
       onDismiss={() => setAskDelete(null)} style={{ width: 'min(380px, 100%)' }}>
-        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">Delete {askDelete.name}?</h2><button type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
-        <p id="delete-dialog-description" className="dialog-summary" style={{ marginBottom: 0 }}>{askDelete.kind === 'team' ? 'The organisation and its reporting lines are removed, and every post in its channel goes with it — that record cannot be recovered. The seats stay, moved to the bench with their own threads intact.' : askDelete.kind === 'routine' ? 'The schedule and its recorded runs stay in the audit; the routine stops firing.' : askDelete.kind === 'channel' ? 'The channel and its delivery history are removed. Outbound posts stop and the inbound token stops working.' : askDelete.kind === 'eval' ? 'The task and its measured results are removed. The runs it created stay in the audit.' : askDelete.kind === 'suite' ? 'The suite and its stored counts are removed. The eval results it already measured stay.' : askDelete.kind === 'research' ? 'The project, every source and every finding in it are removed. Nothing outside this workspace is touched.' : askDelete.kind === 'sandbox' ? 'The per-agent sandbox workspace is deleted; its runs and audit rows stay. The next command starts from an empty workspace.' : 'The seat, their thread, and their stored instructions are removed from the board.'}</p>
+        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">{deletePlan.heading}</h2><button type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
+        <p id="delete-dialog-description" className="dialog-summary" style={{ marginBottom: 0 }}>{deletePlan.description}</p>
         <div className="dialog-actions">
           <button type="button" className="ghost" data-dialog-initial-focus onClick={() => setAskDelete(null)}>Keep it</button>
-          <button className="primary solid-fault" disabled={busy} onClick={async () => { const target = askDelete; setAskDelete(null); if (target.kind === 'team') await act('deleteTeam', { teamId: target.id }, 'Team deleted'); else if (target.kind === 'routine') await act('deleteRoutine', { routineId: target.id }, 'Routine deleted'); else if (target.kind === 'channel') await act('deleteChannel', { channelId: target.id }, 'Channel deleted'); else if (target.kind === 'eval') await act('deleteEvalTask', { taskId: target.id }, 'Eval task deleted'); else if (target.kind === 'suite') await act('deleteSuite', { suiteId: target.id }, 'Suite deleted'); else if (target.kind === 'research') await act('deleteResearchProject', { projectId: target.id }, 'Project deleted'); else if (target.kind === 'sandbox') await act('resetSandbox', { agentId: target.id }, 'Sandbox workspace reset'); else if (target.kind === 'goal') await act('deleteGoal', { goalId: target.id }, 'Goal deleted'); else if (target.kind === 'watch') await act('deleteWatch', { watchId: target.id }, 'Watch deleted'); else if (target.kind === 'skill') await act('deleteSkill', { skillId: target.id }, 'Skill deleted'); else if (target.kind === 'credential') await act('deleteCredential', { label: target.id }, 'Credential deleted'); else if (target.kind === 'digest') await act('deleteDigest', { digestId: target.id }, 'Digest deleted'); else if (target.kind === 'inbox') await act('deleteInbox', { inboxId: target.id }, 'Inbox deleted'); else { if (await act('deleteAgent', { agentId: target.id }, 'Agent deleted')) { setSettingsFor(null); if (agentId === target.id) setAgentId(null); } } }}>Delete</button>
+          <button type="button" className="primary solid-fault" disabled={busy} onClick={async () => {
+            const target = askDelete;
+            setAskDelete(null);
+            const result = await act(deletePlan.action, deletePlan.payload, deletePlan.success);
+            if (result && target.kind === "agent") {
+              setSettingsFor(null);
+              if (agentId === target.id) setAgentId(null);
+            }
+          }}>{deletePlan.button}</button>
         </div>
     </AccessibleDialog>}
 
@@ -2315,7 +2325,7 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
   </div>;
 }
 
-function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, busy, act, onClose, onAskDelete, inbox, origin, notify }: { agent: Agent; team: Team | null; tierActive: boolean; profiles: Profile[]; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string>; busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>; onClose: () => void; onAskDelete: (id: string, name: string) => void; inbox: InboxRow | null; origin: string; notify: (t: string) => void }) {
+function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, busy, act, onClose, onAskDelete, inbox, origin, notify }: { agent: Agent; team: Team | null; tierActive: boolean; profiles: Profile[]; teammates: { id: string; name: string; role: string }[]; toolNotes: Record<string, string>; busy: boolean; act: (a: string, p?: Record<string, unknown>, s?: string) => Promise<unknown>; onClose: () => void; onAskDelete: (target: DestructiveTarget) => void; inbox: InboxRow | null; origin: string; notify: (t: string) => void }) {
   const [inboxSenders, setInboxSenders] = useState("");
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
@@ -2347,7 +2357,7 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
               <div className="row-actions">
                 <button className="ghost" type="button" disabled={busy} onClick={() => act("updateInbox", { inboxId: inbox.id, enabled: !inbox.enabled }, inbox.enabled ? "Inbox paused" : "Inbox resumed")}>{inbox.enabled ? "Pause" : "Resume"}</button>
                 <button className="ghost" type="button" disabled={busy} onClick={() => { const list = inboxSenders.split(",").map(s => s.trim()).filter(Boolean); if (!list.length) { notify("Type at least one allowed sender first."); return; } act("updateInbox", { inboxId: inbox.id, allowedSenders: list }, "Allow-list saved"); }}>Save allow-list</button>
-                <button className="ghost solid-fault" type="button" disabled={busy} onClick={() => onAskDelete(inbox.id, `Inbox · ${agent.name}`)}>Delete</button>
+                <button className="ghost solid-fault" type="button" disabled={busy} onClick={() => onAskDelete({ kind: "inbox", id: inbox.id, name: `Inbox · ${agent.name}` })}>Delete inbox</button>
               </div>
             </div>
           : <div>
@@ -2373,7 +2383,7 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
       </div>}
       <hr className="dialog-rule" />
       <div className="kv"><span>{agent.status === "ACTIVE" ? "Active now" : "Paused now"}</span><button type="button" className="ghost push" disabled={busy} onClick={() => act("updateAgent", { agentId: agent.id, status: agent.status === "ACTIVE" ? "PAUSED" : "ACTIVE" }, agent.status === "ACTIVE" ? "Paused" : "Resumed")}>{agent.status === "ACTIVE" ? <Pause size={14} /> : <Play size={14} />}{agent.status === "ACTIVE" ? "Pause" : "Resume"}</button></div>
-      <div className="kv"><span style={{ color: "var(--ink-2)" }}>Deleting removes the agent from the board</span><button type="button" className="ghost danger push" disabled={busy} onClick={() => onAskDelete(agent.id, agent.name)}><Trash2 size={14} />Delete</button></div>
+      <div className="kv"><span style={{ color: "var(--ink-2)" }}>Deleting removes the agent from the board</span><button type="button" className="ghost danger push" disabled={busy} onClick={() => onAskDelete({ kind: "agent", id: agent.id, name: agent.name })}><Trash2 size={14} />Delete agent</button></div>
     </div>
   </div>;
 }
