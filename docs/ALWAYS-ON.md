@@ -61,9 +61,12 @@ or type audit, attachment integrity check, or proof that a model provider or wor
 
 The worker has no HTTP server; check its container status and logs and the queue-worker heartbeat
 in **Automations → 24/7**. Processes stopped during a job have up to two minutes to finish after
-SIGTERM. Jobs still marked `RUNNING` after the lease expiry need inspection: do not blindly replay
-because an external action may already have happened. A clean shutdown or fresh heartbeat also does
-not prove that every queued job succeeded.
+SIGTERM. The consumer refreshes its heartbeat independently of job duration; during graceful
+shutdown it stops accepting new jobs, wakes idle consumers, retires its own presence row and drains
+already claimed work. An unexpected stop can leave a heartbeat until it becomes stale. The queue
+panel counts all waiting jobs and `RUNNING` jobs with missing or expired leases for the current
+workspace. Treat such jobs as needing inspection: they are not automatically replayed, because an
+external action may already have happened. A fresh heartbeat does not prove that every job succeeded.
 
 Before upgrading an existing installation:
 
