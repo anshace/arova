@@ -39,7 +39,7 @@
     "drizzle-kit": "0.31.10",
     "eslint": "9.39.4",
     "eslint-config-next": "16.5.3",
-    "postcss": "8.5.8",
+    "postcss": "8.5.35",
     "tailwindcss": "4.1.17",
     "typescript": "5.9.3"
   }
