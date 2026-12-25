@@ -6,6 +6,7 @@ import { channelConnections, channelEvents } from "@/db/schema";
 import { parseAppMention, senderAllowed, verifySlackSignature } from "@/lib/channels/slack";
 import { decryptSecret } from "@/lib/credentials";
 import { enqueueJob } from "@/lib/work-queue";
+import { parseSignedJsonObject, readSignedBody } from "@/lib/channels/signed-body";
 
 export const dynamic = "force-dynamic";
 
@@ -17,12 +18,11 @@ export const dynamic = "force-dynamic";
  * record — Slack receives an acknowledgement and, later, the report as a projection.
  */
 export async function POST(request: NextRequest) {
-  const body = await request.text();
-  let payload: Record<string, unknown>;
-  try {
-    payload = JSON.parse(body);
-  } catch {
-    return NextResponse.json({ error: "The body is not JSON." }, { status: 400 });
+  const body = await readSignedBody(request);
+  if (!body.ok) return NextResponse.json({ error: body.status === 413 ? "The signed webhook body exceeds 1 MiB." : "The body is not valid JSON." }, { status: body.status });
+  const payload = parseSignedJsonObject(body.bytes);
+  if (!payload || (payload.team_id != null && typeof payload.team_id !== "string")) {
+    return NextResponse.json({ error: "The body is not valid JSON." }, { status: 400 });
   }
 
   // Slack's url_verification handshake answers before anything else, but still only for a signed body.
@@ -43,7 +43,7 @@ export async function POST(request: NextRequest) {
   const verified = verifySlackSignature(signingSecret, {
     timestamp: request.headers.get("x-slack-request-timestamp"),
     signature: request.headers.get("x-slack-signature"),
-  }, body, Date.now());
+  }, body.bytes, Date.now());
   if (!verified) return NextResponse.json({ error: "The request signature did not verify." }, { status: 401 });
 
   if (payload.type === "url_verification" && typeof payload.challenge === "string") {
@@ -56,7 +56,7 @@ export async function POST(request: NextRequest) {
 
   // Idempotency by event id: the unique insert is the claim, so a redelivered webhook is a
   // no-op even if the first delivery's brief is still queued.
-  const payloadHash = createHash("sha256").update(body).digest("hex");
+  const payloadHash = createHash("sha256").update(body.bytes).digest("hex");
   const [claimed] = await db.insert(channelEvents)
     .values({ connectionId: candidate.id, externalId: mention.eventId, payloadHash, status: "RECEIVED" })
     .onConflictDoNothing({ target: [channelEvents.connectionId, channelEvents.externalId] })
