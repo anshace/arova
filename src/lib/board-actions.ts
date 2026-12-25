@@ -818,11 +818,10 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     }
     result = { tool: { id: spec.id, ...executed }, runId: toolRun.id, toolCall: callRow.id };
   } else if (action === "pauseWork" || action === "resumeWork") {
-    // Spec 30d — pausing is a workspace-wide queue property, not per-routine bookkeeping: the
-    // worker's claim joins on `paused_at IS NULL`, so queued jobs simply wait, and resuming lets
-    // the next poll take them in their original order.
+    // Pausing stops new automatic schedule and queue intake, without cancelling already-claimed
+    // work or changing the enabled state/due time of individual schedules.
     await db.update(workspaces).set({ pausedAt: action === "pauseWork" ? new Date() : null }).where(eq(workspaces.id, workspaceId));
-    await audit(workspaceId, null, action === "pauseWork" ? "queue.paused" : "queue.resumed", action === "pauseWork" ? "Queued jobs wait until the workspace resumes" : "Queued jobs resume on the worker's next poll");
+    await audit(workspaceId, null, action === "pauseWork" ? "queue.paused" : "queue.resumed", action === "pauseWork" ? "New scheduled and queue claims wait; already-claimed work may finish" : "Due schedules and queued jobs resume on the next clock and worker poll");
     result = { paused: action === "pauseWork" };
   } else if (action === "checkMcp") {
     // Spec 31c — discovery against the seat's own http servers. An unreachable server is reported

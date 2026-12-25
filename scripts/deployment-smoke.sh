@@ -445,3 +445,21 @@ timeout --kill-after=5s 60s "${restore[@]}" run --rm --no-deps --pull never -T \
   AND EXISTS (SELECT 1 FROM public.workspaces WHERE id='$workspace' AND paused_at IS NOT NULL)")" == t ]] ||
   fail "scheduler smoke modified the original recovery database"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "scheduler guard started a long-running writer"
+
+# Verify automatic work pause, resume and the concurrent claim boundary with a separate
+# synthetic recovery clone. Inline fixture agents are paused; no provider/delivery/consumer.
+"${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture arova_scheduler_pause_fixture
+timeout --kill-after=5s 75s "${restore[@]}" run --rm --no-deps --pull never -T \
+  -e 'DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_scheduler_pause_fixture' \
+  -e SCHEDULER_WORKER=off -e "AROVA_SMOKE_PROJECT=$restore_project" \
+  -e "GITHUB_ACTIONS=$GITHUB_ACTIONS" -e "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" -e "RUNNER_OS=$RUNNER_OS" \
+  -e "GITHUB_RUN_ID=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+  --entrypoint node app --import ./scripts/worker-hooks.mjs scripts/scheduler-pause-smoke.ts
+[[ "$(restoresql -Atqc "SELECT
+  (SELECT count(*) FROM public.runs)=0
+  AND (SELECT count(*) FROM public.routines)=0
+  AND (SELECT count(*) FROM public.watches)=0
+  AND (SELECT count(*) FROM public.jobs)=0
+  AND EXISTS (SELECT 1 FROM public.workspaces WHERE id='$workspace' AND paused_at IS NOT NULL)")" == t ]] ||
+  fail "pause smoke modified the original recovery database"
+[[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "pause guard started a long-running writer"

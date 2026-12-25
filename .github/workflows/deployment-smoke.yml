@@ -23,6 +23,7 @@ on:
       - "src/app/api/cron/**"
       - "src/app/api/board/**"
       - "scripts/scheduler-schema-smoke.ts"
+      - "scripts/scheduler-pause-smoke.ts"
       - "src/lib/attachment-integrity.ts"
       - "src/lib/queue-heartbeat.ts"
       - "src/worker/**"

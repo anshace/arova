@@ -30,6 +30,14 @@ export const inFlight = new Set<string>();
 export const liveRuns = new Set<string>();
 
 /**
+ * Serialize a schedule mutation with a workspace pause. A short SHARE row lock lives only for
+ * this UPDATE statement (never over an execution or provider call). If pause wins first, the
+ * active-row predicate is rechecked and the occurrence cannot be anchored or claimed.
+ */
+const activeWorkspaceAtClaim = (workspaceId: string) =>
+  sql`exists (select 1 from ${workspaces} where ${workspaces.id} = ${workspaceId} and ${workspaces.pausedAt} is null for share)`;
+
+/**
  * The scheduler tick. The in-process worker calls this too. A board read still claims due work
  * so a workspace opened with the worker off does not silently skip. When a durable-queue worker
  * is live (spec 30) the claimed occurrence becomes a job row and the queue worker executes it
@@ -39,12 +47,15 @@ export const liveRuns = new Set<string>();
 async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
   const now = new Date();
   const started: Promise<unknown>[] = [];
-  const [ws] = await db.select({ timezone: workspaces.timezone }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+  const [ws] = await db.select({ timezone: workspaces.timezone }).from(workspaces)
+    .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.pausedAt))).limit(1);
+  if (!ws) return started;
   // Routines saved before this feature have no due time; give them one rather than showing "not scheduled".
   const unanchored = await db.select().from(routines).where(and(eq(routines.workspaceId, workspaceId), eq(routines.enabled, true), isNull(routines.nextRunAt))).limit(10);
   for (const row of unanchored) {
     const first = nextRunAt(row.schedule, row.timezone || ws?.timezone || "UTC", now);
-    if (first) await db.update(routines).set({ nextRunAt: first }).where(eq(routines.id, row.id));
+    if (first) await db.update(routines).set({ nextRunAt: first })
+      .where(and(eq(routines.id, row.id), isNull(routines.nextRunAt), activeWorkspaceAtClaim(workspaceId)));
   }
   const queueLive = await queueWorkerIsLive(now);
   const due = await db.select().from(routines)
@@ -64,7 +75,7 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const missed = schedule && routine.nextRunAt ? missedIntervalMs(schedule, routine.nextRunAt, now) : false;
     const [claimed] = await db.update(routines)
       .set({ lastRunAt: now, nextRunAt: next, lastStatus: queueLive ? "QUEUED" : "RUNNING" })
-      .where(and(eq(routines.id, routine.id), lte(routines.nextRunAt, now)))
+      .where(and(eq(routines.id, routine.id), lte(routines.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (!claimed) continue;
     if (queueLive) {
@@ -88,7 +99,7 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const nextCheck = nextRunAt(watch.cadence, ws?.timezone || "UTC", now);
     const [claimedWatch] = await db.update(watches)
       .set({ lastCheckedAt: now, nextCheckAt: nextCheck })
-      .where(and(eq(watches.id, watch.id), lte(watches.nextCheckAt, now)))
+      .where(and(eq(watches.id, watch.id), lte(watches.nextCheckAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (!claimedWatch) continue;
     const enqueued = await enqueueJob({ workspaceId, kind: "watch_check", subjectId: watch.id, payload: { watchId: watch.id }, idempotencyKey: occurrenceKey("watch_check", watch.id, dueAt ?? now), createdBy: "tick" });
@@ -103,7 +114,7 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const nextSend = nextRunAt(digest.cadence, ws?.timezone || "UTC", now);
     const [claimedDigest] = await db.update(digests)
       .set({ nextSendAt: nextSend })
-      .where(and(eq(digests.id, digest.id), lte(digests.nextSendAt, now)))
+      .where(and(eq(digests.id, digest.id), lte(digests.nextSendAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (!claimedDigest) continue;
     const enqueued = await enqueueJob({ workspaceId, kind: "digest", subjectId: digest.id, payload: { digestId: digest.id }, idempotencyKey: occurrenceKey("digest", digest.id, dueAt ?? now), createdBy: "tick" });
@@ -119,7 +130,7 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const next = nextRunAt(suite.cadence!, ws?.timezone || "UTC", now);
     const [claimedSuite] = await db.update(evalSuites)
       .set({ nextRunAt: next })
-      .where(and(eq(evalSuites.id, suite.id), lte(evalSuites.nextRunAt, now)))
+      .where(and(eq(evalSuites.id, suite.id), lte(evalSuites.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (!claimedSuite) continue;
     const enqueued = await enqueueJob({ workspaceId, kind: "eval_suite", subjectId: suite.id, payload: { suiteId: suite.id }, idempotencyKey: occurrenceKey("eval_suite", suite.id, dueAt ?? now), createdBy: "tick" });
@@ -176,14 +187,19 @@ export async function tickAllWorkspaces(source: TickSource, options: { wait?: bo
     const now = new Date();
     // Spec 30/44/54 — the always-on pass covers every queue-bearing table, not just routines: a
     // workspace whose only due work is a digest, a watch or a scheduled suite must tick too.
+    // Paused workspaces must not occupy the bounded due-workspace budget or advance schedules.
     const due = await db.selectDistinct({ workspaceId: routines.workspaceId }).from(routines)
-      .where(and(eq(routines.enabled, true), or(isNull(routines.nextRunAt), lte(routines.nextRunAt, now))));
+      .innerJoin(workspaces, eq(workspaces.id, routines.workspaceId))
+      .where(and(isNull(workspaces.pausedAt), eq(routines.enabled, true), or(isNull(routines.nextRunAt), lte(routines.nextRunAt, now))));
     const dueSuites = await db.selectDistinct({ workspaceId: evalSuites.workspaceId }).from(evalSuites)
-      .where(and(sql`${evalSuites.cadence} IS NOT NULL`, or(isNull(evalSuites.nextRunAt), lte(evalSuites.nextRunAt, now))));
+      .innerJoin(workspaces, eq(workspaces.id, evalSuites.workspaceId))
+      .where(and(isNull(workspaces.pausedAt), sql`${evalSuites.cadence} IS NOT NULL`, or(isNull(evalSuites.nextRunAt), lte(evalSuites.nextRunAt, now))));
     const dueDigests = await db.selectDistinct({ workspaceId: digests.workspaceId }).from(digests)
-      .where(and(eq(digests.enabled, true), or(isNull(digests.nextSendAt), lte(digests.nextSendAt, now))));
+      .innerJoin(workspaces, eq(workspaces.id, digests.workspaceId))
+      .where(and(isNull(workspaces.pausedAt), eq(digests.enabled, true), or(isNull(digests.nextSendAt), lte(digests.nextSendAt, now))));
     const dueWatches = await db.selectDistinct({ workspaceId: watches.workspaceId }).from(watches)
-      .where(and(eq(watches.enabled, true), or(isNull(watches.nextCheckAt), lte(watches.nextCheckAt, now))));
+      .innerJoin(workspaces, eq(workspaces.id, watches.workspaceId))
+      .where(and(isNull(workspaces.pausedAt), eq(watches.enabled, true), or(isNull(watches.nextCheckAt), lte(watches.nextCheckAt, now))));
     const workspaceIds = new Set([...due, ...dueSuites, ...dueDigests, ...dueWatches].map(r => r.workspaceId));
     const dueList = [...workspaceIds].map(workspaceId => ({ workspaceId }));
     // One tick never opens an unbounded number of per-workspace passes. Whatever is left waits for

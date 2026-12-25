@@ -1664,9 +1664,9 @@ export default function Workbench() {
             <div className="kv"><span>Queued jobs waiting</span><span className="push mono">{data.queue.pending}</span></div>
             <div className="kv"><span>Running jobs with missing or expired lease</span><span className="push mono">{data.queue.stalled}</span></div>
             {data.queue.stalled > 0 && <p className="hint">These jobs need inspection, not automatic replay. An external action may already have occurred; review the recorded run and delivery history.</p>}
-            <div className="kv"><span>Workspace queue</span><span className="push">{data.queue.paused
-              ? <button className="ghost" disabled={busy} onClick={() => act("resumeWork", {}, "Queue resumed — jobs continue where they waited")}><Play size={14} />Resume queue</button>
-              : <button className="ghost" disabled={busy} onClick={() => act("pauseWork", {}, "Queue paused — queued jobs wait, nothing new starts")}><Pause size={14} />Pause queue</button>}</span></div>
+            <div className="kv"><span>Automatic work</span><span className="push">{data.queue.paused
+              ? <button className="ghost" disabled={busy} onClick={() => act("resumeWork", {}, "Work resumed — due schedules and queued jobs can continue")}><Play size={14} />Resume work</button>
+              : <button className="ghost" disabled={busy} onClick={() => act("pauseWork", {}, "Work paused — new scheduled and queue claims wait; already-claimed work may finish")}><Pause size={14} />Pause work</button>}</span></div>
             {data.jobs.length ? <details className="reasoning"><summary>recent queue activity · {data.jobs.length}</summary><div className="reasoning-body">{data.jobs.slice(0, 10).map(j => <p key={j.id} className="mono" style={{ margin: "0 0 4px" }}>{stamp(j.createdAt)} · {j.kind} · {j.stalled ? "running — lease needs inspection" : j.status.toLowerCase()} · attempt {j.attempts}/{j.maxAttempts}{j.lastError ? ` · ${j.lastError.slice(0, 90)}` : ""}</p>)}</div></details> : null}
           </div>
           <div className="pane-tabs"><Tabs value={autoTab} onChange={setAutoTab} items={[{ id: "routines", label: "Routines", count: data.routines.length }, { id: "runs", label: "Runs", count: data.runs.length }, { id: "evals", label: "Evals", count: data.evals.tasks.length }, { id: "goals", label: "Goals", count: data.goals.length }, { id: "always-on", label: "24/7 control room" }]} /></div>
