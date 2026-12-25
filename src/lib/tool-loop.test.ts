@@ -353,3 +353,96 @@ test("tool-loop metadata omits empty recall and preserves distinct stop reasons"
   const truncated = toolLoopMetadata(result, profile, null, empty);
   assert.equal(truncated.truncated, true);
 });
+
+test("a failed follow-up model turn preserves earlier tool sources and does not retry", async () => {
+  let turns = 0, searches = 0;
+  const events: string[] = [];
+  const result = await runToolLoop({
+    messages: [{ role: "user", content: "Research this" }],
+    tools: toolDefinitions(["web_search"], true),
+    allowed: ["web_search"],
+    deps: {
+      searchProfile: loadSearchProfile({ SEARCH_PROVIDER: "searxng", SEARCH_BASE_URL: "https://search.example" }),
+      fetchImpl: async () => { searches++; return new Response(JSON.stringify({ results: [{ title: "Source", url: "https://source.example", content: "Evidence" }] })); },
+    },
+    complete: async () => {
+      if (++turns === 1) return { content: "<think>Preparing to search", toolCalls: [call("web_search", { query: "topic" })] };
+      throw new Error("private-provider-debug-detail");
+    },
+    onEvent: e => events.push(e.status),
+  });
+  assert.equal(turns, 2, "no retry after a completed tool request");
+  assert.equal(searches, 1);
+  assert.deepEqual(events, ["running", "completed"]);
+  assert.equal(result.partial, true);
+  assert.equal(result.completionFailure, "completion");
+  assert.equal(result.stopped, false);
+  assert.equal(result.stepLimit, false);
+  assert.equal(result.repetitionLimit, false);
+  assert.match(result.content, /Could not complete the next model turn/);
+  assert.match(result.content, /answer is incomplete/);
+  assert.match(result.content, /<\/think>/, "notice is visible, outside open reasoning");
+  assert.doesNotMatch(result.content, /private-provider-debug-detail/);
+  assert.deepEqual(result.used, ["web_search"]);
+  assert.deepEqual(result.sources, [{ index: 1, title: "Source", url: "https://source.example" }]);
+  assert.deepEqual(result.citations, { cited: [], unresolved: [], uncited: [1] });
+  const metadata = toolLoopMetadata(result, { name: "fake", model: "model" }, null, { count: 0, ids: [], chars: 0, line: null });
+  assert.equal(metadata.completionFailure, "completion");
+  assert.equal(metadata.incomplete, true);
+  assert.equal(metadata.truncated, undefined);
+  assert.deepEqual(metadata.sources, result.sources);
+});
+
+test("budget refusal after tool work reports the real partial outcome without repeating the tool", async () => {
+  const quota = new Error("private-quota-debug-detail");
+  const name = "mcp:docs:search";
+  let turns = 0, effects = 0;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions([], false, [{ name, description: "Read" }]), allowed: [],
+    deps: { mcpExecutor: async () => { effects++; return { ok: true, output: "result" }; } },
+    complete: async () => {
+      if (++turns === 1) return { content: "", toolCalls: [call(name, { q: "x" })] };
+      throw quota;
+    },
+    classifyCompletionFailure: error => error === quota ? "budget" : "completion",
+  });
+  assert.equal(turns, 2);
+  assert.equal(effects, 1);
+  assert.equal(result.partial, true);
+  assert.equal(result.completionFailure, "budget");
+  assert.match(result.content, /daily model budget was reached after earlier tool requests/);
+  assert.doesNotMatch(result.content, /no model was called|private-quota-debug-detail/i);
+  const metadata = toolLoopMetadata(result, { name: "fake", model: "model" }, null, { count: 0, ids: [], chars: 0, line: null });
+  assert.equal(metadata.completionFailure, "budget");
+  assert.equal(metadata.incomplete, true);
+  assert.equal(metadata.truncated, undefined);
+});
+
+test("failure before any tool processing propagates the original error", async () => {
+  const original = new Error("first completion failed");
+  let events = 0;
+  await assert.rejects(runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false), allowed: ["calc"],
+    complete: async () => { throw original; },
+    onEvent: () => events++,
+  }), error => error === original);
+  assert.equal(events, 0);
+});
+
+test("a reader abort during the follow-up completion remains a stop, not a provider error", async () => {
+  let turns = 0, stop = false;
+  const result = await runToolLoop({
+    messages: [], tools: toolDefinitions(["calc"], false), allowed: ["calc"],
+    shouldStop: () => stop,
+    complete: async () => {
+      if (++turns === 1) return { content: "", toolCalls: [call("calc", { expression: "1+1" })] };
+      stop = true;
+      throw new Error("reader aborted");
+    },
+  });
+  assert.equal(turns, 2);
+  assert.deepEqual(result.used, ["calc"]);
+  assert.equal(result.stopped, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.completionFailure, undefined);
+});
