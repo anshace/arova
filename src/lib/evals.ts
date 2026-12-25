@@ -1,3 +1,5 @@
+import { readSuiteCoverage, readSuiteGate, type SuiteHistoryReadable } from "./suite-history.ts";
+
 /**
  * A deliberately small eval: one prompt, one answer, one expected fragment.
  *
@@ -68,18 +70,19 @@ export function summariseEvalResults(results: { status: string; durationMs: numb
   });
 }
 
-type HistoricalEvalRun = { status: string; passed: number; failed: number; skipped: number; errored: number };
-
-/**
- * Historical suite rows do not persist the expected task count or gate threshold. Even COMPLETE
- * with zero skips/errors describes the recorded scored subset, not verified full coverage.
- */
-export function describeHistoricalEvalRun(run: HistoricalEvalRun) {
+/** Legacy rows keep an unknown original denominator. New rows expose actual recorded coverage. */
+export function describeHistoricalEvalRun(run: SuiteHistoryReadable) {
   const scored = run.passed + run.failed;
   const passRate = scored ? run.passed / scored : null;
-  const knownIncomplete = run.status !== "COMPLETE" || run.skipped > 0 || run.errored > 0;
-  const evidence = !scored ? "unscored" : knownIncomplete ? "incomplete" : "scored-only";
-  const label = !scored ? "unscored" : `${run.passed}/${scored} passed${knownIncomplete ? " · incomplete" : ""}`;
-  const detail = `${scored} scored · ${run.skipped} skipped · ${run.errored} errored · ${knownIncomplete ? "known incomplete" : "recorded attempts only"} · original task count and gate threshold not recorded`;
-  return { scored, passRate, evidence, label, detail, tone: knownIncomplete ? "waiting" : "idle" };
+  const coverage = readSuiteCoverage(run);
+  const gate = readSuiteGate(run, coverage);
+  const knownIncomplete = coverage ? !coverage.complete : run.status !== "COMPLETE" || run.skipped > 0 || run.errored > 0;
+  const evidence = !scored ? "unscored" : coverage?.complete ? "complete" : knownIncomplete ? "incomplete" : "scored-only";
+  const baseLabel = !scored ? "unscored" : `${run.passed}/${scored} passed${knownIncomplete ? " · incomplete" : ""}`;
+  const label = gate ? `${baseLabel} · gate ${gate.verdict}` : coverage?.complete ? `${baseLabel} · all scored` : baseLabel;
+  const detail = coverage
+    ? `${scored}/${coverage.expected} intended tasks scored · ${run.skipped} skipped · ${run.errored} errored · ${coverage.missing} missing · ${coverage.unstarted} unstarted · ${coverage.complete ? "full scored coverage" : "incomplete coverage"} · ${gate ? `${gate.requireComplete ? "strict" : "default"} CI gate ≥ ${Math.round(gate.threshold * 100)}%: ${gate.verdict} (threshold ${gate.threshold})` : "no stored CI gate verdict"}`
+    : `${scored} scored · ${run.skipped} skipped · ${run.errored} errored · ${knownIncomplete ? "known incomplete" : "recorded attempts only"} · original task count and gate threshold not recorded`;
+  const tone = gate?.verdict === "PASS" ? "ran" : gate?.verdict === "FAIL" ? "fault" : knownIncomplete ? "waiting" : "idle";
+  return { scored, passRate, evidence, label, detail, tone, coverage, gate };
 }

@@ -11,6 +11,9 @@ test("schema readiness requirements cover the exact ownership manifest and curre
   assert.ok(REQUIRED_SCHEMA_COLUMNS.some(c => c.table_name === "jobs" && c.column_name === "lease_until"));
   assert.ok(REQUIRED_SCHEMA_COLUMNS.some(c => c.table_name === "messages" && c.column_name === "attachments"));
   assert.ok(REQUIRED_SCHEMA_COLUMNS.some(c => c.table_name === "sessions" && c.column_name === "token_hash"));
+  for (const column_name of ["expected_task_count", "available_task_count", "gate_threshold", "gate_require_complete", "gate_verdict"]) {
+    assert.ok(REQUIRED_SCHEMA_COLUMNS.some(c => c.table_name === "suite_runs" && c.column_name === column_name));
+  }
 });
 
 test("ready and unavailable responses expose only a generic boolean and prohibit client caching", async () => {

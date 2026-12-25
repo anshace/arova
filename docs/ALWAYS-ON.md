@@ -85,6 +85,7 @@ Before upgrading an existing installation:
    Compare its actual schema with the target release. Apply only the reviewed, **unapplied** SQL on
    that clone first; the baseline files are not idempotent. `npm run db:check` checks table ownership,
    not migration version or column compatibility. If the starting version is unknown, stop and reconcile it.
+   The additive 0010 suite history migration has its own [upgrade and rollback runbook](EVAL-HISTORY-MIGRATION.md).
 3. Apply the verified migration plan during the maintenance window. Before starting a queue worker for
    the first time on an existing volume, review pending work while scheduled work and writes remain
    paused. For example, use this read-only query (no payloads or credentials are selected):

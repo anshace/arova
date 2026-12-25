@@ -231,7 +231,7 @@ export async function board(workspaceId: string, requestActor?: Actor | null) {
     // Spec 55 — per-seat inbound identity: the token is the address, so the board (which already
     // holds channel tokens) can render the copyable webhook URL.
     inboxes: inboxList.map(i => ({ id: i.id, agentId: i.agentId, slug: i.slug, token: i.token, enabled: i.enabled, allowedSenders: i.allowedSenders, lastInboundAt: i.lastInboundAt?.toISOString() ?? null, createdAt: i.createdAt.toISOString() })),
-    suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
+    suiteRuns: suiteRunHistory.map(h => ({ id: h.id, suiteId: h.suiteId, status: h.status, passed: h.passed, failed: h.failed, skipped: h.skipped, errored: h.errored, modelCalls: h.modelCalls, trigger: h.trigger, expectedTaskCount: h.expectedTaskCount, availableTaskCount: h.availableTaskCount, gateThreshold: h.gateThreshold, gateRequireComplete: h.gateRequireComplete, gateVerdict: h.gateVerdict, startedAt: h.startedAt.toISOString(), finishedAt: h.finishedAt?.toISOString() ?? null })),
     toolPolicy: { allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS).length, credentialKeyConfigured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY) },
     // Spec 46 — the usage rows priced where the env declares a price; unpriced providers carry
     // null, and the UI says so instead of implying free work.
