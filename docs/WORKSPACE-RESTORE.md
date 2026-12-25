@@ -59,3 +59,9 @@ omission counts. It sets no workspace/session cookie. A signed-in member may use
 `POST /api/auth/workspace` with JSON `{"workspaceId":"<active-membership-id>"}` and the same
 source context header. Selecting a different authorized workspace rotates only that browser's
 session token and preserves its absolute expiry. No foreign or removed membership is admitted.
+
+## Exported integration diagnostics
+
+Audit and full exports omit raw channel `lastError` values, representing a recorded error with a fixed omission marker. Delivery counters, last status, timestamps and the redacted target host remain. For recorded `digest.sent` events the two known producer formats become fixed success/failure descriptions; unknown formats report an unknown outcome. Full exports similarly omit watch `lastError` and replace the body/error evidence of system watch-failure attention items; the severity, status, timestamps and watch/job references are retained. Delivery-log rows, queue error details, and raw connection configuration are not exported as collections. The operational database and troubleshooting views are unchanged; restoration uses the same supported workspace records, not connection diagnostics.
+
+These field-level projections are **not** a general scrub of historical text. Chat, reports, observations, saved URLs, activity descriptions and other free-form records may still contain private material. Review either format before sharing it.
