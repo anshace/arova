@@ -134,6 +134,14 @@ export function summonCeiling(facts: { envMax: number; seatMaxTurns: number | nu
   return Math.min(env, Math.max(0, Math.trunc(facts.seatMaxTurns) - 1));
 }
 
+/** A consultation chain inherits the original seat's absolute summon ceiling. Each receiving
+ * seat and the server can narrow that ceiling, never replenish or widen it for another hop. */
+export function inheritedSummonCeiling(facts: { inherited: number; envMax: number; seatMaxTurns: number | null }): number {
+  const inherited = Number.isFinite(facts.inherited) ? Math.max(0, Math.trunc(facts.inherited)) : 0;
+  const own = summonCeiling(facts);
+  return Number.isFinite(own) ? Math.min(inherited, own) : 0;
+}
+
 /** A failed summons adds no answer to the routing context. With nothing gathered, the next
  * eligible teammate is still routed against the original brief, not a nonexistent last reply. */
 export function briefConsultQuestion(asked: string, gathered: readonly { peer: { name: string }; answer: string }[]): string {

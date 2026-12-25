@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  briefConsultQuestion, budgetStopRow, channelSubject, denialBreaker, hermeticPeers, mayFoundOrg, mayStaffOrg, noReportStopRow, requestedOrgName, resolveLead, summarisePost, summonCeiling, type Verdict,
+  inheritedSummonCeiling, briefConsultQuestion, budgetStopRow, channelSubject, denialBreaker, hermeticPeers, mayFoundOrg, mayStaffOrg, noReportStopRow, requestedOrgName, resolveLead, summarisePost, summonCeiling, type Verdict,
 } from "./channel.ts";
 
 /** A refusal must be a refusal before anyone reads its reason. */
@@ -163,4 +163,29 @@ test("follow-up routing uses genuine gathered answers, not failed or unasked sea
   assert.match(text, /^Original brief\n\nAlready gathered from Researcher and Analyst: x{600}\n/);
   assert.doesNotMatch(text, /x{601}|First answer/);
   assert.match(text, /Consult again only if another seat's judgement is genuinely still missing\.$/);
+});
+
+test("the origin's consultation ceiling cannot be replenished by a more permissive peer", () => {
+  const origin = summonCeiling({ envMax: 5, seatMaxTurns: 2 });
+  assert.equal(origin, 1);
+  const peer = inheritedSummonCeiling({ inherited: origin, envMax: 5, seatMaxTurns: 8 });
+  assert.equal(peer, 1);
+  assert.equal(1 < peer, false, "the initial consultation already consumed the one permitted summon");
+});
+
+test("a receiving seat's tighter limit remains inherited by every later peer", () => {
+  const origin = summonCeiling({ envMax: 5, seatMaxTurns: 8 });
+  const tighter = inheritedSummonCeiling({ inherited: origin, envMax: 5, seatMaxTurns: 3 });
+  assert.equal(tighter, 2);
+  const next = inheritedSummonCeiling({ inherited: tighter, envMax: 5, seatMaxTurns: 20 });
+  assert.equal(next, 2);
+  assert.equal(2 < next, false);
+});
+
+test("the server still narrows inherited consultation ceilings; no-subconsult and invalid ceilings fail closed", () => {
+  assert.equal(inheritedSummonCeiling({ inherited: 7, envMax: 2, seatMaxTurns: 10 }), 2);
+  assert.equal(inheritedSummonCeiling({ inherited: 0, envMax: 8, seatMaxTurns: 20 }), 0);
+  assert.equal(inheritedSummonCeiling({ inherited: NaN, envMax: 8, seatMaxTurns: 20 }), 0);
+  assert.equal(inheritedSummonCeiling({ inherited: Infinity, envMax: 8, seatMaxTurns: 20 }), 0);
+  assert.equal(inheritedSummonCeiling({ inherited: 4, envMax: 8, seatMaxTurns: 1 }), 0);
 });

@@ -7,7 +7,7 @@ import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, type
 import { ORG_SYSTEM, buildPeerPrompt, decollide, extractJsonObject, extractRoster, fallbackRoster, isOrgIntent, isTeamIntent, mentionConsult, parseRouting, parseTurn, resolvePeer, routingPrompt, type Roster, type Routing } from "@/lib/orchestration";
 import { allowsAction, normaliseCapabilities, planBlocks, resolveTools, tokenBudgetFor } from "@/lib/tools";
 import { decollideOrg, normaliseOrg, orgTemplate, type Org } from "@/lib/org";
-import { requestedOrgName, summonCeiling, denialBreaker, type ApprovalOutcome } from "@/lib/channel";
+import { requestedOrgName, summonCeiling, inheritedSummonCeiling, denialBreaker, type ApprovalOutcome } from "@/lib/channel";
 import { splitReasoning } from "@/lib/markdown";
 import { sendPush } from "@/lib/push";
 import { audit } from "@/lib/audit";
@@ -225,18 +225,20 @@ export async function consultPeer(
   asker: { id: string; name: string },
   peer: Peer,
   question: string,
-  chain: { depth: number; visited: string[]; send: (payload: Record<string, unknown>) => void; signal?: AbortSignal; beforeRequest?: () => Promise<void> },
+  chain: { depth: number; ceiling: number; visited: string[]; send: (payload: Record<string, unknown>) => void; signal?: AbortSignal; beforeRequest?: () => Promise<void> },
 ): Promise<string> {
   const profile = resolveForAgent(peer.provider, loadProfiles());
   if (!profile.configured) throw new Error(`${peer.name} uses ${profile.label}, which has no key on this server`);
   const caps = normaliseCapabilities(peer.capabilities);
   let gathered = "";
-  // Each seat's own turn ceiling bounds how far it may reach; a seat allowed one turn answers alone.
-  if (chain.depth < summonCeiling({ envMax: maxDelegations(), seatMaxTurns: caps.maxTurns }) && resolveTools(caps, { hasTeam: true }).includes("consult_teammate") && !planBlocks("consult_teammate", caps.permissionMode)) {
+  // The originating seat's limit is a ceiling across this entire chain, not a new allowance
+  // for each peer. A receiving seat can narrow it further, never widen it.
+  const ceiling = inheritedSummonCeiling({ inherited: chain.ceiling, envMax: maxDelegations(), seatMaxTurns: caps.maxTurns });
+  if (chain.depth < ceiling && resolveTools(caps, { hasTeam: true }).includes("consult_teammate") && !planBlocks("consult_teammate", caps.permissionMode)) {
     const below = (await peersOf(workspaceId, { id: peer.id, teamId: peer.teamId ?? null }))
       .filter(p => !chain.visited.includes(p.id) && allowsAction(caps, "consult_teammate", p.id));
     if (below.length) {
-      let decision = await routeDecision(question, below, profile, workspaceId, { consult: true, handoff: false, approval: false, build: false }, chain.signal);
+      let decision = await routeDecision(question, below, profile, workspaceId, { consult: true, handoff: false, approval: false, build: false }, chain.signal, [], chain.beforeRequest);
       if (decision.action === "none") {
         const named = mentionConsult(question, below, peer.id);
         if (named) decision = { action: "consult", agent: named.agent, question: named.question };
@@ -244,7 +246,7 @@ export async function consultPeer(
       const sub = decision.action === "consult" && decision.question ? resolvePeer(decision.agent ?? "", below, peer.id) : null;
       if (sub && decision.question) {
         chain.send({ type: "consult", from: peer.name, to: sub.name, role: sub.role, question: decision.question });
-        const subAnswer = await consultPeer(workspaceId, { id: peer.id, name: peer.name }, sub, decision.question, { depth: chain.depth + 1, visited: [...chain.visited, sub.id], send: chain.send, signal: chain.signal });
+        const subAnswer = await consultPeer(workspaceId, { id: peer.id, name: peer.name }, sub, decision.question, { depth: chain.depth + 1, ceiling, visited: [...chain.visited, sub.id], send: chain.send, signal: chain.signal, beforeRequest: chain.beforeRequest });
         gathered = `${String.fromCharCode(10)}${String.fromCharCode(10)}${sub.name} (${sub.role}) was asked "${decision.question}" and answered: ${subAnswer}. Weigh that against your own seat and disagree if it is wrong.`;
         await db.insert(delegations).values({ workspaceId, fromAgentId: peer.id, toAgentId: sub.id, question: decision.question, answer: subAnswer, model: profile.model, inputTokens: estimateTokens(question), outputTokens: estimateTokens(subAnswer) });
       }
@@ -491,7 +493,7 @@ export async function buildReply(workspaceId: string, agent: ChatAgent, history:
       const question = decision.question;
       const consultation = await attemptConsultation({
         name: peer.name, question,
-        request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, visited: [agent.id, peer.id], send: () => {} }),
+        request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, ceiling: plan.ceiling, visited: [agent.id, peer.id], send: () => {} }),
       });
       if (consultation.status === "answered") {
         hop = { peer, question, answer: consultation.answer };
@@ -648,7 +650,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
             const question = decision.question;
             const consultation = await attemptConsultation({
               name: peer.name, question,
-              request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, visited: [agent.id, peer.id], send: () => {}, signal: stop.signal }),
+              request: () => consultPeer(workspaceId, agent, peer, question, { depth: 1, ceiling: plan.ceiling, visited: [agent.id, peer.id], send: () => {}, signal: stop.signal }),
               stopped: () => closed,
             });
             if (consultation.status === "stopped") {
