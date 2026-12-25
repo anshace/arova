@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installationPreflight } from "./installation-preflight.ts";
+import { loadProfiles, resolveForAgent } from "./model-gateway.ts";
 
 const states = (env: Record<string, string | undefined>) => Object.fromEntries(installationPreflight(env).checks.map(row => [row.id, row.state]));
 
@@ -119,5 +120,32 @@ test("eval gate Doctor check shares threshold validity without attempting an eva
     assert.equal(report.blockers, 0);
     assert.equal(report.runtimeVerified, false);
     assert.doesNotMatch(JSON.stringify(report), /PRIVATE_BAD_THRESHOLD/);
+  }
+});
+
+test("Doctor distinguishes any complete provider from the actual Auto resolver's selected configuration", () => {
+  const cases = [
+    { env: {}, picked: "local", inventory: "not-configured", auto: "not-configured" },
+    { env: { PROVIDERS: "private-custom", PRIVATE_CUSTOM_BASE_URL: "https://private.invalid", PRIVATE_CUSTOM_MODEL: "fixture" }, picked: "local", inventory: "incomplete", auto: "not-configured" },
+    { env: { XAI_API_KEY: "fixture", XAI_BASE_URL: "PRIVATE_MALFORMED_URL", OPENAI_API_KEY: "fixture" }, picked: "xai", inventory: "configured-unverified", auto: "incomplete" },
+    { env: { XAI_API_KEY: " ", OPENAI_API_KEY: "fixture" }, picked: "xai", inventory: "configured-unverified", auto: "incomplete" },
+    { env: { XAI_API_KEY: "fixture", XAI_MODEL: " ", OPENAI_API_KEY: "fixture" }, picked: "xai", inventory: "configured-unverified", auto: "incomplete" },
+    { env: { XAI_API_KEY: "fixture", OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: "PRIVATE_MALFORMED_URL" }, picked: "xai", inventory: "configured-unverified", auto: "configured-unverified" },
+    { env: { OPENAI_API_KEY: "fixture" }, picked: "openai", inventory: "configured-unverified", auto: "configured-unverified" },
+    { env: { PROVIDERS: "private-custom", PRIVATE_CUSTOM_BASE_URL: "https://private.invalid", PRIVATE_CUSTOM_MODEL: "fixture", PRIVATE_CUSTOM_API_KEY: "PRIVATE_SECRET" }, picked: "private-custom", inventory: "configured-unverified", auto: "configured-unverified" },
+    { env: { XAI_API_KEY: "fixture", XAI_BASE_URL: "PRIVATE_MALFORMED_URL" }, picked: "xai", inventory: "incomplete", auto: "incomplete" },
+  ];
+  for (const { env, picked, inventory, auto } of cases) {
+    assert.equal(resolveForAgent("auto", loadProfiles(env)).name, picked);
+    const report = installationPreflight({ ...env, DATABASE_URL: "postgres://fixture.invalid/db" });
+    assert.equal(report.checks.find(c => c.id === "model")?.state, inventory);
+    const selected = report.checks.find(c => c.id === "model-auto");
+    assert.equal(selected?.state, auto, picked);
+    assert.equal(selected?.blocker, false);
+    assert.equal(report.blockers, 0);
+    assert.equal(report.runtimeVerified, false);
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE_MALFORMED_URL|PRIVATE_SECRET|private.invalid|private-custom/i);
+    if (auto === "incomplete") assert.match(selected?.nextCheck ?? "", /first configured profile/);
+    if (auto === "not-configured") assert.match(selected?.nextCheck ?? "", /local replies/);
   }
 });

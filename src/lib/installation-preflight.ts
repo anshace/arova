@@ -6,7 +6,7 @@ import { loadAuthProviders } from "./auth-providers.ts";
 import { enrollmentDiagnostics } from "./auth-enrollment.ts";
 import { evalGateThreshold } from "./eval-gate-config.ts";
 import { hasCredentialKey } from "./credentials.ts";
-import { apiKeyFor, loadProfiles, type Env } from "./model-gateway.ts";
+import { apiKeyFor, loadProfiles, resolveForAgent, type Env, type ProviderProfile } from "./model-gateway.ts";
 import { loadSearchProfile } from "./web-search.ts";
 import { workerEnabled } from "./worker-config.ts";
 
@@ -39,6 +39,11 @@ function urlState(value: string | undefined, protocols: readonly string[]): Setu
   return parseUrl(value, protocols) ? configured : "incomplete";
 }
 
+/** A complete profile is syntactic evidence only, never provider reachability or authentication. */
+function modelConfigComplete(profile: ProviderProfile, env: Env): boolean {
+  return Boolean(profile.configured && apiKeyFor(profile.name, env)?.trim() && profile.model.trim() && parseUrl(profile.base, ["https:", "http:"]));
+}
+
 /** Enrollment is configuration-only: there may already be an owner in the database. */
 function enrollmentChecks(env: Env): SetupItem[] {
   const { required, bootstrap, allowedEmailCount, invalidAllowedEmailCount } = enrollmentDiagnostics(env);
@@ -66,9 +71,18 @@ function enrollmentChecks(env: Env): SetupItem[] {
 export function installationPreflight(env: Env): DoctorReport {
   const dbState = urlState(env.DATABASE_URL, ["postgres:", "postgresql:"]);
   const profiles = loadProfiles(env);
-  const usableModelConfig = profiles.some(p => p.configured && apiKeyFor(p.name, env)?.trim() && p.model.trim() && parseUrl(p.base, ["https:", "http:"]));
+  const usableModelConfig = profiles.some(p => modelConfigComplete(p, env));
   const modelSelected = profiles.some(p => p.configured) || [env.PROVIDERS, env.XAI_API_KEY, env.OPENAI_API_KEY, env.XAI_BASE_URL, env.OPENAI_BASE_URL, env.XAI_MODEL, env.OPENAI_MODEL].some(value => Boolean(value?.trim()));
   const modelState = usableModelConfig ? configured : modelSelected ? "incomplete" : absent;
+  // Runtime Auto selection takes the first raw-configured profile. A later complete profile
+  // does not change which one Auto chooses; report that distinction without changing routing.
+  const automaticProfile = resolveForAgent("auto", profiles);
+  const autoState = automaticProfile.configured ? (modelConfigComplete(automaticProfile, env) ? configured : "incomplete") : absent;
+  const autoNext = autoState === configured
+    ? "Auto selects a syntactically complete profile; verify a harmless provider-backed reply. Connectivity, authentication and explicit seat selections are not checked."
+    : autoState === "incomplete"
+      ? "Auto selects the first configured profile even if incomplete. Correct that profile; a later complete profile alone does not override Auto selection."
+      : "Auto has no configured provider and resolves to local replies, not a model-backed result. Configure a complete profile to use model replies.";
 
   const auth = loadAuthProviders(env);
   const usableSignInConfig = auth.providers.some(p => p.clientId.trim() && p.clientSecret.trim() && parseUrl(p.issuer, ["https:"]));
@@ -88,7 +102,8 @@ export function installationPreflight(env: Env): DoctorReport {
 
   const checks: SetupItem[] = [
     { id: "database", state: dbState, blocker: dbState !== configured, nextCheck: "Set DATABASE_URL for a dedicated PostgreSQL database; then run db:check and verify its schema separately." },
-    { id: "model", state: modelState, blocker: false, nextCheck: "Configure a built-in or custom Chat Completions profile; verify a harmless provider-backed reply." },
+    { id: "model", state: modelState, blocker: false, nextCheck: "Configure a built-in or custom Chat Completions profile. This inventory checks any syntactically complete profile, not the Auto choice; verify a harmless provider-backed reply." },
+    { id: "model-auto", state: autoState, blocker: false, nextCheck: autoNext },
     { id: "eval-gate", state: evalGateThreshold(env.EVAL_GATE_MIN_PASS) === null ? "incomplete" : configured, blocker: false, nextCheck: "Set EVAL_GATE_MIN_PASS to a fraction from 0 to 1 (default 0.9). Run npm run evals -- --require-complete against an intended test installation; Doctor cannot verify suite coverage or model results." },
     { id: "sign-in", state: signInState, blocker: requiredSignIn && !usableSignInConfig, nextCheck: "Configure AUTH_PROVIDERS and the named OIDC client credentials/issuer; verify sign-in, membership and sign-out." },
     ...enrollmentChecks(env),
