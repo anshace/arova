@@ -46,3 +46,22 @@ test("bounded sample does not pretend quiet or absent suites have verified cover
   assert.equal(evidence.gaps.length, 0, "older out-of-sample row not used as current evidence");
   assert.equal(collectEvalDigestEvidence([], names, undefined).unrepresentedSuites, 1);
 });
+
+test("persisted intended/available task counts reveal missing coverage even on COMPLETE perfect scored subset", () => {
+  const partial = row({ expectedTaskCount: 2, availableTaskCount: 1 });
+  const evidence = collectEvalDigestEvidence([partial], names, undefined);
+  assert.equal(evidence.gaps.length, 1);
+  assert.deepEqual(evidence.gaps[0].coverage, { expected: 2, available: 1, scored: 1, missing: 1, unstarted: 0, complete: false });
+  const full = row({ expectedTaskCount: 1, availableTaskCount: 1 });
+  assert.equal(collectEvalDigestEvidence([full], names, undefined).gaps.length, 0);
+  const legacy = row({ expectedTaskCount: null, availableTaskCount: null });
+  assert.equal(collectEvalDigestEvidence([legacy], names, undefined).gaps.length, 0, "unknown legacy coverage is not reconstructed from current suite");
+});
+
+test("a persisted CI gate failure stays visible when the current threshold was lowered", () => {
+  const latest = row({ passed: 4, failed: 1, expectedTaskCount: 5, availableTaskCount: 5, trigger: "ci", gateThreshold: 0.9, gateRequireComplete: true, gateVerdict: "FAIL" });
+  const evidence = collectEvalDigestEvidence([latest], names, "0.5");
+  assert.equal(evidence.drift.length, 0);
+  assert.equal(evidence.gaps.length, 0);
+  assert.deepEqual(evidence.storedGateFailures, [{ suite: "Daily baseline", gate: { threshold: 0.9, requireComplete: true, verdict: "FAIL" } }]);
+});

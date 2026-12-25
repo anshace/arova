@@ -6,6 +6,7 @@
  */
 
 import { EVAL_DIGEST_HISTORY_LIMIT, type EvalDigestEvidence } from "./eval-digest.ts";
+import type { RecordedSuiteGate } from "./suite-history.ts";
 
 export type DigestFacts = {
   /** Open attention items, most severe first (as the caller ordered them). */
@@ -27,6 +28,8 @@ export type DigestFacts = {
 /** One digest section: a heading, the rows that earned it, and the honest empty line. */
 export type DigestSection = { heading: string; lines: string[]; empty: string };
 
+const recordedGateLabel = (gate: RecordedSuiteGate) => `recorded ${gate.requireComplete ? "strict" : "default"} CI gate (threshold ${gate.threshold}): ${gate.verdict}`;
+
 export function digestSections(facts: DigestFacts): DigestSection[] {
   const urgent = facts.attention.filter(a => a.severity === "urgent");
   const attention = facts.attention.filter(a => a.severity !== "urgent");
@@ -37,17 +40,19 @@ export function digestSections(facts: DigestFacts): DigestSection[] {
   if (facts.paused.length) sections.push({ heading: "Paused by the ladder", lines: facts.paused.map(p => `${p.title} (${p.kind}) — ${p.why}`), empty: "" });
   if (facts.deadLettered.length) sections.push({ heading: "Dead-lettered jobs", lines: facts.deadLettered.slice(0, 5).map(j => `${j.kind} — ${j.lastError ?? "no error recorded"}`), empty: "" });
   const evals = facts.evalEvidence;
-  if (evals.gaps.length || evals.gateInvalid || evals.unrepresentedSuites || evals.drift.length) {
-    const lines = evals.gaps.slice(0, 5).map(e => `${e.suite}: latest run ${e.passRate === null ? "unscored" : `incomplete (${Math.round(e.passRate * 100)}% of ${e.scored} scored)`} · ${e.skipped} skipped · ${e.errored} errored${e.stoppedAtCeiling ? " · stopped at ceiling" : ""}${e.passRate === null && e.previous !== null ? ` · prior scored rate ${Math.round(e.previous * 100)}% (not current)` : ""} — review the run before relying on its evals.`);
+  if (evals.gaps.length || evals.storedGateFailures.length || evals.gateInvalid || evals.unrepresentedSuites || evals.drift.length) {
+    const lines = evals.gaps.slice(0, 5).map(e => `${e.suite}: latest run ${e.passRate === null ? "unscored" : `incomplete (${Math.round(e.passRate * 100)}% of ${e.scored} scored)`} · ${e.skipped} skipped · ${e.errored} errored${e.coverage ? ` · ${e.coverage.scored}/${e.coverage.expected} intended scored · ${e.coverage.missing} missing · ${e.coverage.unstarted} unstarted` : " · original task total unknown"}${e.stoppedAtCeiling ? " · stopped at ceiling" : ""}${e.passRate === null && e.previous !== null ? ` · prior scored rate ${Math.round(e.previous * 100)}% (not current)` : ""}${e.recordedGate ? ` · ${recordedGateLabel(e.recordedGate)}` : ""} — review the run before relying on its evals.`);
     if (evals.gaps.length > 5) lines.push(`${evals.gaps.length - 5} additional coverage gap(s) in the sample.`);
+    lines.push(...evals.storedGateFailures.slice(0, 5).map(e => `${e.suite}: ${recordedGateLabel(e.gate)} — review the failed CI run.`));
+    if (evals.storedGateFailures.length > 5) lines.push(`${evals.storedGateFailures.length - 5} additional recorded gate failure(s) in the sample.`);
     if (evals.gateInvalid) lines.push("EVAL_GATE_MIN_PASS is invalid; threshold comparison omitted until corrected. Drops from a prior scored rate may still be reported.");
     if (evals.unrepresentedSuites) lines.push(`${evals.unrepresentedSuites} configured suite(s) not represented in the recent history sample; no conclusion about them.`);
-    lines.push(`Based on ${evals.sampledRuns} newest stored suite run(s), up to ${EVAL_DIGEST_HISTORY_LIMIT}. Historical task totals are not recorded; scored rates do not prove full coverage.`);
+    lines.push(`Based on ${evals.sampledRuns} newest stored suite run(s), up to ${EVAL_DIGEST_HISTORY_LIMIT}. Legacy history may lack original task totals; scored rates alone do not prove full coverage. Drift uses the current threshold, not a stored gate verdict.`);
     sections.push({ heading: "Eval evidence", lines, empty: "" });
   }
   if (evals.drift.length) sections.push({
     heading: "Eval drift",
-    lines: evals.drift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}% of ${e.scored} scored${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}% of scored)` : ""} — run the suite and read the failures before trusting this seat`),
+    lines: evals.drift.slice(0, 5).map(e => `${e.suite}: ${Math.round(e.passRate * 100)}% of ${e.scored} scored${e.previous !== null ? ` (was ${Math.round(e.previous * 100)}% of scored)` : ""}${e.recordedGate ? ` · ${recordedGateLabel(e.recordedGate)}` : ""} — run the suite and read the failures before trusting this seat`),
     empty: "",
   });
   sections.push({

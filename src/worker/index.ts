@@ -28,7 +28,8 @@ import { attentionDecision, evaluateCondition, watchDedupeKey, watchFailure } fr
 import { webFetch } from "@/lib/web-fetch";
 import { nextRunAt } from "@/lib/scheduler";
 import { resolveLead } from "@/lib/channel";
-import { runSuiteTasks } from "@/lib/suite";
+import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
+import { buildSuiteRunHistoryValues } from "@/lib/suite-history";
 import { executeEvalTask } from "@/lib/eval-runner";
 import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
@@ -253,9 +254,10 @@ async function execute(job: JobRow) {
       const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, suite.workspaceId), eq(evalTasks.agentId, suite.agentId))))
         .filter(t => suite.taskIds.includes(t.id))
         .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
+      const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
       const startedAt = new Date();
       let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
-      let status = "COMPLETE";
+      let status: SuiteStatus = "COMPLETE";
       const profile = agent ? resolveForAgent(agent.provider, loadProfiles()) : null;
       if (!agent || !profile || !profile.configured || profile.name === "local" || !tasks.length) {
         status = "SKIPPED";
@@ -267,7 +269,7 @@ async function execute(job: JobRow) {
         status = outcome.status;
       }
       await finalize(job, { status: "COMPLETED" });
-      await db.insert(suiteRuns).values({ workspaceId: suite.workspaceId, suiteId: suite.id, status, ...counts, trigger: "queue", startedAt, finishedAt: new Date() });
+      await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId: suite.workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, trigger: "queue", startedAt, finishedAt: new Date() }));
       await db.update(evalSuites).set({ ...counts, status, startedAt, finishedAt: new Date() }).where(eq(evalSuites.id, suite.id));
       await db.insert(events).values({ workspaceId: suite.workspaceId, agentId: suite.agentId, type: "suite.scheduled_run", detail: `${suite.name}: ${status} (${counts.passed}/${counts.passed + counts.failed} scored)` });
     } else if (job.kind === "channel_retry") {
