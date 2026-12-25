@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { channelOccurrenceKeys } from "./channel-occurrence.ts";
 import { getTableName, type Table } from "drizzle-orm";
 
 test("generic channel remains synchronous, including failure and stored-result replay", { timeout: 10_000 }, async () => {
@@ -9,7 +10,7 @@ test("generic channel remains synchronous, including failure and stored-result r
     channels: [{ id: "channel", name: "Fixture channel", enabled: true, workspaceId: "workspace", teamId: "team" }],
     teams: [{ id: "team", name: "Fixture team", leadAgentId: "lead" }],
     agents: [{ id: "lead", name: "Fixture lead", status: "ACTIVE", managerId: null }],
-    runs: [],
+    runs: [], channel_deliveries: [],
   };
   let calls = 0, cooldown = true, outcome = "COMPLETED";
   const inserts: string[] = [];
@@ -56,11 +57,18 @@ test("generic channel remains synchronous, including failure and stored-result r
     const writes = inserts.length;
     cooldown = false;
     assert.equal((await call(JSON.stringify({ text: "distinct brief" }))).status, 429);
-    rows.runs = [{ id: "earlier-run", status: "FAILED", summary: "old failure" }];
+    const keys = channelOccurrenceKeys("workspace", "channel", "not-a-real-token", "synthetic failure", "opaque-fixture");
+    rows.runs = [{ id: "earlier-run", key: keys.scoped }];
+    rows.channel_deliveries = [{ status: "FAILED", summary: "old failure" }];
     const repeated = await call(JSON.stringify({ text: "synthetic failure" }));
     assert.equal(repeated.status, 502);
     const prior = await repeated.json();
     assert.deepEqual([prior.deduplicated, prior.runId, prior.summary], [true, "earlier-run", "old failure"]);
+    assert.equal(calls, 2); assert.equal(inserts.length, writes);
+    rows.channel_deliveries = [];
+    const unresolved = await call(JSON.stringify({ text: "synthetic failure" }));
+    assert.equal(unresolved.status, 409);
+    assert.doesNotMatch(await unresolved.text(), /earlier-run|old failure/);
     assert.equal(calls, 2); assert.equal(inserts.length, writes);
   } finally { release.resolve(); hooks.deregister(); delete obj.__genericChannelContract; }
 });

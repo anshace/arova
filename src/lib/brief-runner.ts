@@ -1,3 +1,4 @@
+import { CHANNEL_OCCURRENCE_PREFIX } from "./channels/channel-occurrence.ts";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { delegations, runs, runSteps, teams } from "@/db/schema";
@@ -48,6 +49,8 @@ export async function runBrief(workspaceId: string, team: TeamRow, lead: ChatAge
   const [run] = await db.insert(runs).values({ workspaceId, agentId: lead.id, agentVersionId: leadVersionId, title: `Brief · ${team.name}`, status: "RUNNING", summary: asked.slice(0, 240), initiator, idempotencyKey, startedAt: new Date() })
     .onConflictDoNothing({ target: [runs.workspaceId, runs.idempotencyKey] }).returning();
   if (!run) {
+    // Only the originating channel may recover this result from its own completed receipt.
+    if (idempotencyKey?.startsWith(CHANNEL_OCCURRENCE_PREFIX)) return { runId: "", status: "UNKNOWN", summary: "The channel occurrence is unconfirmed." };
     // A retry of the same inbound request: return the run already on record instead of buying it twice.
     const [existing] = await db.select().from(runs)
       .where(and(eq(runs.workspaceId, workspaceId), eq(runs.idempotencyKey, idempotencyKey ?? ""))).limit(1);
