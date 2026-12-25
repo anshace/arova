@@ -12,6 +12,7 @@ import { parseMarkdown, splitReasoning, type Block, type Inline as MdInline } fr
 import { hueFor, hueVars, sectionColor } from "@/lib/identity";
 import { describeSchedule } from "@/lib/scheduler";
 import { researchBrief } from "@/lib/research";
+import { describeHistoricalEvalRun, type EvalSummary } from "@/lib/evals";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
 import { ScheduleBuilder } from "./ScheduleBuilder";
 import { RoutinePreflight } from "./RoutinePreflight";
@@ -73,7 +74,6 @@ type Channel = { id: string; teamId: string | null; name: string; kind: string; 
 type ChannelDelivery = { id: string; channelId: string; direction: string; event: string; status: string; detail: string; runId: string | null; createdAt: string };
 type EvalTask = { id: string; agentId: string; name: string; prompt: string; expected: string; createdAt: string };
 type EvalResultRow = { id: string; taskId: string; agentId: string; runId: string | null; status: string; score: number; detail: string; durationMs: number; createdAt: string };
-type EvalSummary = { attempts: number; passed: number; failed: number; skipped: number; passRate: number | null; medianMs: number | null };
 type ResearchProject = { id: string; name: string; question: string; status: string; agentId: string | null; teamId: string | null; createdAt: string; updatedAt: string; sourceCount: number; findingCount: number };
 type ResearchSource = { id: string; projectId: string; url: string; host: string; title: string; excerpt: string; note: string; tag: string; pinned: boolean; addedBy: string; fetchedAt: string | null; createdAt: string };
 type ResearchFinding = { id: string; projectId: string; text: string; sourceIds: string[]; createdAt: string };
@@ -1681,10 +1681,10 @@ export default function Workbench() {
           {autoTab === "always-on" && <AlwaysOn info={data.scheduler} origin={origin} routineCount={data.routines.length} enabledCount={data.routines.filter(r => r.enabled).length} onRefresh={() => { void load(); }}
             onPreset={schedule => { setRoutineForm({ name: "", description: "", schedule, agentId: agent?.id ?? data.agents[0]?.id ?? "" }); setDialog("routine"); }} />}
           {autoTab === "evals" && <div>
-            <div className="kv"><span>Pass rate</span><span className="push mono">{data.evals.summary.passRate === null ? "no scored attempts" : `${Math.round(data.evals.summary.passRate * 100)}%`}</span></div>
-            <div className="kv"><span>Attempts</span><span className="push mono">{data.evals.summary.attempts} · {data.evals.summary.passed} passed · {data.evals.summary.failed} failed · {data.evals.summary.skipped} skipped</span></div>
+            <div className="kv"><span>Pass rate (scored)</span><span className="push mono">{data.evals.summary.passRate === null ? "no scored attempts" : `${Math.round(data.evals.summary.passRate * 100)}% of ${data.evals.summary.scored} scored`}</span></div>
+            <div className="kv"><span>Attempts</span><span className="push mono">{data.evals.summary.attempts} total · {data.evals.summary.passed} passed · {data.evals.summary.failed} failed · {data.evals.summary.skipped} skipped · {data.evals.summary.errored} errored{data.evals.summary.unclassified > 0 ? ` · ${data.evals.summary.unclassified} unclassified` : ""}</span></div>
             <div className="kv"><span>Median duration</span><span className="push mono">{data.evals.summary.medianMs === null ? "no measurement" : `${data.evals.summary.medianMs} ms`}</span></div>
-            <p className="hint">These totals are SQL counts over every scored attempt in this workspace, not the newest page of results below.</p>
+            <p className="hint">These totals cover every recorded attempt in this workspace, not the newest page below. Pass rate and median duration use scored attempts only; skips and errors remain visible in the breakdown.</p>
             <p className="hint">One prompt, one answer, one expected fragment. The score is a case-insensitive substring check, not a model judge — cheap, replayable, and exactly as narrow as it looks.</p>
             <h2 className="pane-h2">Suites<span className="mono">tasks + a call ceiling</span></h2>
             <div className="stack"><div className="block">
@@ -1707,16 +1707,18 @@ export default function Workbench() {
             <h2 className="pane-h2">History &amp; trend<span className="mono">spec 45 · {data.suiteRuns.length} run(s)</span></h2>
             {data.suiteRuns.length ? <div className="rows">{data.evals.suites.map(s => {
               const runs = data.suiteRuns.filter(h => h.suiteId === s.id).slice(0, 8);
-              const scored = runs.map(h => (h.passed + h.failed) ? h.passed / (h.passed + h.failed) : null).filter(p => p !== null);
-              const revisions = runs.slice(0, -1).filter((h, i) => (h.passed + h.failed) && h.passed / (h.passed + h.failed) < 1).length;
+              const revisions = runs.slice(0, -1).filter(h => (h.passed + h.failed) && h.passed / (h.passed + h.failed) < 1).length;
               if (!runs.length) return null;
+              const history = runs.map(run => ({ run, evidence: describeHistoricalEvalRun(run) }));
+              const latest = history[0].evidence;
               return <div className="row" key={s.id}>
                 <span className="row-face"><Gauge size={15} /></span>
-                <span className="row-main"><strong>{s.name}</strong><span>{runs.map(h => <span key={h.id} className={`chip ${(h.passed + h.failed) ? (h.passed / (h.passed + h.failed) >= 0.9 ? "ran" : "fault") : "idle"}`} style={{ marginRight: 4 }}><i />{h.passed}/{h.passed + h.failed}</span>)}<span className="mono">{runs[0].trigger}</span></span><span className="row-when">{scored.length ? `latest scored pass rate ${Math.round(scored[0] * 100)}% · ${revisions} re-run(s) after a failure` : "no scored runs yet"}</span></span>
+                <span className="row-main"><strong>{s.name}</strong><span>{history.map(({ run, evidence }) => <span key={run.id} className={`chip ${evidence.tone}`} title={evidence.detail} aria-label={`${evidence.label}; ${evidence.detail}`} style={{ marginRight: 4 }}><i />{evidence.label}</span>)}<span className="mono">{runs[0].trigger}</span></span><span className="row-when">{latest.passRate === null ? "latest run: no scored attempts" : `latest run: ${Math.round(latest.passRate * 100)}% of scored${latest.evidence === "incomplete" ? " · incomplete" : ""}`} · {runs[0].skipped} skipped · {runs[0].errored} errored · {revisions} re-run(s) after a failure</span></span>
                 <span className="row-side"><span className="mono">{stamp(runs[0].startedAt)}</span></span>
               </div>;
             })}</div> : <div className="blank"><h3>No suite history yet</h3><p>Run a suite; every run is a stored point, and `npm run evals` gates CI on the same sequence.</p></div>}
-            <p className="hint">The regression gate: <span className="mono">npm run evals -- --suite "Name"</span> exits non-zero below EVAL_GATE_MIN_PASS (default 90%) and records its own history row, so CI reads the same sequence the board shows.</p>
+            <p className="hint">History shows scored rates, not historical gate verdicts: the original task count and gate threshold are not recorded. A 1/1 scored result is not proof that all intended tasks ran.</p>
+            <p className="hint">For CI that requires full coverage, use <span className="mono">npm run evals -- --require-complete</span> (optionally <span className="mono">--suite "Name"</span>). The default gate checks scored pass rate against EVAL_GATE_MIN_PASS (default 90%); incomplete execution is not a full pass.</p>
             <h2 className="pane-h2">New task<span className="mono">agent + prompt + expected fragment</span></h2>
             <div className="stack"><div className="block">
               <div className="field"><label htmlFor="ev-name">Task name</label><input id="ev-name" maxLength={80} placeholder="Reports the current time for Berlin" value={evalForm.name} onChange={e => setEvalForm({ ...evalForm, name: e.target.value })} /></div>

@@ -13,6 +13,7 @@ import { alwaysOn, cronState, driverState, schedulerIntervalSeconds, workerEnabl
 import { loadAuthProviders } from "@/lib/auth-providers";
 import { listPeople, readActor } from "@/lib/auth-sessions";
 import { suitePassRate } from "@/lib/suite";
+import { summariseEvalTotals } from "@/lib/evals";
 import { dailyCallLimit, num, usageToday } from "@/lib/budget";
 import { maxDelegations } from "@/lib/board-core";
 import { costUsd, parsePricing } from "@/lib/cost";
@@ -65,6 +66,7 @@ export async function board(workspaceId: string) {
       passed: sql<number>`(count(*) filter (where ${evalResults.status} = 'PASS'))::int`,
       failed: sql<number>`(count(*) filter (where ${evalResults.status} = 'FAIL'))::int`,
       skipped: sql<number>`(count(*) filter (where ${evalResults.status} = 'SKIPPED'))::int`,
+      errored: sql<number>`(count(*) filter (where ${evalResults.status} = 'ERROR'))::int`,
       medianMs: sql<number | null>`(percentile_cont(0.5) within group (order by ${evalResults.durationMs}) filter (where ${evalResults.status} in ('PASS', 'FAIL')))`,
     }).from(evalResults).where(eq(evalResults.workspaceId, workspaceId)),
     db.select().from(evalSuites).where(eq(evalSuites.workspaceId, workspaceId)).orderBy(desc(evalSuites.createdAt)),
@@ -155,17 +157,7 @@ export async function board(workspaceId: string) {
         passed: s.passed, failed: s.failed, skipped: s.skipped, errored: s.errored, modelCalls: s.modelCalls,
         passRate: suitePassRate(s), startedAt: s.startedAt?.toISOString() ?? null, finishedAt: s.finishedAt?.toISOString() ?? null, createdAt: s.createdAt.toISOString(),
       })),
-      summary: (() => {
-        const totals = evalTotals[0];
-        const passed = Number(totals?.passed ?? 0), failed = Number(totals?.failed ?? 0);
-        const scored = passed + failed;
-        return {
-          attempts: Number(totals?.attempts ?? 0), passed, failed,
-          skipped: Number(totals?.skipped ?? 0),
-          passRate: scored ? passed / scored : null,
-          medianMs: totals?.medianMs == null ? null : Math.round(Number(totals.medianMs)),
-        };
-      })(),
+      summary: summariseEvalTotals(evalTotals[0]),
     },
     research: {
       projects: researchProjectList.map(p => ({
