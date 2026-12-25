@@ -40,12 +40,12 @@ export function parseToolList(response: unknown): McpTool[] {
   });
 }
 
-/** Text content joined; a JSON-RPC error surfaces as null so the gateway records a tool error. */
+/** Text content joined; protocol and application errors must not become successful output. */
 export function parseToolResult(response: unknown): string | null {
-  const error = (response as { error?: { message?: string } } | null)?.error;
-  if (error) return null;
-  const content = (response as { result?: { content?: unknown } } | null)?.result?.content;
-  if (!Array.isArray(content)) return "";
+  const reply = response as { error?: unknown; result?: { isError?: unknown; content?: unknown } } | null;
+  if (reply?.error || (reply?.result?.isError !== undefined && reply.result.isError !== false)) return null;
+  const content = reply?.result?.content;
+  if (!Array.isArray(content)) return null;
   return content
     .filter((c): c is { type: "text"; text: string } => (c as { type?: string })?.type === "text" && typeof (c as { text?: string })?.text === "string")
     .map((c) => c.text)
@@ -77,19 +77,43 @@ export function mcpEndpointFromConfig(server: { name: string; transport: string;
   return { url: server.url, ...(credentialLabel ? { credentialLabel } : {}) };
 }
 
-/** A streamable-HTTP reply may arrive as SSE; the first parseable `data:` JSON-RPC frame is the answer. */
-export function parseMcpSseResponse(text: string): unknown | null {
-  for (const line of text.split("\n")) {
-    if (!line.startsWith("data:")) continue;
-    const raw = line.slice(5).trim();
-    if (!raw) continue;
+type McpResponse = { jsonrpc: "2.0"; id: number; result?: Record<string, unknown>; error?: { code: number; message: string } };
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** A response must answer this request, not a notification, server request or another ID. */
+function isMcpResponse(value: unknown, expectedId: number): value is McpResponse {
+  if (!isRecord(value) || value.jsonrpc !== "2.0" || value.id !== expectedId || Object.hasOwn(value, "method")) return false;
+  const hasResult = Object.hasOwn(value, "result");
+  const hasError = Object.hasOwn(value, "error");
+  if (hasResult === hasError) return false;
+  if (hasResult) return isRecord(value.result);
+  return isRecord(value.error) && Number.isInteger(value.error.code) && typeof value.error.message === "string";
+}
+
+/** Streamable HTTP can carry notifications or unrelated frames before the actual response.
+ * SSE data fields belong to one event, including line breaks inside a JSON object. */
+export function parseMcpSseResponse(text: string, expectedId: number): McpResponse | null {
+  let data: string[] = [];
+  const frame = (): McpResponse | null => {
+    const raw = data.join("\n");
+    data = [];
+    if (!raw.trim()) return null;
     try {
-      return JSON.parse(raw);
+      const value: unknown = JSON.parse(raw);
+      return isMcpResponse(value, expectedId) ? value : null;
     } catch {
-      // a keep-alive or event frame — keep scanning
+      return null;
+    }
+  };
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    if (line === "") {
+      const response = frame();
+      if (response) return response;
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""));
     }
   }
-  return null;
+  return frame();
 }
 
 /**
@@ -97,7 +121,7 @@ export function parseMcpSseResponse(text: string): unknown | null {
  * is persisted — a server that requires sessions fails honestly at discovery, which the UI shows
  * as dormant rather than pretending the server contributes tools.
  */
-async function mcpRequest(endpoint: McpEndpoint, payload: unknown, authorization: string | undefined, timeoutMs: number): Promise<unknown> {
+async function mcpRequest(endpoint: McpEndpoint, payload: { jsonrpc: "2.0"; id: number; method: string; params: unknown }, authorization: string | undefined, timeoutMs: number): Promise<McpResponse> {
   const res = await fetch(endpoint.url, {
     method: "POST",
     headers: {
@@ -111,32 +135,35 @@ async function mcpRequest(endpoint: McpEndpoint, payload: unknown, authorization
   if (!res.ok) throw new Error(`MCP server answered HTTP ${res.status}`);
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("text/event-stream")) {
-    const frame = parseMcpSseResponse(await res.text());
-    if (frame === null) throw new Error("MCP stream carried no JSON-RPC response");
+    const frame = parseMcpSseResponse(await res.text(), payload.id);
+    if (frame === null) throw new Error("MCP stream carried no matching JSON-RPC response");
     return frame;
   }
-  return res.json();
+  const response: unknown = await res.json();
+  if (!isMcpResponse(response, payload.id)) throw new Error("MCP server returned no matching JSON-RPC response");
+  return response;
 }
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 /** Discovery = initialize + tools/list. Bounded by the caller's timeout; failures are honest. */
 export async function mcpDiscoverTools(endpoint: McpEndpoint, authorization: string | undefined, timeoutMs = 10_000): Promise<McpTool[]> {
-  const init = await mcpRequest(endpoint, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "arova", version: "1.0" } } }, authorization, timeoutMs);
-  if ((init as { error?: { message?: string } } | null)?.error) {
-    throw new Error(`MCP initialize refused: ${String((init as { error: { message?: string } }).error.message ?? "unknown")}`);
-  }
+  const init = await mcpRequest(endpoint, { jsonrpc: "2.0", id: nextId++, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "arova", version: "1.0" } } }, authorization, timeoutMs);
+  if (init.error) throw new Error(`MCP initialize refused: ${init.error.message}`);
   const list = await mcpRequest(endpoint, buildToolsListRequest(), authorization, timeoutMs);
+  if (list.error) throw new Error(`MCP tools/list refused: ${list.error.message}`);
+  if (!Array.isArray(list.result?.tools)) throw new Error("MCP tools/list carried no tool list");
   return parseToolList(list);
 }
 
-/** One tool call. A JSON-RPC error surfaces as a thrown, quoted reason — never a fabricated result. */
+/** One tool call. Protocol and application errors surface as failures, not fabricated results. */
 export async function mcpCallTool(endpoint: McpEndpoint, name: string, args: Record<string, unknown>, authorization: string | undefined, timeoutMs = 20_000): Promise<string> {
   const response = await mcpRequest(endpoint, buildToolsCallRequest(name, args), authorization, timeoutMs);
   const text = parseToolResult(response);
   if (text === null) {
-    const why = (response as { error?: { message?: string } } | null)?.error?.message ?? "the tool returned no text";
-    throw new Error(why);
+    if (response.error) throw new Error(response.error.message);
+    if (response.result?.isError === true) throw new Error("MCP tool reported an application error");
+    throw new Error("MCP tool returned a malformed result");
   }
   return text;
 }
