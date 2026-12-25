@@ -108,3 +108,21 @@ to separate storage, verify both the database and attachment files, and switch o
 If bytes have already been lost and no backup exists, report that explicitly; this overlay does not
 reconstruct them. An older image built from a checkout containing `.data` may itself contain a stale
 copy of uploads; treat such images and backups as private data. New image builds exclude `.data/`.
+
+## Rehearse recovery, not just container recreation
+
+With all application writers stopped, a PostgreSQL custom-format archive (`pg_dump --format=custom`)
+and a private copy of the attachment directory should be taken together. Validate the archive and
+attachment checksums before and after copying. Restore the archive with `pg_restore --exit-on-error
+--single-transaction` into a **new empty database on separate storage**; do not apply `--clean` or
+overwrite an existing installation to test a backup. Review roles/ownership, privileges, the exact
+database/schema version and your separate credential-encryption key for the intended recovery target.
+Keep the scheduler and queue worker stopped while verifying representative records and attachment
+references, content and checksums, including running the attachment checker against the restored
+database and restored directory. Resume external work only after reviewing pending jobs.
+
+The disposable GitHub-hosted deployment smoke exercises this flow with a synthetic database archive,
+attachment checksum and separate recovery volume/directory. It verifies representative restored
+rows and attachment metadata, schema readiness and the strict attachment check without starting
+the restored app or queue worker. This is a CI rehearsal, not a backup of any installation or proof
+that your backups, encryption keys, custom roles, migration path or recovery time are sufficient.
