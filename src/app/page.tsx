@@ -25,6 +25,7 @@ import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
 import { expectedWorkspaceHeaders, WORKSPACE_CHANGED_MESSAGE } from "@/lib/workspace-context";
+import { credentialRevealScope, secretRevealContext, newSecretReveal, newRevealTicket, readSecretReveal, beginSecretReveal, completeSecretReveal, hideSecretReveal } from "@/lib/secret-reveal";
 import { mergeEarlierMessages, submitComposerOnEnter } from "@/lib/chat-ui";
 import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
@@ -303,7 +304,13 @@ export default function Workbench() {
   const [settingsTab, setSettingsTab] = useState<"workspace" | "models" | "limits" | "registry">("workspace");
   const [teamForm, setTeamForm] = useState({ name: "", brief: "" });
   const [channelForm, setChannelForm] = useState({ name: "", kind: "webhook", target: "", teamId: "", credentialLabel: "" });
-  const [channelOutput, setChannelOutput] = useState<{ token: string } | null>(null);
+  // A known stale-workspace notice also hides temporary credentials while preserving ordinary drafts.
+  const revealScope = credentialRevealScope(toast === WORKSPACE_CHANGED_MESSAGE ? null : scope, data?.auth.requireSignin ?? false, data?.identity.signedIn?.role ?? null);
+  const channelRevealContext = secretRevealContext(draftSession, revealScope, pane === "tools" && toolsTab === "channels" ? "channel-creation" : null);
+  const [channelReveal, setChannelReveal] = useState(() => newSecretReveal<{ id: string; token: string }>(channelRevealContext));
+  if (channelReveal.context !== channelRevealContext) setChannelReveal(newSecretReveal<{ id: string; token: string }>(channelRevealContext));
+  const channelRevealValue = readSecretReveal(channelReveal, channelRevealContext);
+  const channelOutput = channelRevealValue && data?.channels.some(c => c.id === channelRevealValue.id) ? channelRevealValue : null;
   const [evalForm, setEvalForm] = useState({ name: "", agentId: "", prompt: "", expected: "" });
   const [suiteForm, setSuiteForm] = useState<{ name: string; agentId: string; callCeiling: number; taskIds: string[]; cadence: string }>({ name: "", agentId: "", callCeiling: 10, taskIds: [], cadence: "" });
   const suiteSetupWarning = suiteCallCeilingWarning(suiteForm.taskIds.length, suiteForm.callCeiling);
@@ -391,9 +398,17 @@ export default function Workbench() {
   const setMemoryDraft = (update: (draft: MemoryProposal) => MemoryProposal) => updateMemoryAt(memoryAddress, current => ({ ...current, draft: update(current.draft) }));
   const setMemoryEdit = (edit: TeamMemoryScratch["edit"]) => updateMemoryAt(memoryAddress, current => ({ ...current, edit }));
   const [triggerOpen, setTriggerOpen] = useState(false);
-  const [triggerLabel, setTriggerLabel] = useState("");
-  /** The raw token exists exactly once — at creation (spec 40). Held here so the call line can show it until the panel closes. */
-  const [triggerCreated, setTriggerCreated] = useState<{ id: string; token: string } | null>(null);
+  const triggerLabelContext = secretRevealContext(draftSession, scope, pane === "channel" && draftAddress ? `trigger-label:${draftAddress.key}` : null);
+  const triggerRevealContext = secretRevealContext(draftSession, revealScope, triggerOpen && pane === "channel" && draftAddress ? `trigger:${draftAddress.key}` : null);
+  const [triggerPanel, setTriggerPanel] = useState(() => ({ reveal: newSecretReveal<{ id: string; token: string }>(triggerRevealContext), labelContext: triggerLabelContext, label: "" }));
+  if (triggerPanel.reveal.context !== triggerRevealContext || triggerPanel.labelContext !== triggerLabelContext) setTriggerPanel({
+    reveal: triggerPanel.reveal.context === triggerRevealContext ? triggerPanel.reveal : newSecretReveal<{ id: string; token: string }>(triggerRevealContext),
+    labelContext: triggerLabelContext,
+    label: triggerPanel.labelContext === triggerLabelContext ? triggerPanel.label : "",
+  });
+  const triggerLabel = triggerPanel.labelContext === triggerLabelContext ? triggerPanel.label : "";
+  const setTriggerLabel = (label: string) => setTriggerPanel(current => current.labelContext === triggerLabelContext ? { ...current, label } : current);
+  const triggerCreated = readSecretReveal(triggerPanel.reveal, triggerRevealContext);
   /** The origin is only known in the browser, so the copy line is filled after mount rather than rendered from a guess. */
   const [origin, setOrigin] = useState("");
   useEffect(() => { setOrigin(window.location.origin); }, []);
@@ -1460,11 +1475,28 @@ export default function Workbench() {
           </div>}
           {triggerOpen && <div className="memory-panel">
             <p className="hint">Something outside this app can brief {channel.name} by posting to it. The call enqueues a durable job and answers 202 (spec 30); the worker claims it and the report lands in this channel — a crashed server cannot lose the ask.</p>
-            <form className="memory-add" onSubmit={async e => { e.preventDefault(); const label = triggerLabel.trim(); if (label.length < 2 || busy) return; const r = await act("createTrigger", { teamId: channel.id, label }, "Trigger created — copy the call line now; the token is shown once"); if (r?.triggerId && r?.token) setTriggerCreated({ id: String(r.triggerId), token: String(r.token) }); setTriggerLabel(""); }}>
+            <form className="memory-add" onSubmit={async e => {
+              e.preventDefault();
+              const submitted = triggerLabel, label = submitted.trim(), ticket = newRevealTicket(triggerRevealContext);
+              if (label.length < 2 || busy || !ticket) return;
+              setTriggerPanel(current => ({ ...current, reveal: beginSecretReveal(current.reveal, ticket) }));
+              const r = await act("createTrigger", { teamId: channel.id, label }, "Trigger created");
+              setTriggerPanel(current => {
+                const reveal = completeSecretReveal(current.reveal, ticket, r?.triggerId && r?.token ? { id: String(r.triggerId), token: String(r.token) } : undefined);
+                return reveal === current.reveal ? current : { ...current, reveal, label: r && current.label === submitted ? "" : current.label };
+              });
+            }}>
               <input aria-label="Trigger name" value={triggerLabel} maxLength={60} placeholder="Name it (e.g. nightly build report)" onChange={e => setTriggerLabel(e.target.value)} />
-              <button className="primary" type="submit" disabled={busy || triggerLabel.trim().length < 2}><Plus size={13} />Create trigger</button>
+              <button className="primary" type="submit" disabled={busy || !triggerRevealContext || triggerLabel.trim().length < 2}><Plus size={13} />Create trigger</button>
             </form>
             {!orgTriggers.length && <p className="bench-none">No trigger is wired to this organisation.</p>}
+            {triggerCreated && orgTriggers.some(t => t.id === triggerCreated.id) && <div className="memory-add">
+              <span className="hint">Copy the credential now. Hiding it or leaving this panel discards this one-time display.</span>
+              <button className="ghost" type="button" onClick={e => {
+                e.currentTarget.closest(".memory-panel")?.querySelector<HTMLInputElement>('input[aria-label="Trigger name"]')?.focus({ preventScroll: true });
+                setTriggerPanel(current => ({ ...current, reveal: hideSecretReveal(current.reveal, triggerRevealContext) }));
+              }}>Hide token</button>
+            </div>}
             {orgTriggers.map(t => {
               // Spec 38 — the raw token exists only at creation; the board carries a digest and a preview.
               const fresh = triggerCreated?.id === t.id;
@@ -1957,8 +1989,19 @@ export default function Workbench() {
                   </>
                   : <div className="field"><label htmlFor="ch-target">Target URL</label><input id="ch-target" type="url" placeholder="https://hooks.slack.com/services/…" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">https only, public address, no credentials in the URL. Slack and Teams incoming webhooks work as-is.</span></div>}
               <div className="field"><label htmlFor="ch-team">Organisation (optional)</label><select id="ch-team" value={channelForm.teamId} onChange={e => setChannelForm({ ...channelForm, teamId: e.target.value })}><option value="">Workspace-wide · outbound only</option>{data.teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-              <button className="primary" disabled={busy || !channelForm.name.trim() || !channelForm.target.trim()} onClick={async () => { const r = await act("createChannel", { name: channelForm.name, kind: channelForm.kind, target: channelForm.target, teamId: channelForm.teamId || undefined, ...(channelForm.kind === "telegram" || channelForm.kind === "email" ? { credentialLabel: channelForm.credentialLabel } : {}) }, "Channel saved"); if (r?.token) setChannelOutput({ token: String(r.token) }); if (r) setChannelForm({ name: "", kind: "webhook", target: "", teamId: channelForm.teamId, credentialLabel: "" }); }}>Save channel</button>
-              {channelOutput && <div className="code" style={{ marginTop: 12 }}><div className="code-bar"><span className="code-lang">inbound URL</span><CopyBtn text={`${origin}/api/channels/${channelOutput.token}`} label="Copy URL" /></div><pre><code>{origin}/api/channels/{channelOutput.token}</code></pre></div>}
+              <button className="primary" disabled={busy || !channelRevealContext || !channelForm.name.trim() || !channelForm.target.trim()} onClick={async () => {
+                const ticket = newRevealTicket(channelRevealContext), submitted = channelForm;
+                if (!ticket) return;
+                setChannelReveal(current => beginSecretReveal(current, ticket));
+                const r = await act("createChannel", { name: submitted.name, kind: submitted.kind, target: submitted.target, teamId: submitted.teamId || undefined, ...(submitted.kind === "telegram" || submitted.kind === "email" ? { credentialLabel: submitted.credentialLabel } : {}) }, "Channel saved");
+                setChannelReveal(current => completeSecretReveal(current, ticket, r?.channelId && r?.token ? { id: String(r.channelId), token: String(r.token) } : undefined));
+                if (r) setChannelForm(current => current === submitted ? { name: "", kind: "webhook", target: "", teamId: submitted.teamId, credentialLabel: "" } : current);
+              }}>Save channel</button>
+              {channelOutput && <div className="code" style={{ marginTop: 12 }}>
+                <div className="code-bar"><span className="code-lang">inbound URL</span><CopyBtn text={`${origin}/api/channels/${channelOutput.token}`} label="Copy URL" /><button className="copy-btn" type="button" onClick={() => { document.getElementById("ch-name")?.focus({ preventScroll: true }); setChannelReveal(current => hideSecretReveal(current, channelRevealContext)); }}>Hide URL</button></div>
+                <pre><code>{origin}/api/channels/{channelOutput.token}</code></pre>
+                <p className="hint">Copy now. Hiding this or leaving the Channels view discards this display.</p>
+              </div>}
             </div></div>
             <h2 className="pane-h2">Configured<span className="mono">{data.channels.length}</span></h2>
             {data.channels.length ? <div className="rows">{data.channels.map(c => <div className="row" key={c.id}>
