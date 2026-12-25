@@ -25,15 +25,41 @@ Any always-on machine works: a VPS, Railway, Fly.io, a home server. No cron need
 **Docker Compose** (app + Postgres, restarts after crashes and reboots)
 
 ```bash
-git clone https://github.com/AnshRoshan/arova && cd arova
-cp .env.example .env        # set a model key (e.g. XAI_API_KEY) and CRON_SECRET
-docker compose -f deploy/docker-compose.yml up -d --build
+# From the root of your Arova checkout, on a NEW installation:
+cp .env.example .env        # set a unique URI-safe POSTGRES_PASSWORD and your application configuration
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
+
+**Fresh database vs. upgrade.** On an empty Compose database volume, Postgres applies the numbered
+`drizzle/*.sql` files in order and in one transaction. The web process never pushes schema changes,
+even if an older environment still sets `DRIZZLE_PUSH`. An existing volume is left untouched.
+The database startup check verifies that an early and a late baseline table are accessible; it
+is not a full schema-drift detector. A standalone app container needs a separately provisioned database.
+Compose fixes the app's internal port at 3000; a standalone container can set `PORT` and publish the matching port.
+
+Before upgrading an existing installation:
+
+1. Record the current commit or image tag. Pause scheduled work and writes, take a database backup,
+   and save the app's `/app/.data/attachments` outside the container before recreating it. For Compose,
+   keep the existing project name and database password; changing the password variable alone does
+   not rotate the password in an initialized Postgres volume. Keep the
+   credential-encryption key securely alongside your recovery materials, separate from the database dump.
+2. Restore the backup into an isolated database and verify representative records and attachments.
+   Compare its actual schema with the target release. Apply only the reviewed, **unapplied** SQL on
+   that clone first; the baseline files are not idempotent. `npm run db:check` checks table ownership,
+   not migration version or column compatibility. If the starting version is unknown, stop and reconcile it.
+3. Apply the verified migration plan during the maintenance window. Keep the backup and previous image
+   until the new release passes checks. If rollback requires an old schema, restore to a **separate**
+   volume and verify it before switching over; don't drop or overwrite the live volume.
+
+If first-time bootstrap fails, check the database logs. Postgres doesn't rerun initialization scripts
+on a nonempty data directory, even after a failure. Fix the SQL or configuration and test with a
+fresh, separately named volume. Do not delete an existing volume to clear a failed startup check.
 
 **PM2** (no Docker)
 
 ```bash
-npm ci && npx drizzle-kit push && npm run build
+npm ci && npm run db:check && npm run build   # provision or migrate the verified database separately
 npm i -g pm2 && pm2 start npm --name arova -- start
 pm2 save && pm2 startup     # run the command it prints so it survives reboots
 ```

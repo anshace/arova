@@ -1,4 +1,4 @@
-# docker compose -f deploy/docker-compose.yml up -d --build
+# docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 # Reads secrets from ./.env (copy .env.example). `restart: unless-stopped` is what makes it 24/7:
 # the container comes back after a crash or a host reboot, and the scheduler worker comes back with it.
 services:
@@ -9,9 +9,20 @@ services:
       POSTGRES_USER: arova
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arova-change-me}
       POSTGRES_DB: arova
-    volumes: [arova-db:/var/lib/postgresql/data]
+    volumes:
+      - arova-db:/var/lib/postgresql/data
+      # The official image runs initdb scripts only for a new, empty data volume.
+      - ./init-arova-db.sh:/docker-entrypoint-initdb.d/10-arova.sh:ro
+      - ../drizzle:/opt/arova/schema:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U arova -d arova"]
+      # TCP skips the temporary socket-only init server. The end-of-baseline table
+      # also keeps the app stopped if first-time schema creation rolled back.
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$${POSTGRES_PASSWORD}" psql -X -w -h 127.0.0.1 -U "$${POSTGRES_USER}"
+          -d "$${POSTGRES_DB}" -v ON_ERROR_STOP=1 -qc
+          'SELECT id FROM public.workspaces LIMIT 0; SELECT id FROM public.push_subscriptions LIMIT 0;'
       interval: 5s
       timeout: 3s
       retries: 20
@@ -25,9 +36,7 @@ services:
       # overrides any DATABASE_URL in .env so the app talks to the bundled database
       DATABASE_URL: postgresql://arova:${POSTGRES_PASSWORD:-arova-change-me}@db:5432/arova
       SCHEDULER_WORKER: "on"
-      # this compose stack owns its database volume, so applying the schema on boot is safe here;
-      # outside compose the image pushes only when DRIZZLE_PUSH=on is set deliberately
-      DRIZZLE_PUSH: "on"
+      PORT: "3000"
     ports: ["3000:3000"]
 
 volumes:

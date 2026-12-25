@@ -5,12 +5,13 @@ FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
-# dev dependencies stay: drizzle-kit applies the schema when the container starts
+# Build-time tools, including TypeScript and Tailwind, are needed for next build.
 RUN npm ci --include=dev
 COPY . .
-RUN NODE_ENV=production npm run build
+# Next's build imports the DB module; satisfy its config check with a dummy loopback URL.
+# This is scoped to the build command, not the resulting container. No DB or credentials are needed.
+RUN DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build SCHEDULER_WORKER=off npm run build
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=40s CMD wget -qO- http://127.0.0.1:3000/api/health || exit 1
-# The schema push is destructive by design (drizzle-kit push), so it only runs when explicitly
-# asked for: set DRIZZLE_PUSH=on for a first boot or a deliberate migration, never by default.
-CMD ["sh", "-c", "if [ \"$DRIZZLE_PUSH\" = \"on\" ]; then npx drizzle-kit push --force; fi && npm start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s CMD wget -qO- "http://127.0.0.1:${PORT:-3000}/api/health" || exit 1
+# Never run schema DDL in the web process. Start Next directly so it receives stop signals.
+CMD ["node", "node_modules/next/dist/bin/next", "start"]
