@@ -72,7 +72,13 @@ env_created=1
 [[ "$("${base[@]}" config --services | sort)" == $'app\ndb' ]] || fail "worker was active without its profile"
 [[ "$("${stack[@]}" config --services | sort)" == $'app\ndb\nworker' ]] || fail "worker profile not resolved"
 "${stack[@]}" build app worker
-"${stack[@]}" up -d --no-build --wait --wait-timeout 180
+start_stack() {
+  # The queue worker intentionally has no HTTP healthcheck. Some Compose versions reject an
+  # unhealthchecked service under --wait, so wait for db/app and verify worker by DB heartbeat.
+  "${stack[@]}" up -d --no-build --wait --wait-timeout 180 "$@" db app
+  "${stack[@]}" up -d --no-build --no-deps "$@" worker
+}
+start_stack
 
 dbsql() { "${stack[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db psql -X -v ON_ERROR_STOP=1 -U arova -d arova "$@"; }
 assert_http() {
@@ -137,7 +143,7 @@ assert_fixture() {
 # Recreate even the DB container while retaining its project volume; the schema must not be reset.
 "${stack[@]}" stop app worker
 assert_worker_retired
-"${stack[@]}" up -d --no-build --force-recreate --wait --wait-timeout 180
+start_stack --force-recreate
 assert_http ready
 assert_worker
 assert_fixture
@@ -157,7 +163,7 @@ if [[ "$guard_rc" != 1 || "$guard_output" != *"missing=1"* || "$guard_output" !=
   printf '%s\n' "$guard_output" | tail -n 30 >&2
   fail "missing-reference startup guard did not refuse the synthetic fixture"
 fi
-"${stack[@]}" up -d --no-build --wait --wait-timeout 180
+start_stack
 assert_http ready
 assert_worker
 assert_fixture
