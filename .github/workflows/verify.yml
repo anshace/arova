@@ -1,0 +1,41 @@
+name: Verify Arova
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-arova-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      SCHEDULER_WORKER: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.x"
+          package-manager-cache: false
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run all unit tests
+        run: npm test
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        # Page-data collection imports the DB client. Never pass a live DSN into CI.
+        env:
+          DATABASE_URL: "postgresql://ci:ci@127.0.0.1:1/arova_build"
+        run: npm run build
