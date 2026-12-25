@@ -363,6 +363,7 @@ async function runAgentToolLoop(workspaceId: string, agent: ChatAgent, plan: Mod
     deps: { searchProfile: plan.searchProfile, mcpExecutor: plan.mcpTools.length ? mcpLoopExecutor(workspaceId, agent, plan.caps.permissionMode) : undefined },
     maxSteps: 4,
     shouldStop: control.shouldStop,
+    classifyCompletionFailure: error => error instanceof QuotaExceeded ? "budget" : "completion",
     onEvent: event => send({ type: "tool", name: event.name, status: event.status, ...(event.detail ? { detail: event.detail } : {}) }),
     audit: detail => { void audit(workspaceId, agent.id, "tool.called", detail); },
     complete: async (turnMessages, tools) => {
@@ -507,7 +508,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
             const [row] = await db.insert(messages).values({ workspaceId, agentId, role: "assistant", ...reply }).returning();
             if (record) await recordUsage(workspaceId, chargedTo, counted?.input ?? plan.inputTokens, counted?.output ?? estimateTokens(reply.content), Boolean(counted));
             send({ type: "reply", reply });
-            if (reply.kind === "message" || !reply.kind) await maybeProposeMemories(workspaceId, agent, asked, reply.content);
+            if ((reply.kind === "message" || !reply.kind) && !reply.metadata.incomplete) await maybeProposeMemories(workspaceId, agent, asked, reply.content);
             return row;
           };
           // A tool-loop reply exists only when the loop finishes, so a reader who leaves gets no
@@ -614,7 +615,8 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
                 await persist(quotaReply(error.profile), error.profile.name, null, false);
                 return;
               }
-              await persist(failureReply(profile, error));
+              // The tool loop records each completed model call; do not charge this notice again.
+              await persist(failureReply(profile, error), profile.name, null, false);
               return;
             }
           }
