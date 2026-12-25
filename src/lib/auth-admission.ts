@@ -6,6 +6,7 @@ import type { Identity } from "./auth-flow.ts";
 import type { Actor } from "./auth-sessions.ts";
 import { decideSignInMembership } from "./auth-membership.ts";
 import type { EnrollmentAttempt } from "./auth-enrollment.ts";
+import { lockMembershipMutations, membershipLockBusy } from "./auth-membership-lock.ts";
 
 type Result = { ok: true; actor: Actor; token: string } | { ok: false; error: string };
 type VerifiedSignIn = { issuer: string; identity: Identity; claimedWorkspaceId?: string | null; sessionDays: number };
@@ -27,7 +28,7 @@ export async function persistVerifiedSignIn(database: Pick<typeof db, "transacti
   try {
     return await database.transaction(async (tx): Promise<Result> => {
       // Arova application namespace (AROV, slot 1). No session/user/workspace write on a denied path.
-      await tx.execute(sql`select pg_advisory_xact_lock(1095913302, 1)`);
+      await lockMembershipMutations(tx);
       const [known] = await tx.select({ id: users.id }).from(users)
         .where(and(eq(users.issuer, issuer), eq(users.subject, identity.subject))).limit(1);
 
@@ -108,6 +109,7 @@ export async function persistVerifiedSignIn(database: Pick<typeof db, "transacti
     });
   } catch (error) {
     if (error instanceof AdmissionRefusal) return { ok: false, error: error.message };
+    if (membershipLockBusy(error)) return { ok: false, error: "Workspace membership is busy. Please retry signing in shortly." };
     throw error;
   }
 }

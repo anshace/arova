@@ -102,6 +102,12 @@ function fixture() {
       };
       const tx = {
         select, insert,
+        execute: async (query: SQL) => {
+          const statement = dialect.sqlToQuery(query).sql;
+          if (statement === "set local lock_timeout = '5s'") { state.traces.push("switch_lock_timeout"); return; }
+          assert.equal(statement, "select pg_advisory_xact_lock(1095913302, 1)");
+          state.traces.push("switch_global_lock");
+        },
         update: (table: unknown) => {
           assert.equal(table, sessions);
           return { set: (data: Partial<Session>) => ({ where: (filter: SQL) => ({ returning: () => {
@@ -186,6 +192,8 @@ test("explicit switch rotates only this browser session and can safely return to
   const newId = restore.workspaceId;
   const first = await switchAuthenticatedWorkspace(f.database, source, token, newId);
   assert.ok(first.ok && !first.unchanged);
+  const switchStart = f.state.traces.indexOf("switch_lock_timeout");
+  assert.deepEqual(f.state.traces.slice(switchStart, switchStart + 4), ["switch_lock_timeout", "switch_global_lock", "lock_session", "lock_memberships"]);
   assert.equal(first.workspaceId, newId);
   assert.deepEqual(first.expiresAt, expiry);
   assert.equal(f.state.sessions.length, 3);
@@ -228,7 +236,7 @@ test("workspace selector queries only the verified actor's active valid membersh
     assert.match(query, /"memberships"\."removed_at" is null/);
     assert.match(query, /"memberships"\."role" in /);
     assert.equal(params[0], ownerId);
-    assert.deepEqual(params.slice(1), ["owner", "operator", "member", "viewer"]);
+    assert.deepEqual(params.slice(1), ["owner", "operator", "viewer", "member"]);
     const rest = [[foreignWorkspace, "Other member workspace", "2026-12-25 00:00:00+00", "member"]];
     return { rows: includeSource ? [[sourceWorkspace, "Source", null, "owner"], ...rest] : rest };
   }) as unknown as Parameters<typeof listAuthenticatedWorkspaces>[0];

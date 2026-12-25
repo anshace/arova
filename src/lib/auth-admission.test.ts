@@ -101,7 +101,9 @@ function fixture() {
       };
       const tx = {
         execute: async (query: SQL) => {
-          assert.equal(dialect.sqlToQuery(query).sql, "select pg_advisory_xact_lock(1095913302, 1)");
+          const statement = dialect.sqlToQuery(query).sql;
+          if (statement === "set local lock_timeout = '5s'") { assert.equal(locked, false); return; }
+          assert.equal(statement, "select pg_advisory_xact_lock(1095913302, 1)");
           const predecessor = afterLock;
           afterLock = new Promise<void>(resolve => { unlock = resolve; });
           await predecessor;
