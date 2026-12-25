@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, integer, boolean, uuid, jsonb, uniqueIndex, index, check, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, integer, boolean, doublePrecision, uuid, jsonb, uniqueIndex, index, check, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 const id = () => uuid("id").defaultRandom().primaryKey();
@@ -228,7 +228,32 @@ export const suiteRuns = pgTable("suite_runs", {
   trigger: text("trigger").notNull().default("person"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   finishedAt: timestamp("finished_at", { withTimezone: true }),
-}, t => [index("suite_runs_suite_index").on(t.suiteId, t.startedAt)]);
+  // NULL on legacy/rollback-written rows: never reconstruct historical coverage from current tasks.
+  expectedTaskCount: integer("expected_task_count"),
+  availableTaskCount: integer("available_task_count"),
+  // Only CI runs actually evaluate a gate policy; person/queue history leaves these NULL.
+  gateThreshold: doublePrecision("gate_threshold"),
+  gateRequireComplete: boolean("gate_require_complete"),
+  gateVerdict: text("gate_verdict").$type<"PASS" | "PARTIAL" | "NO_EVIDENCE" | "FAIL">(),
+}, t => [
+  index("suite_runs_suite_index").on(t.suiteId, t.startedAt),
+  check("suite_runs_coverage_counts_check", sql`
+    (${t.expectedTaskCount} is null and ${t.availableTaskCount} is null)
+    or (${t.expectedTaskCount} is not null and ${t.availableTaskCount} is not null
+      and ${t.expectedTaskCount} >= 0 and ${t.availableTaskCount} >= 0
+      and ${t.availableTaskCount} <= ${t.expectedTaskCount}
+      and ${t.passed} >= 0 and ${t.failed} >= 0 and ${t.skipped} >= 0 and ${t.errored} >= 0 and ${t.modelCalls} >= 0
+      and ${t.passed}::bigint + ${t.failed} + ${t.skipped} + ${t.errored} <= ${t.availableTaskCount}
+      and ${t.modelCalls} <= ${t.availableTaskCount})
+  `),
+  check("suite_runs_gate_evidence_check", sql`
+    (${t.gateThreshold} is null and ${t.gateRequireComplete} is null and ${t.gateVerdict} is null)
+    or (${t.trigger} = 'ci' and ${t.expectedTaskCount} is not null
+      and ${t.gateThreshold} is not null and ${t.gateThreshold} >= 0 and ${t.gateThreshold} <= 1
+      and ${t.gateRequireComplete} is not null and ${t.gateVerdict} is not null
+      and ${t.gateVerdict} in ('PASS', 'PARTIAL', 'NO_EVIDENCE', 'FAIL'))
+  `),
+]);
 
 /** One measured attempt. `detail` holds the answer excerpt and the scorer's sentence. */
 export const evalResults = pgTable("eval_results", {

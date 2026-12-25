@@ -20,6 +20,7 @@ import { webFetch } from "@/lib/web-fetch";
 import { runLocalTool } from "@/lib/local-tools";
 import { executeEvalTask } from "@/lib/eval-runner";
 import { runSuiteTasks, suitePassRate } from "@/lib/suite";
+import { buildSuiteRunHistoryValues } from "@/lib/suite-history";
 import { collectResearchSource } from "@/lib/research-store";
 import { splitReasoning } from "@/lib/markdown";
 import type { MemoryKind } from "@/lib/memory";
@@ -375,9 +376,10 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     if (!suite) throw new Error("Suite not found");
     const agent = await ownedAgent(workspaceId, suite.agentId);
     const profile = resolveForAgent(agent.provider, loadProfiles());
-    const rows = await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, workspaceId), inArray(evalTasks.id, suite.taskIds)));
+    const rows = await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, workspaceId), eq(evalTasks.agentId, suite.agentId), inArray(evalTasks.id, suite.taskIds)));
     const order = new Map(suite.taskIds.map((id, index) => [id, index]));
     const tasks = rows.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
     const startedAt = new Date();
     let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
     let status: "COMPLETE" | "STOPPED_AT_CEILING" | "SKIPPED" = "COMPLETE";
@@ -395,7 +397,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const [updated] = await db.update(evalSuites).set({ ...counts, status, startedAt, finishedAt: new Date() }).where(eq(evalSuites.id, suite.id)).returning();
     // Spec 45 — every suite run is a history row: the trend, the revision rate and the CI gate read
     // this sequence, not the suite's latest-counts row.
-    await db.insert(suiteRuns).values({ workspaceId, suiteId: suite.id, status, ...counts, startedAt, finishedAt: new Date(), trigger: "person" });
+    await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, startedAt, finishedAt: new Date(), trigger: "person" }));
     await audit(workspaceId, agent.id, "suite.ran", `${suite.name}: ${status}, ${counts.modelCalls} call(s)`);
     result = {
       suite: {
