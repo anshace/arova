@@ -526,11 +526,24 @@ echo "PASS invalid worker concurrency and retention configuration refused before
 # The retention policy is destructive by design. Exercise it only on another explicit disposable
 # clone, with synthetic old/fresh event and usage rows and no actual queue work or provider.
 retention_db=arova_retention_fixture
+retention_source_snapshot() {
+  restoresql -Atqc "SELECT jsonb_build_object(
+    'events',(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM public.events e),
+    'usage',(SELECT jsonb_agg(to_jsonb(u) ORDER BY u.id) FROM public.model_usage u),
+    'policies',(SELECT jsonb_agg(jsonb_build_array(id,retention_events_days,retention_usage_days) ORDER BY id) FROM public.workspaces))"
+}
+retention_original="$(retention_source_snapshot)"
 "${restore[@]}" exec -T db createdb -U arova --template=arova_restore_fixture "$retention_db"
 retentionsql() { "${restore[@]}" exec -T -e PGCONNECT_TIMEOUT=5 -e "PGOPTIONS=-c statement_timeout=10000" db psql -X -v ON_ERROR_STOP=1 -U arova -d "$retention_db" "$@"; }
 retention_inherit=cc000000-0000-4000-8000-000000000001
 retention_positive=cc000000-0000-4000-8000-000000000002
-retentionsql -v keep="$workspace" -v inherit="$retention_inherit" -v positive="$retention_positive" <<'SQL'
+# Retain the exact synthetic UTC days so crossing midnight during CI cannot change the assertion.
+retention_fresh_day="$(retentionsql -Atqc "SELECT to_char((now() AT TIME ZONE 'UTC')::date,'YYYY-MM-DD')")"
+retention_old_day="$(retentionsql -Atqc "SELECT to_char((now() AT TIME ZONE 'UTC')::date-7,'YYYY-MM-DD')")"
+[[ "$retention_fresh_day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$retention_old_day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+  fail "invalid synthetic retention dates"
+retentionsql -v keep="$workspace" -v inherit="$retention_inherit" -v positive="$retention_positive" \
+  -v fresh_day="$retention_fresh_day" -v old_day="$retention_old_day" <<'SQL'
 BEGIN;
 UPDATE public.workspaces SET retention_events_days=0,retention_usage_days=0 WHERE id=:'keep'::uuid;
 INSERT INTO public.workspaces(id,name,paused_at,retention_events_days,retention_usage_days)
@@ -542,9 +555,7 @@ FROM public.workspaces w CROSS JOIN (VALUES ('old',now()-interval '7 days'),('fr
 WHERE w.id IN (:'keep'::uuid,:'inherit'::uuid,:'positive'::uuid);
 INSERT INTO public.model_usage(workspace_id,provider,day,calls)
 SELECT w.id,'retention_smoke_fixture',f.day,0
-FROM public.workspaces w CROSS JOIN (VALUES
-  (to_char((now() AT TIME ZONE 'UTC')::date-7,'YYYY-MM-DD')),
-  (to_char((now() AT TIME ZONE 'UTC')::date,'YYYY-MM-DD'))) f(day)
+FROM public.workspaces w CROSS JOIN (VALUES (:'old_day'),(:'fresh_day')) f(day)
 WHERE w.id IN (:'keep'::uuid,:'inherit'::uuid,:'positive'::uuid);
 COMMIT;
 SQL
@@ -565,7 +576,7 @@ retention_expected() {
     AND (SELECT count(*) FROM public.model_usage WHERE provider='retention_smoke_fixture' AND workspace_id='$retention_positive')=2
     AND (SELECT count(*) FROM public.events WHERE type='retention.smoke' AND workspace_id='$retention_inherit' AND detail='fresh')=1
     AND (SELECT count(*) FROM public.model_usage WHERE provider='retention_smoke_fixture' AND workspace_id='$retention_inherit'
-      AND day=to_char((now() AT TIME ZONE 'UTC')::date,'YYYY-MM-DD'))=1
+      AND day='$retention_fresh_day')=1
     AND (SELECT count(*) FROM public.jobs)=0"
 }
 retention_name="$restore_project-retention-check"
@@ -592,8 +603,7 @@ stop_retention_worker || fail "could not gracefully stop retention fixture worke
 retention_worker=""
 [[ "$(retention_expected)" == t && "$(retentionsql -Atqc 'SELECT count(*) FROM public.worker_heartbeats')" == 0 ]] ||
   fail "retention fixture changed after graceful worker stop"
-[[ "$(restoresql -Atqc "SELECT (SELECT count(*) FROM public.events WHERE type='retention.smoke')=0
-  AND (SELECT count(*) FROM public.model_usage WHERE provider='retention_smoke_fixture')=0")" == t ]] ||
+[[ "$(retention_source_snapshot)" == "$retention_original" ]] ||
   fail "retention fixture modified the original recovery database"
 [[ "$("${restore[@]}" ps --services --status running)" == db ]] || fail "retention fixture left a long-running writer"
 echo "PASS explicit zero and positive retention overrides preserved old rows; only inherited old fixture rows deleted"
