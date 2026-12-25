@@ -44,7 +44,8 @@ import { streamReply as streamSeatReply } from "@/lib/chat-runner";
 import { assertFetchableUrl, argumentsHash, decideToolCall, hashToken, parseAllowlist, tokenPreview } from "@/lib/policy";
 import { decryptSecret, encryptSecret, hasCredentialKey } from "@/lib/credentials";
 import { recordApprovalDecision } from "@/lib/approval-decision";
-import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments } from "@/lib/mcp";
+import { currentMcpSessionBinding } from "@/lib/mcp-seat-binding";
+import { openMcpInvocation, mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, redactArguments } from "@/lib/mcp";
 import { nextVersion, skillExport, skillImport, slugify } from "@/lib/saved-skills";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
 import { earlierPage, HISTORY_PAGE_SIZE } from "@/lib/chat-ui";
@@ -836,7 +837,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
       if (!endpoint) return { name: server.name, reachable: false, tools: [], error: "no usable http endpoint" };
       try {
         const authorization = await vaultAuthorization(workspaceId, server.credential);
-        const tools = await mcpDiscoverTools(endpoint, authorization);
+        if (endpoint.ephemeralSession && server.credential && !authorization) throw new Error("Configured MCP credential is unavailable");
+        const tools = await mcpDiscoverTools(endpoint, authorization, undefined, { workspaceId, seatId:agent.id, grantIsCurrent: () => currentMcpSessionBinding({ workspaceId, seatId:agent.id, serverName:server.name, url:endpoint.url, credential:server.credential, authorization, permissionMode:caps.permissionMode, requireToolLoop:false }) });
         return { name: server.name, reachable: true, tools: tools.map(t => ({ name: `mcp:${server.name}:${t.name}`, description: t.description, risk: t.risk })), error: null };
       } catch (error) {
         return { name: server.name, reachable: false, tools: [], error: error instanceof Error ? error.message.slice(0, 200) : "unreachable" };
@@ -849,7 +851,8 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const input = z.object({ agentId: uuid, server: z.string().trim().min(1).max(80), tool: z.string().trim().min(1).max(120), args: z.record(z.string(), z.unknown()).default({}) }).parse(body);
     const agent = await ownedAgent(workspaceId, input.agentId);
     const caps = normaliseCapabilities(agent.capabilities);
-    const server = caps.mcpServers.find(s => s.name === input.server && s.transport === "http" && s.url);
+    const matches = caps.mcpServers.filter(s => s.name === input.server && s.transport === "http" && s.url);
+    const server = matches.length === 1 ? matches[0] : undefined;
     if (!server) throw new Error(`MCP server "${input.server}" is not configured on this seat with an http endpoint.`);
     const endpoint = mcpEndpointFromConfig(server, {});
     if (!endpoint) throw new Error(`MCP server "${input.server}" has no usable http endpoint.`);
@@ -857,27 +860,33 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     try { authorization = await vaultAuthorization(workspaceId, server.credential); } catch (error) {
       throw new Error(`The credential could not be opened: ${error instanceof Error ? error.message : "unknown"}`);
     }
-    const tools = await mcpDiscoverTools(endpoint, authorization);
-    const tool = tools.find(t => t.name === input.tool);
-    if (!tool) throw new Error(`"${input.server}" exposes no tool named "${input.tool}". Discovery refused to pretend otherwise.`);
-    const decision = decideToolCall({ tool: `mcp:${input.server}:${input.tool}`, risk: tool.risk, granted: true, permissionMode: caps.permissionMode, unattended: false, allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS), preApproved: false }, {});
-    const [callRow] = await db.insert(toolCalls).values({ workspaceId, agentId: agent.id, tool: `mcp:${input.server}:${input.tool}`, risk: tool.risk, decision: decision.decision, rule: decision.rule, argsDigest: argumentsHash(input.args), args: redactArguments(input.args) }).returning({ id: toolCalls.id });
-    await audit(workspaceId, agent.id, "mcp.tool", `${input.server}/${input.tool}: ${decision.decision}`);
-    if (decision.decision !== "allow") {
-      await db.update(toolCalls).set({ status: decision.decision === "approval" ? "APPROVAL_REQUIRED" : "REFUSED" }).where(eq(toolCalls.id, callRow.id));
-      result = { toolCall: callRow.id, decision: decision.decision, rule: decision.rule };
-    } else {
-      const started = Date.now();
-      try {
-        const text = await mcpCallTool(endpoint, input.tool, input.args, authorization);
-        await db.update(toolCalls).set({ status: "COMPLETED", output: text.slice(0, 4000), durationMs: Date.now() - started }).where(eq(toolCalls.id, callRow.id));
-        result = { toolCall: callRow.id, decision: "allow", output: text.slice(0, 4000) };
-      } catch (error) {
-        const why = error instanceof Error ? error.message.slice(0, 500) : "unknown";
-        await db.update(toolCalls).set({ status: "FAILED", error: why, durationMs: Date.now() - started }).where(eq(toolCalls.id, callRow.id));
-        throw new Error(`The MCP tool call failed: ${why}`);
+    if (endpoint.ephemeralSession && server.credential && !authorization) throw new Error("Configured MCP credential is unavailable");
+    const scope = { workspaceId, seatId:agent.id, grantIsCurrent: () => currentMcpSessionBinding({ workspaceId, seatId:agent.id, serverName:server.name, url:endpoint.url, credential:server.credential, authorization, permissionMode:caps.permissionMode, requireToolLoop:false }) };
+    const invocation = endpoint.ephemeralSession ? await openMcpInvocation(endpoint, authorization, scope) : null;
+    try {
+      const tools = invocation?.tools ?? await mcpDiscoverTools(endpoint, authorization);
+      const discovered = tools.filter(t => t.name === input.tool);
+      const tool = discovered.length === 1 ? discovered[0] : undefined;
+      if (!tool) throw new Error(`"${input.server}" exposes no tool named "${input.tool}". Discovery refused to pretend otherwise.`);
+      const decision = decideToolCall({ tool: `mcp:${input.server}:${input.tool}`, risk: tool.risk, granted: true, permissionMode: caps.permissionMode, unattended: false, allowedHosts: parseAllowlist(process.env.TOOL_ALLOWED_HOSTS), preApproved: false }, {});
+      const [callRow] = await db.insert(toolCalls).values({ workspaceId, agentId: agent.id, tool: `mcp:${input.server}:${input.tool}`, risk: tool.risk, decision: decision.decision, rule: decision.rule, argsDigest: argumentsHash(input.args), args: redactArguments(input.args) }).returning({ id: toolCalls.id });
+      await audit(workspaceId, agent.id, "mcp.tool", `${input.server}/${input.tool}: ${decision.decision}`);
+      if (decision.decision !== "allow") {
+        await db.update(toolCalls).set({ status: decision.decision === "approval" ? "APPROVAL_REQUIRED" : "REFUSED" }).where(eq(toolCalls.id, callRow.id));
+        result = { toolCall: callRow.id, decision: decision.decision, rule: decision.rule };
+      } else {
+        const started = Date.now();
+        try {
+          const text = invocation ? await invocation.call(input.tool, input.args, scope) : await mcpCallTool(endpoint, input.tool, input.args, authorization);
+          await db.update(toolCalls).set({ status: "COMPLETED", output: text.slice(0, 4000), durationMs: Date.now() - started }).where(eq(toolCalls.id, callRow.id));
+          result = { toolCall: callRow.id, decision: "allow", output: text.slice(0, 4000) };
+        } catch (error) {
+          const why = error instanceof Error ? error.message.slice(0, 500) : "unknown";
+          await db.update(toolCalls).set({ status: "FAILED", error: why, durationMs: Date.now() - started }).where(eq(toolCalls.id, callRow.id));
+          throw new Error(`The MCP tool call failed: ${why}`);
+        }
       }
-    }
+    } finally { await invocation?.close(); }
   } else if (["createGoal", "toggleGoal", "deleteGoal"].includes(action)) {
     // Spec 36a — a responsibility checked on a cadence. The cadence string is the same schedule
     // vocabulary routines use, so one parser arms both.

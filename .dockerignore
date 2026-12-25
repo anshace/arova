@@ -10,3 +10,5 @@ vibe_images
 .data/
 # Native opt-in sandbox dependencies are not default Docker build inputs.
 sandbox-host/
+# Browser QA and its separately locked tooling are not production build inputs.
+scripts/browser-smoke/

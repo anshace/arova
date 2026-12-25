@@ -48,7 +48,7 @@ type Agent = { id: string; name: string; role: string; instructions: string; ava
 type Message = { id: string; agentId: string | null; teamId: string | null; role: string; content: string; kind: string; metadata: Record<string, unknown>; attachments?: { id: string; name: string; mime: string; size: number }[] | null; createdAt: string };
 const EMPTY_LIVE_POSTS: Message[] = [];
 type Routine = { id: string; agentId: string; name: string; description: string; schedule: string; timezone: string; enabled: boolean; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null; failStreak: number };
-type Run = { longRunning?: boolean; id: string; agentId: string; routineId: string | null; agentVersionId: string | null; title: string; status: string; summary: string; initiator: string; startedAt: string; completedAt: string | null };
+type Run = { queueOwnership?: "unlinked" | "lease-recorded" | "unconfirmed"; longRunning?: boolean; id: string; agentId: string; routineId: string | null; agentVersionId: string | null; title: string; status: string; summary: string; initiator: string; startedAt: string; completedAt: string | null };
 type Step = { id: string; runId: string; title: string; detail: string; createdAt: string };
 type Approval = { id: string; agentId: string; title: string; detail: string; status: string; createdAt: string };
 type Profile = { name: string; label: string; model: string; configured: boolean; builtIn: boolean; modelPinned?: boolean; maxContextTokens: number };
@@ -59,7 +59,7 @@ type Capabilities = {
   toolLoop: boolean; captureMemory: boolean;
   canConsult: string[]; canHandoffTo: string[]; effort: "low" | "medium" | "high";
   maxTurns: number | null; modelParams: { temperature?: number; maxTokens?: number };
-  mcpServers: { name: string; transport: string; url?: string; credential?: string }[]; mcpInheritance: unknown; skills: string[];
+  mcpServers: { name: string; transport: string; url?: string; credential?: string; ephemeralSession?: boolean }[]; mcpInheritance: unknown; skills: string[];
 };
 type Team = { id: string; name: string; brief: string; createdAt: string; leadAgentId: string | null; creatorAgentId: string | null };
 /** What an organisation recorded. Scoped to its team, authored by a seat or by the human. */
@@ -2531,6 +2531,8 @@ export default function Workbench() {
         <div className="dialog-top"><span className="mark"><Activity size={14} /></span><h2 id="run-detail-title">{dialog.title}</h2><button type="button" data-dialog-initial-focus className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="dialog-meta"><State status={dialog.status} sample={isSample(dialog)} /><span className="mono">{dayLabel(dialog.startedAt)} {clock(dialog.startedAt)}</span><span>{byId(dialog.agentId)?.name ?? "removed agent"}</span><span title="A run pins the instructions and capabilities it started with; a later edit cannot rewrite it.">{dialog.agentVersionId ? "instructions pinned" : "instructions were not pinned for this run"}</span></div>
         <p className="dialog-summary">{dialog.summary}</p>
+        {data.runs.some(r => r.id === dialog.id && r.status === "RUNNING" && r.queueOwnership === "lease-recorded") && <p className="hint">The linked queue attempt has a current recorded lease. This is not proof of progress or delivery.</p>}
+        {data.runs.some(r => r.id === dialog.id && r.status === "RUNNING" && r.queueOwnership === "unconfirmed") && <p className="hint">The original queue attempt has no matching current lease. Its outcome is uncertain; inspect the recorded steps before taking action.</p>}
         {data.runs.some(r => r.id === dialog.id && r.longRunning) && <p className="hint">This run has been recorded as running for at least 15 minutes. Its age does not confirm progress, failure, or external effects. Inspect recorded steps and queue activity before deciding whether to stop it; never replay solely because it is old.</p>}
         <div className="rows">{data.steps.filter(s => s.runId === dialog.id).map(s => <div className="row" key={s.id}><span className="row-face"><Check size={14} /></span><span className="row-main"><strong>{s.title}</strong><span>{s.detail}</span></span><span className="row-side"><time className="mono">{clock(s.createdAt)}</time></span></div>)}{!data.steps.some(s => s.runId === dialog.id) && <div className="row"><span className="row-main"><span>No steps recorded.</span></span></div>}</div>
         {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const visit = dialogVisit.current; if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills") && dialogVisit.current === visit) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
@@ -2795,6 +2797,8 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
       {caps.mcpServers.map((srv, i) => <div className="mcp-row" key={`${srv.name}-${i}`}>
         <input disabled={writeBlocked} value={srv.name} maxLength={40} aria-label={`Server ${i + 1} name`} placeholder="server name" onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, name: e.target.value } : s) })} />
         <select disabled={writeBlocked} value={srv.transport} aria-label={`Server ${i + 1} transport`} onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, transport: e.target.value } : s) })}><option value="stdio">stdio</option><option value="http">http</option></select>
+        {srv.transport === "http" && <label className="caps-label"><input disabled={writeBlocked} type="checkbox" checked={srv.ephemeralSession === true}
+          onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, ephemeralSession: e.target.checked } : s) })} />Use a session for Tools only (not model calls)</label>}
         <button disabled={writeBlocked} type="button" className="icon-btn" aria-label={`Remove ${srv.name || "server"}`} onClick={() => setCaps({ ...caps, mcpServers: caps.mcpServers.filter((_, j) => j !== i) })}><X size={15} /></button>
       </div>)}
       <div><button type="button" className="ghost" disabled={writeBlocked || (caps.mcpServers.length >= 6)} onClick={() => setCaps({ ...caps, mcpServers: [...caps.mcpServers, { name: "", transport: "stdio" }] })}><Plus size={14} />Add server</button></div>
