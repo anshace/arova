@@ -203,6 +203,17 @@ token, then `POST /api/trigger` with `Authorization: Bearer <token>` and `{"text
 | `SCHEDULER_INTERVAL_SECONDS` | `30` | Loop period, clamped to 5–600 |
 | `CRON_SECRET` | *(unset → endpoint closed)* | Shared secret for `/api/cron` |
 | `DAILY_MODEL_CALLS_LIMIT` | `60` | Model calls per workspace/provider/day (`0` = unlimited) |
+| `WORKER_CONCURRENCY` | `1` | Queue consumer loops, 1–32 |
+| `WORKER_POLL_MS` | `5000` | Queue poll interval, 500–600000 ms |
+| `WORKER_LEASE_MS` | `300000` | Queue lease duration, 10000–3600000 ms; renewed every 5–60 s while executing |
+| `RETENTION_EVENTS_DAYS` / `RETENTION_USAGE_DAYS` | `0` | Environment retention fallback, 0–3650 whole days; 0 keeps forever |
+| `RETENTION_SWEEP_MS` | `3600000` | Minimum interval between retention sweeps, 60000–604800000 ms |
+
+Numeric durable-worker settings use these defaults only when unset or blank. Explicit
+non-finite, fractional or out-of-range settings refuse startup before a heartbeat, job claim
+or retention deletion, with the setting name and supported range. Valid configured whole
+numbers are preserved, not silently clamped. Per-workspace retention settings still override
+the environment fallback; an expired running lease remains an uncertainty signal, never automatic replay.
 
 ## Honest limits
 

@@ -17,6 +17,7 @@ loadEnv({ path: ".env", quiet: true });
 import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
+import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
 import { checkDatabaseSchema, createReadinessProbe } from "@/lib/schema-readiness";
 import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { collectEvalDigestEvidence, EVAL_DIGEST_HISTORY_LIMIT } from "@/lib/eval-digest";
@@ -41,12 +42,16 @@ import { deliverToChannel } from "@/lib/channels";
 import { recordDelivery, vaultAuthorization as vaultAuthForDelivery } from "@/lib/board-core";
 import { runBrief } from "@/lib/brief-runner";
 
-const envNum = (name: string, fallback: number) => (process.env[name] === undefined || process.env[name] === "" || Number.isNaN(Number(process.env[name])) ? fallback : Number(process.env[name]));
-
+// Reject unsafe explicit values before advertising heartbeat, claiming jobs or any retention sweep.
+let config: QueueWorkerConfig;
+try {
+  config = readQueueWorkerConfig();
+} catch (error) {
+  console.error("Queue worker startup refused: " + (error instanceof QueueWorkerConfigError ? error.message : "invalid numeric configuration."));
+  process.exit(1);
+}
+const { concurrency, pollMs, leaseMs, retentionEventsDays, retentionUsageDays, retentionSweepMs } = config;
 const workerId = `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
-const concurrency = Math.max(1, envNum("WORKER_CONCURRENCY", 1));
-const pollMs = Math.max(500, envNum("WORKER_POLL_MS", 5000));
-const leaseMs = Math.max(10_000, envNum("WORKER_LEASE_MS", 300_000));
 
 type JobRow = typeof jobs.$inferSelect;
 
@@ -463,9 +468,9 @@ async function retentionSweep() {
   const workspaces = await db.select().from(workspacesTable);
   const sweepCutoffs: [string, Date, () => Promise<unknown>][] = [];
   for (const ws of workspaces) {
-    const eventCutoff = retentionCutoff(new Date(), ws.retentionEventsDays ?? envNum("RETENTION_EVENTS_DAYS", 0));
+    const eventCutoff = retentionCutoff(new Date(), ws.retentionEventsDays ?? retentionEventsDays);
     if (eventCutoff) sweepCutoffs.push([`events · ${ws.name}`, eventCutoff, () => db.delete(events).where(and(eq(events.workspaceId, ws.id), lt(events.createdAt, eventCutoff)))]);
-    const usageCutoff = retentionCutoff(new Date(), ws.retentionUsageDays ?? envNum("RETENTION_USAGE_DAYS", 0));
+    const usageCutoff = retentionCutoff(new Date(), ws.retentionUsageDays ?? retentionUsageDays);
     if (usageCutoff) sweepCutoffs.push([`usage · ${ws.name}`, usageCutoff, () => db.delete(modelUsage).where(and(eq(modelUsage.workspaceId, ws.id), lt(modelUsage.day, usageCutoff.toISOString().slice(0, 10))))]);
   }
   for (const [what, cutoff, run] of sweepCutoffs) {
@@ -492,7 +497,7 @@ async function loop() {
     }
     if (!job) {
       if (!running) break;
-      if (Date.now() - lastSweepAt >= Math.max(60_000, envNum("RETENTION_SWEEP_MS", 3_600_000))) {
+      if (Date.now() - lastSweepAt >= retentionSweepMs) {
         lastSweepAt = Date.now();
         await retentionSweep();
       }

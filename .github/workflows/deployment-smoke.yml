@@ -26,6 +26,7 @@ on:
       - "scripts/scheduler-pause-smoke.ts"
       - "src/lib/attachment-integrity.ts"
       - "src/lib/queue-heartbeat.ts"
+      - "src/lib/queue-worker-config.ts"
       - "src/worker/**"
       - "scripts/attachments-check.ts"
       - "scripts/worker-*.mjs"
