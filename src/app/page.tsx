@@ -26,12 +26,14 @@ import { AccessibleDialog } from "./AccessibleDialog";
 import { destructivePlan, type DestructiveTarget } from "@/lib/destructive-action";
 import { composerScope, emptyComposerDraft, newDraftSession, resetDraftSession, composerAddress, readComposerDraft, updateComposerDraft, recoverComposerDraft, invalidateDraftSession, type ComposerDraft, type DraftAddress, type DraftEpoch } from "@/lib/composer-drafts";
 import { getCompactPanelSnapshot, subscribeCompactPanel, serverCompactPanelSnapshot, sectionPanelVisible } from "@/lib/panel-navigation";
+import { newLiveTurn, liveTurnInSession, liveTurnForConversation, updateLiveTurn, invalidateTurnRequest, sameEpoch, hasStoredPending, type LiveTurn, type TurnOrigin, type TurnRequest } from "@/lib/live-turn";
 
 const restoreAvailability = authenticatedRestoreAvailability();
 
 type Agent = { id: string; name: string; role: string; instructions: string; avatar: string; status: string; provider: string; teamId: string | null; managerId: string | null; capabilities: Capabilities };
 /** A row belongs to one seat's thread or to one organisation's channel — `teamId` set means channel. */
 type Message = { id: string; agentId: string | null; teamId: string | null; role: string; content: string; kind: string; metadata: Record<string, unknown>; attachments?: { id: string; name: string; mime: string; size: number }[] | null; createdAt: string };
+const EMPTY_LIVE_POSTS: Message[] = [];
 type Routine = { id: string; agentId: string; name: string; description: string; schedule: string; timezone: string; enabled: boolean; lastRunAt: string | null; nextRunAt: string | null; lastStatus: string | null; failStreak: number };
 type Run = { id: string; agentId: string; routineId: string | null; agentVersionId: string | null; title: string; status: string; summary: string; initiator: string; startedAt: string; completedAt: string | null };
 type Step = { id: string; runId: string; title: string; detail: string; createdAt: string };
@@ -247,8 +249,28 @@ export default function Workbench() {
     setDraftSession(session => updateComposerDraft(session, address, update));
   const setDraft = (next: string | ((current: string) => string)) =>
     updateDraftAt(draftAddress, current => ({ ...current, text: typeof next === "function" ? next(current.text) : next }));
-  const clearDraftSession = useCallback((origin?: DraftEpoch) => setDraftSession(session => invalidateDraftSession(session, origin)), []);
-  const [busy, setBusy] = useState(false);
+  const turnRequest = useRef<TurnRequest | null>(null);
+  const [liveTurn, setLiveTurn] = useState<LiveTurn<Message> | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  // Keep the existing single-turn lock even when the reader is in another conversation.
+  const busy = actionBusy || !!liveTurn;
+  const sessionTurn = scope === draftSession.scope ? liveTurnInSession(liveTurn, draftSession) : null;
+  const activeTurn = liveTurnForConversation(sessionTurn, draftAddress);
+  const otherTurn = sessionTurn && !activeTurn ? sessionTurn : null;
+  const stream = activeTurn?.stream ?? "";
+  const pending = activeTurn?.pending ?? null;
+  const consulting = activeTurn?.consulting ?? null;
+  const toolState = activeTurn?.toolState ?? null;
+  const livePosts = activeTurn?.posts ?? EMPTY_LIVE_POSTS;
+  const liveRunId = activeTurn?.runId ?? null;
+  const clearDraftSession = useCallback((origin?: DraftEpoch) => {
+    invalidateTurnRequest(turnRequest.current, origin);
+    setDraftSession(session => invalidateDraftSession(session, origin));
+  }, []);
+  useEffect(() => {
+    const request = turnRequest.current;
+    if (request && (scope !== draftSession.scope || !sameEpoch(request.origin.address, draftSession))) invalidateTurnRequest(request);
+  }, [scope, draftSession.scope, draftSession.generation]);
   const [toast, setToast] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [rail, setRail] = useState(false);
@@ -348,13 +370,6 @@ export default function Workbench() {
     const files = Array.isArray(j.attachments) ? j.attachments as ComposerDraft["files"] : [];
     updateDraftAt(address, current => ({ ...current, files: [...current.files, ...files].slice(0, 4) }));
   };
-  const [stream, setStream] = useState("");
-  const [pending, setPending] = useState<string | null>(null);
-  const [consulting, setConsulting] = useState<{ from: string; to: string; question: string } | null>(null);
-  const [toolState, setToolState] = useState<{ name: string; status: string; detail?: string } | null>(null);
-  /** The posts this brief has already landed, and the run behind them. */
-  const [livePosts, setLivePosts] = useState<Message[]>([]);
-  const [liveRunId, setLiveRunId] = useState<string | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [memoryDraft, setMemoryDraft] = useState({ text: "", kind: "decision" as "note" | "decision" | "glossary" });
   const [memoryEdit, setMemoryEdit] = useState<{ id: string; text: string } | null>(null);
@@ -426,18 +441,17 @@ export default function Workbench() {
     searchFocusPending.current = false;
     searchRef.current.focus({ preventScroll: true });
   }, [searchFocusRequest, panelVisible, pane]);
-  const abortRef = useRef<AbortController | null>(null);
   const earlierRequest = useRef({ pending: false, generation: 0 });
   /** One key per routine while its request is in flight: a double-click is a retry, not a second run. */
   const runKeys = useRef(new Map<string, string>());
 
   const load = useCallback(async () => {
-    if (abortRef.current || earlierRequest.current.pending) return;
+    if (turnRequest.current || earlierRequest.current.pending) return;
     const historyGeneration = earlierRequest.current.generation;
     try {
       const r = await fetch("/api/board", { cache: "no-store" });
       if (r.status === 401) {
-        setDraftSession(session => invalidateDraftSession(session));
+        clearDraftSession();
         const reason = await r.json().catch(() => null);
         // A locked board must not leave its previous workspace visible after session expiry.
         setData(null);
@@ -451,13 +465,13 @@ export default function Workbench() {
       if (!r.ok) throw new Error(`The workspace could not be loaded (${r.status}).`);
       const j = await r.json();
       // Don't overwrite a stream or an older page loaded while this request was in flight.
-      if (abortRef.current || historyGeneration !== earlierRequest.current.generation) return;
+      if (turnRequest.current || historyGeneration !== earlierRequest.current.generation) return;
       setSignInProviders(null);
       setAuthNotice("");
       setData(j);
     } catch (e) { setToast(e instanceof Error ? e.message : "Could not load your workspace"); }
     finally { setLoading(false); }
-  }, []);
+  }, [clearDraftSession]);
 
   useEffect(() => { load(); }, [load]);
   /** New workspaces default to New York. Adopt the browser's zone once so "8:00 AM" means the reader's 8:00 AM. */
@@ -481,7 +495,7 @@ export default function Workbench() {
     let timer: ReturnType<typeof setTimeout>;
     const refresh = () => {
       // load() intentionally does nothing while streaming or paging. Do not lose the expiry refresh.
-      if (abortRef.current || earlierRequest.current.pending) timer = setTimeout(refresh, 1000);
+      if (turnRequest.current || earlierRequest.current.pending) timer = setTimeout(refresh, 1000);
       else void load();
     };
     timer = setTimeout(refresh, delay);
@@ -543,7 +557,8 @@ export default function Workbench() {
   useEffect(() => { if (!sandboxAgent && data?.agents.length) setSandboxAgent(data.agents[0].id); }, [data, sandboxAgent]);
 
   async function act(action: string, payload: Record<string, unknown> = {}, say?: string) {
-    setBusy(true);
+    if (turnRequest.current) { setToast("Let the running reply or brief finish before changing the workspace."); return null; }
+    setActionBusy(true);
     const routineKey = action === "runRoutine" ? String(payload.routineId ?? "") : "";
     if (routineKey && !runKeys.current.has(routineKey)) runKeys.current.set(routineKey, crypto.randomUUID());
     try {
@@ -561,7 +576,7 @@ export default function Workbench() {
       if (action === "decideApproval") void load();
       return null;
     }
-    finally { setBusy(false); if (routineKey) runKeys.current.delete(routineKey); }
+    finally { setActionBusy(false); if (routineKey) runKeys.current.delete(routineKey); }
   }
 
   /** Assistant rows in the subject the reader was watching: one seat's thread, or one channel. */
@@ -570,13 +585,16 @@ export default function Workbench() {
 
   /** The server writes the partial when it sees the reader go away, which is a moment after we
    * abort — so poll for the row instead of showing a reply that is not stored yet. */
-  async function awaitAssistantRow(subject: { agentId?: string; teamId?: string }, before: number, tries = 10): Promise<Board | null> {
+  async function awaitAssistantRow(request: TurnRequest, subject: { agentId?: string; teamId?: string }, before: number, tries = 10): Promise<Board | null> {
     for (let i = 0; i < tries; i++) {
       await new Promise(r => setTimeout(r, 300));
+      if (request.invalidated) return null;
       const r = await fetch("/api/board", { cache: "no-store" }).catch(() => null);
-      if (r?.status === 401) { clearDraftSession(draftSession); return null; }
+      if (request.invalidated) return null;
+      if (r?.status === 401) { clearDraftSession(request.origin.address); return null; }
       if (!r?.ok) continue;
       const j = (await r.json()) as Board;
+      if (request.invalidated) return null;
       if (rowsFor(j, subject).length > before) return j;
     }
     return null;
@@ -587,26 +605,51 @@ export default function Workbench() {
     return last ? splitReasoning(last.content).answer.length : 0;
   };
 
-  async function send(content: string): Promise<boolean> {
+  function beginTurn(origin: TurnOrigin, content: string, previous: readonly Message[]): TurnRequest | null {
+    if (turnRequest.current) return null;
+    const request: TurnRequest = { origin, controller: new AbortController(), invalidated: false };
+    turnRequest.current = request;
+    setLiveTurn(newLiveTurn<Message>(origin, content, previous.filter(m => m.role === "user").map(m => m.id)));
+    return request;
+  }
+
+  const updateTurn = (request: TurnRequest, update: (turn: LiveTurn<Message>) => LiveTurn<Message>) => {
+    if (!request.invalidated) setLiveTurn(current => updateLiveTurn(current, request.origin, update));
+  };
+
+  function finishTurn(request: TurnRequest) {
+    if (turnRequest.current !== request) return;
+    turnRequest.current = null;
+    setLiveTurn(current => updateLiveTurn(current, request.origin, () => null));
+    if (request.invalidated) void load(); // refresh the gate, never reinstall that request's old board
+  }
+
+  async function send(content: string, address: DraftAddress): Promise<boolean> {
     if (!agent) return false;
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const request = beginTurn({ address, kind: "agent", id: agent.id, name: agent.name, responder: agent.name }, content, thread);
+    if (!request) return false;
+    const { controller } = request;
     const answeredBefore = thread.filter(m => m.role === "assistant").length;
     // Tracked outside the try so the abort message can say whether anything ever streamed.
     let streamed = "";
-    setBusy(true); setPending(content); setStream(""); setToolState(null);
     try {
       const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(branching
         ? { action: "resendFromMessage", messageId: branching.id, agentId: agent.id, content, stream: true }
         : { action: "sendMessage", agentId: agent.id, content, stream: true, ...(pendingFiles.length ? { attachments: pendingFiles } : {}) }), signal: controller.signal });
-      if (r.status === 401) clearDraftSession(draftSession);
+      if (request.invalidated) return false;
+      if (r.status === 401) { clearDraftSession(address); return false; }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Something went wrong");
-      if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { setData((await r.json()).board); return true; }
+      if (!(r.headers.get("content-type") || "").includes("text/event-stream")) {
+        const next = (await r.json()).board;
+        if (request.invalidated) return false;
+        setData(next); return true;
+      }
       const reader = r.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = "", answer = "", finalBoard: Board | null = null;
       while (true) {
         const { done, value } = await reader.read();
+        if (request.invalidated) return false;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const frames = buffer.split("\n\n");
@@ -616,19 +659,22 @@ export default function Workbench() {
           if (!line) continue;
           let ev: { type: string; text?: string; board?: Board; error?: string; name?: string; status?: string; detail?: string };
           try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-          if (ev.type === "delta") { answer += ev.text ?? ""; streamed = answer; setStream(answer); setConsulting(null); }
-          else if (ev.type === "tool") setToolState({ name: String(ev.name ?? "tool"), status: String(ev.status ?? "running"), detail: ev.detail ? String(ev.detail) : undefined });
-          else if (ev.type === "consult") setConsulting({ from: String((ev as { from?: string }).from), to: String((ev as { to?: string }).to), question: String((ev as { question?: string }).question) });
+          if (ev.type === "delta") { answer += ev.text ?? ""; streamed = answer; const text = answer; updateTurn(request, turn => ({ ...turn, stream: text, consulting: null })); }
+          else if (ev.type === "tool") updateTurn(request, turn => ({ ...turn, toolState: { name: String(ev.name ?? "tool"), status: String(ev.status ?? "running"), detail: ev.detail ? String(ev.detail) : undefined } }));
+          else if (ev.type === "consult") updateTurn(request, turn => ({ ...turn, consulting: { from: String((ev as { from?: string }).from), to: String((ev as { to?: string }).to), question: String((ev as { question?: string }).question) } }));
           else if (ev.type === "end") finalBoard = ev.board ?? null;
           else if (ev.type === "error") setToast(ev.error || "The reply could not be completed");
         }
       }
+      if (request.invalidated) return false;
       if (!finalBoard) throw new Error("The connection dropped before the reply finished. Your message was saved.");
       setData(finalBoard);
       return true;
     } catch (e) {
+      if (request.invalidated) return false;
       if (e instanceof Error && e.name === "AbortError") {
-        const board = await awaitAssistantRow({ agentId: agent.id }, answeredBefore);
+        const board = await awaitAssistantRow(request, { agentId: agent.id }, answeredBefore);
+        if (request.invalidated) return false;
         if (board) setData(board); else void load();
         const chars = board ? lastAnswerChars(board, { agentId: agent.id }) : 0;
         // A stopped tool loop stores nothing, so the copy must not promise a partial nobody will see.
@@ -641,10 +687,13 @@ export default function Workbench() {
       }
       setToast(e instanceof Error ? e.message : "Something went wrong"); return false;
     }
-    finally { abortRef.current = null; setBusy(false); setPending(null); setStream(""); setConsulting(null); setToolState(null); }
+    finally { finishTurn(request); }
   }
 
-  const stop = () => abortRef.current?.abort();
+  const stop = () => {
+    const request = turnRequest.current;
+    if (activeTurn && request?.origin === activeTurn.origin && !request.invalidated) request.controller.abort();
+  };
 
   /** One page of older history, merged into the stored rows by id. The board only claims "there is
    * more" when the window actually filled, so this button never promises an empty page forever. */
@@ -681,24 +730,30 @@ export default function Workbench() {
    * posts it built on. Stop is offered for the whole brief, including summons: the server aborts
    * whatever call is in flight and keeps every post that already landed.
    */
-  async function brief(content: string): Promise<boolean> {
+  async function brief(content: string, address: DraftAddress): Promise<boolean> {
     if (!channel || !briefLead) return false;
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const request = beginTurn({ address, kind: "team", id: channel.id, name: channel.name, responder: briefLead.name }, content, channelFeed);
+    if (!request) return false;
+    const { controller } = request;
     const postedBefore = (data?.messages ?? []).filter(m => m.teamId === channel.id && m.role === "assistant").length;
     // Tracked outside the try so the abort message can say whether a report ever streamed.
     let streamed = "";
-    setBusy(true); setPending(content); setStream(""); setLivePosts([]); setLiveRunId(null);
     try {
       const r = await fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "briefOrg", teamId: channel.id, content }), signal: controller.signal });
-      if (r.status === 401) clearDraftSession(draftSession);
+      if (request.invalidated) return false;
+      if (r.status === 401) { clearDraftSession(address); return false; }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "The brief was not accepted");
-      if (!(r.headers.get("content-type") || "").includes("text/event-stream")) { setData((await r.json()).board); return true; }
+      if (!(r.headers.get("content-type") || "").includes("text/event-stream")) {
+        const next = (await r.json()).board;
+        if (request.invalidated) return false;
+        setData(next); return true;
+      }
       const reader = r.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = "", answer = "", finalBoard: Board | null = null;
       while (true) {
         const { done, value } = await reader.read();
+        if (request.invalidated) return false;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const frames = buffer.split("\n\n");
@@ -708,21 +763,23 @@ export default function Workbench() {
           if (!line) continue;
           let ev: { type: string; text?: string; board?: Board; error?: string; post?: Message; runId?: string; from?: string; to?: string; question?: string };
           try { ev = JSON.parse(line.slice(6)); } catch { continue; }
-          if (ev.type === "delta") { answer += ev.text ?? ""; streamed = answer; setStream(answer); setConsulting(null); }
-          else if (ev.type === "start") setLiveRunId(ev.runId ?? null);
-          else if (ev.type === "consult") setConsulting({ from: String(ev.from), to: String(ev.to), question: String(ev.question) });
-          else if (ev.type === "post" && ev.post) { setLivePosts(p => [...p, ev.post!]); setConsulting(null); }
+          if (ev.type === "delta") { answer += ev.text ?? ""; streamed = answer; const text = answer; updateTurn(request, turn => ({ ...turn, stream: text, consulting: null })); }
+          else if (ev.type === "start") updateTurn(request, turn => ({ ...turn, runId: ev.runId ?? null }));
+          else if (ev.type === "consult") updateTurn(request, turn => ({ ...turn, consulting: { from: String(ev.from), to: String(ev.to), question: String(ev.question) } }));
+          else if (ev.type === "post" && ev.post?.teamId === channel.id) updateTurn(request, turn => ({ ...turn, posts: [...turn.posts, ev.post!], consulting: null }));
           else if (ev.type === "end") finalBoard = ev.board ?? null;
           else if (ev.type === "error") setToast(ev.error || "The brief did not complete");
         }
       }
+      if (request.invalidated) return false;
       if (!finalBoard) throw new Error("The connection dropped before the report finished. Every post that had landed is saved.");
       setData(finalBoard);
-      setLivePosts([]);
       return true;
     } catch (e) {
+      if (request.invalidated) return false;
       if (e instanceof Error && e.name === "AbortError") {
-        const board = await awaitAssistantRow({ teamId: channel.id }, postedBefore);
+        const board = await awaitAssistantRow(request, { teamId: channel.id }, postedBefore);
+        if (request.invalidated) return false;
         if (board) setData(board); else void load();
         const last = board ? [...rowsFor(board, { teamId: channel.id })].reverse()[0] : null;
         // The server writes a stop row, not a report, when the brief ends this way — the toast
@@ -740,20 +797,20 @@ export default function Workbench() {
     }
     // Stop or failure must not leave the client copies of posts still on screen — the stored rows
     // arrive through the board; the live copies are duplicates by then.
-    finally { abortRef.current = null; setBusy(false); setPending(null); setStream(""); setConsulting(null); setLivePosts([]); }
+    finally { finishTurn(request); }
   }
 
   const submitBrief = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || !briefLead || !draftAddress) return;
+    if (!content || busy || turnRequest.current || !briefLead || !draftAddress) return;
     const address = draftAddress;
     const submitted = activeDraft;
     updateDraftAt(address, emptyComposerDraft);
-    if (!(await brief(content))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
+    if (!(await brief(content, address))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
   };
 
-  const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setLivePosts([]); setLiveRunId(null); setMemoryOpen(false); setProposals([]); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
+  const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setMemoryOpen(false); setProposals([]); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
 
   const channel = data?.teams.find(t => t.id === channelId) ?? null;
   const channelSeats = useMemo(() => (data && channel ? data.agents.filter(a => a.teamId === channel.id) : []), [data, channel]);
@@ -779,7 +836,7 @@ export default function Workbench() {
   const orgTriggers = useMemo(() => (data && channel ? data.triggers.filter(t => t.teamId === channel.id) : []), [data, channel]);
 
   /** True once the server has stored the message being answered: the echo would be a duplicate. */
-  const threadHasPending = !!pending && (data?.messages ?? []).some(m => m.role === "user" && m.content === pending);
+  const threadHasPending = hasStoredPending(activeTurn, (data?.messages ?? []).filter(m => m.agentId === activeSeatId && !m.teamId));
 
   const agent = data?.agents.find(a => a.id === agentId) ?? data?.agents[0];
   const thread = useMemo(() => (data && agent ? data.messages.filter(m => m.agentId === agent.id) : []), [data, agent]);
@@ -873,14 +930,14 @@ export default function Workbench() {
    * SSE fact this client itself received. Nothing here is decorative. */
   const inFlight = useMemo(() => {
     const rows: { label: string; note?: string }[] = [];
-    // Whichever subject this turn belongs to: a seat's thread, or an organisation's channel.
-    const subject = (pane === "channel" ? briefLead?.name : agent?.name) ?? "The agent";
+    if (!activeTurn) return rows;
+    const subject = activeTurn.origin.responder;
     if (consulting) rows.push({ label: `${consulting.from} is asking ${consulting.to}`, note: consulting.question });
-    if (busy && pane === "channel" && livePosts.length) rows.push({ label: `${livePosts.length} teammate post${livePosts.length === 1 ? "" : "s"} landed in ${channel?.name ?? "the channel"}`, note: "each is stored with its own author, before the report is written" });
-    if (busy && stream) { const r = splitReasoning(stream); rows.push({ label: `${subject} is ${r.reasoning && !r.answer ? "reasoning" : "answering"}`, note: `${stream.length} chars received · saved when the reply completes` }); }
-    else if (busy) rows.push({ label: `${subject} is waiting on the model`, note: "the request was sent; nothing has arrived yet" });
+    if (activeTurn.origin.kind === "team" && livePosts.length) rows.push({ label: `${livePosts.length} teammate post${livePosts.length === 1 ? "" : "s"} landed in ${activeTurn.origin.name}`, note: "each is stored with its own author, before the report is written" });
+    if (stream) { const r = splitReasoning(stream); rows.push({ label: `${subject} is ${r.reasoning && !r.answer ? "reasoning" : "answering"}`, note: `${stream.length} chars received · saved when the reply completes` }); }
+    else rows.push({ label: `${subject} is waiting on the model`, note: "the request was sent; nothing has arrived yet" });
     return rows;
-  }, [consulting, busy, stream, agent?.name, briefLead?.name, pane, livePosts.length, channel?.name]);
+  }, [activeTurn, consulting, stream, livePosts.length]);
   const waitingRows = useMemo(() => {
     if (!data) return [];
     return data.runs.filter(r => ["WAITING_FOR_TOOL", "QUEUED", "RUNNING"].includes(r.status)).map(r => ({
@@ -934,11 +991,11 @@ export default function Workbench() {
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const content = draft.trim();
-    if (!content || busy || agent?.status !== "ACTIVE" || !draftAddress) return;
+    if (!content || busy || turnRequest.current || agent?.status !== "ACTIVE" || !draftAddress) return;
     const address = draftAddress;
     const submitted = activeDraft;
     updateDraftAt(address, emptyComposerDraft);
-    if (!(await send(content))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
+    if (!(await send(content, address))) updateDraftAt(address, current => recoverComposerDraft(current, submitted));
   };
 
   /** One printed line of provenance for the last real reply — the evidence margin's job, done inline. */
@@ -1203,6 +1260,15 @@ export default function Workbench() {
         {!pane && !agent && <div className="page-heading"><h1>Agents</h1></div>}
       </header>
 
+      {otherTurn && <div className="turn-notice">
+        <span role="status">{otherTurn.origin.kind === "team" ? "A brief" : "A reply"} is running in <b>{otherTurn.origin.name}</b>.{draftAddress ? " You can draft here while it finishes." : ""}</span>
+        <button className="ghost" type="button" onClick={() => {
+          if (otherTurn.origin.kind === "team") openChannel(otherTurn.origin.id);
+          else openSeat(otherTurn.origin.id);
+          sheetRef.current?.focus({ preventScroll: true });
+        }}>Return to {otherTurn.origin.kind === "team" ? "brief" : "reply"}<ArrowRight size={14} /></button>
+      </div>}
+
       <div className="sheet-body" ref={bodyRef}>
         {!pane && !agent && <div className="pane"><section className="blank" aria-labelledby="empty-bench-title">
           <h2 id="empty-bench-title">Your first agent starts here</h2>
@@ -1371,8 +1437,8 @@ export default function Workbench() {
               </div>;
             })}
 
-            {pending && !channelFeed.some(m => m.role === "user" && m.content === pending) && <div className="entry entry-user"><span className="entry-face"><User size={15} /></span><div className="entry-main"><div className="entry-head"><strong>You briefed {briefLead?.name}</strong><time>now</time></div><div className="entry-text">{pending}</div></div></div>}
-            {busy && briefLead && (() => {
+            {pending && !hasStoredPending(activeTurn, channelFeed) && <div className="entry entry-user"><span className="entry-face"><User size={15} /></span><div className="entry-main"><div className="entry-head"><strong>You briefed {briefLead?.name}</strong><time>now</time></div><div className="entry-text">{pending}</div></div></div>}
+            {activeTurn && briefLead && (() => {
               const live = splitReasoning(stream);
               const run = liveRunId ? data.runs.find(x => x.id === liveRunId) : undefined;
               return <div className="entry entry-assistant entry-live" style={hueOf(briefLead.id)}>
@@ -1384,7 +1450,7 @@ export default function Workbench() {
                     <span className="tag">{consulting ? `asking ${consulting.to}` : live.answer || live.reasoning ? "writing the report" : "thinking"}</span>
                     <span className="entry-tools">
                       {run && <button className="ghost" type="button" onClick={() => setDialog(run)}><Gauge size={13} />Run steps</button>}
-                      {busy && <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>}
+                      <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
                     </span>
                   </div>
                   {consulting && <div className="consult"><div className="consult-head"><ArrowDownLeft size={13} /><span><b>{consulting.from}</b> is asking <b>{consulting.to}</b></span></div><p className="consult-q">{consulting.question}</p></div>}
@@ -1511,7 +1577,7 @@ export default function Workbench() {
           })}
 
           {pending && !threadHasPending && <div className="entry entry-user"><span className="entry-face"><User size={15} /></span><div className="entry-main"><div className="entry-head"><strong>You</strong><time>sending</time></div><div className="entry-text">{pending}</div></div></div>}
-          {busy && (() => { const live = splitReasoning(stream); return <div className="entry entry-assistant entry-live" style={hue}>
+          {activeTurn && (() => { const live = splitReasoning(stream); return <div className="entry entry-assistant entry-live" style={hue}>
             <span className="entry-face"><FaceIcon agent={agent} /></span>
             <div className="entry-main">
               <div className="entry-head"><strong>{agent.name}</strong><time>{toolState ? `using ${toolState.name}` : live.answer ? "answering" : live.reasoning ? "reasoning" : consulting ? "consulting" : "waiting"}</time>
@@ -2008,7 +2074,7 @@ export default function Workbench() {
       </div>
 
       {!pane && agent && <>
-        {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{busy ? "Answering below" : "Latest reply"}</button>}
+        {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Answering below" : "Latest reply"}</button>}
         <form className="composer" onSubmit={submit} style={hue}>
           {branching && <div className="composer-files"><span className="chip waiting"><i />Re-asking earlier message</span><button type="button" className="ghost" onClick={() => updateDraftAt(draftAddress, current => ({ ...current, branching: null }))}>Send as new message</button></div>}
           {pendingFiles.length > 0 && <div className="composer-files">{pendingFiles.map(f => <span className="chip waiting" key={f.id} style={{ marginRight: 6 }}><i />{f.name} · {Math.round(f.size / 1024)} KB</span>)}</div>}
@@ -2016,39 +2082,39 @@ export default function Workbench() {
             <textarea value={draft} rows={1} placeholder={agent.status === "ACTIVE" ? `Message ${agent.name}` : `${agent.name} is paused`} disabled={agent.status !== "ACTIVE"} aria-label={`Message ${agent.name}`}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
-            {busy
+            {activeTurn
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop this reply; what has already arrived is kept"><Square size={11} fill="currentColor" />Stop</button>
               : <>
                 <button className="icon-btn" type="button" title="Attach files (images for a vision model, text for the prompt)" disabled={busy} onClick={() => document.getElementById("composer-files-input")?.click()}><Plus size={15} /></button>
                 <button className="icon-btn" type="button" title="Dictate — the transcript lands in the draft box for review" disabled={busy} onClick={() => void toggleDictation()}>{dictating ? <Square size={15} fill="currentColor" /> : <Mic size={15} />}</button>
                 <input id="composer-files-input" type="file" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,text/*,application/json,application/csv,application/xml" onChange={e => { void pickFiles(e.target.files); e.target.value = ""; }} />
-                <button className="send" type="submit" disabled={!draft.trim() || agent.status !== "ACTIVE"} aria-label="Send message"><ArrowRight size={17} /></button>
+                <button className="send" type="submit" disabled={busy || !draft.trim() || agent.status !== "ACTIVE"} aria-label="Send message"><ArrowRight size={17} /></button>
               </>}
           </div>
           <div className="composer-bar">
             <span className="fact">{answering ? <><b>{answering.label}</b><s>{answering.model}</s></> : <>no model key · local replies</>}</span>
             <span className="composer-note"><CircleHelp size={12} />{agent.capabilities.toolLoop ? "read-only tool loop on · no shell" : "no browser, files, or connectors"}</span>
-            <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : busy ? <>Stop keeps what has arrived</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
+            <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : activeTurn ? <>Stop keeps what has arrived</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
           </div>
         </form>
       </>}
 
       {pane === "channel" && channel && briefLead && <>
-        {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{busy ? "Reporting below" : "Latest post"}</button>}
+        {!atBottom && <button className="jump" type="button" onClick={() => { const b = bodyRef.current; if (b) b.scrollTop = b.scrollHeight; setAtBottom(true); }}><ArrowDown size={14} />{activeTurn ? "Reporting below" : "Latest post"}</button>}
         <form className="composer" onSubmit={submitBrief} style={hueOf(briefLead.id)}>
           <div className="composer-box">
             <textarea value={draft} rows={1} placeholder={briefLead.status === "ACTIVE" ? `Brief ${briefLead.name} for ${channel.name}` : `${briefLead.name} is paused`} disabled={briefLead.status !== "ACTIVE" || !data.modelConfigured}
               aria-label={`Brief ${briefLead.name}`}
               onChange={e => { setDraft(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 168)}px`; }}
               onKeyDown={submitComposerOnEnter} />
-            {busy
+            {activeTurn
               ? <button className="stop-btn" type="button" onClick={stop} title="Stop the brief; every post that has already landed is kept"><Square size={11} fill="currentColor" />Stop</button>
               : <button className="send" type="submit" disabled={!draft.trim() || busy || briefLead.status !== "ACTIVE"} aria-label="Brief the organisation"><ArrowRight size={17} /></button>}
           </div>
           <div className="composer-bar">
             <span className="fact">{leadAnswering ? <><b>{leadAnswering.label}</b><s>{leadAnswering.model}</s></> : <>no model key · the brief will not run</>}</span>
             <span className="composer-note"><Users size={12} />{leadCeiling === 0 ? `${briefLead.name} answers alone` : `up to ${leadCeiling} teammate posts land here`}</span>
-            <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : busy ? <>one turn · posts land as they finish</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
+            <span className="push mono">{draft.trim() ? <>{est(draft)} est. tokens</> : activeTurn ? <>one turn · posts land as they finish</> : <span className="only-wide">Enter sends · Shift+Enter newline</span>}</span>
           </div>
         </form>
       </>}
