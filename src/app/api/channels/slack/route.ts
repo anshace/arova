@@ -64,23 +64,42 @@ export async function POST(request: NextRequest) {
     .where(and(eq(teams.id, candidate.teamId), eq(teams.workspaceId, candidate.workspaceId))).limit(1);
   if (!team) return NextResponse.json({ ok: true, refused: "The connection maps to no organisation yet." });
 
-  // Idempotency by event id: the unique insert is the claim, so a redelivered webhook is a
-  // no-op even if the first delivery's brief is still queued.
+  // Persist the event receipt, its durable job and final admission status together. A concurrent
+  // redelivery waits on the event claim; a failed enqueue/status update leaves no partial claim.
   const payloadHash = createHash("sha256").update(body.bytes).digest("hex");
-  const [claimed] = await db.insert(channelEvents)
-    .values({ connectionId: candidate.id, externalId: mention.eventId, payloadHash, status: "RECEIVED" })
-    .onConflictDoNothing({ target: [channelEvents.connectionId, channelEvents.externalId] })
-    .returning({ id: channelEvents.id });
-  if (!claimed) return NextResponse.json({ ok: true, duplicate: true });
+  const idempotencyKey = `slack:${candidate.id}:${createHash("sha256").update(mention.eventId, "utf8").digest("hex")}`;
+  try {
+    const result = await db.transaction(async tx => {
+      const [claimed] = await tx.insert(channelEvents)
+        .values({ connectionId: candidate.id, externalId: mention.eventId, payloadHash, status: "RECEIVED" })
+        .onConflictDoNothing({ target: [channelEvents.connectionId, channelEvents.externalId] })
+        .returning({ id: channelEvents.id });
+      if (!claimed) return { kind: "duplicate" } as const;
 
-  if (!Array.isArray(candidate.allowedSenders) || !candidate.allowedSenders.every(sender => typeof sender === "string") || !senderAllowed(candidate.allowedSenders, mention.userId)) {
-    await db.update(channelEvents).set({ status: "REFUSED" }).where(eq(channelEvents.id, claimed.id));
-    return NextResponse.json({ ok: true, refused: "The sender is not on this connection's allow-list." });
+      if (!Array.isArray(candidate.allowedSenders) || !candidate.allowedSenders.every(sender => typeof sender === "string") || !senderAllowed(candidate.allowedSenders, mention.userId)) {
+        await tx.update(channelEvents).set({ status: "REFUSED" }).where(eq(channelEvents.id, claimed.id));
+        return { kind: "refused" } as const;
+      }
+
+      // Explicit event identity avoids conflating separate mentions in the same time window.
+      const job = await enqueueJob({
+        workspaceId: candidate.workspaceId,
+        kind: "trigger_brief",
+        subjectId: candidate.teamId,
+        payload: { teamId: candidate.teamId, label: `slack:${mention.userId}`, text: mention.text, slack: { connectionId: candidate.id, channel: mention.channelId, threadTs: mention.threadTs } },
+        idempotencyKey,
+        createdBy: "slack",
+      }, tx);
+      if (!job.id) throw new Error("The Slack queue claim could not be confirmed.");
+      await tx.update(channelEvents).set({ status: "QUEUED" }).where(eq(channelEvents.id, claimed.id));
+      await tx.update(channelConnections).set({ lastEventAt: new Date() }).where(eq(channelConnections.id, candidate.id));
+      return job.deduplicated ? { kind: "duplicate" } as const : { kind: "queued", jobId: job.id } as const;
+    });
+    if (result.kind === "duplicate") return NextResponse.json({ ok: true, duplicate: true });
+    if (result.kind === "refused") return NextResponse.json({ ok: true, refused: "The sender is not on this connection's allow-list." });
+    return NextResponse.json({ ok: true, queued: true, jobId: result.jobId }, { status: 202 });
+  } catch {
+    // No confirmed admission. A retry uses the same claims; do not disclose query contents.
+    return NextResponse.json({ error: "Slack ingress is temporarily unavailable." }, { status: 503, headers: { "Cache-Control": "no-store" } });
   }
-
-  const enqueued = await enqueueJob({ workspaceId: candidate.workspaceId, kind: "trigger_brief", subjectId: candidate.teamId, payload: { teamId: candidate.teamId, label: `slack:${mention.userId}`, text: mention.text, slack: { connectionId: candidate.id, channel: mention.channelId, threadTs: mention.threadTs } }, createdBy: "slack" });
-  const jobId = enqueued.id;
-  await db.update(channelEvents).set({ status: "QUEUED" }).where(eq(channelEvents.id, claimed.id));
-  await db.update(channelConnections).set({ lastEventAt: new Date() }).where(eq(channelConnections.id, candidate.id));
-  return NextResponse.json({ ok: true, queued: true, jobId }, { status: 202 });
 }
