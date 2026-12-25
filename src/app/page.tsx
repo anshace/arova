@@ -59,7 +59,7 @@ type Capabilities = {
   toolLoop: boolean; captureMemory: boolean;
   canConsult: string[]; canHandoffTo: string[]; effort: "low" | "medium" | "high";
   maxTurns: number | null; modelParams: { temperature?: number; maxTokens?: number };
-  mcpServers: { name: string; transport: string; url?: string; credential?: string }[]; mcpInheritance: unknown; skills: string[];
+  mcpServers: { name: string; transport: string; url?: string; credential?: string; ephemeralSession?: boolean }[]; mcpInheritance: unknown; skills: string[];
 };
 type Team = { id: string; name: string; brief: string; createdAt: string; leadAgentId: string | null; creatorAgentId: string | null };
 /** What an organisation recorded. Scoped to its team, authored by a seat or by the human. */
@@ -2795,6 +2795,8 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
       {caps.mcpServers.map((srv, i) => <div className="mcp-row" key={`${srv.name}-${i}`}>
         <input disabled={writeBlocked} value={srv.name} maxLength={40} aria-label={`Server ${i + 1} name`} placeholder="server name" onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, name: e.target.value } : s) })} />
         <select disabled={writeBlocked} value={srv.transport} aria-label={`Server ${i + 1} transport`} onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, transport: e.target.value } : s) })}><option value="stdio">stdio</option><option value="http">http</option></select>
+        {srv.transport === "http" && <label className="caps-label"><input disabled={writeBlocked} type="checkbox" checked={srv.ephemeralSession === true}
+          onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, ephemeralSession: e.target.checked } : s) })} />Use a session for Tools only (not model calls)</label>}
         <button disabled={writeBlocked} type="button" className="icon-btn" aria-label={`Remove ${srv.name || "server"}`} onClick={() => setCaps({ ...caps, mcpServers: caps.mcpServers.filter((_, j) => j !== i) })}><X size={15} /></button>
       </div>)}
       <div><button type="button" className="ghost" disabled={writeBlocked || (caps.mcpServers.length >= 6)} onClick={() => setCaps({ ...caps, mcpServers: [...caps.mcpServers, { name: "", transport: "stdio" }] })}><Plus size={14} />Add server</button></div>
