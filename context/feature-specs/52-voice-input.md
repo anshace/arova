@@ -19,3 +19,5 @@ stored server-side beyond the transcript text in the HTTP response.
 
 **Honest boundary.** No push-to-talk latency tuning, no streaming transcription; the quality is
 the provider's.
+
+**Provider response contract.** Arova requests the [default JSON transcription](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create), not timestamp segments or a streamed response. A successful response must have a string `text`; extra metadata is ignored. Up to 1 MiB of decoded JSON is accepted, leaving room for UTF-8 text, JSON escaping and metadata well beyond the 8,000-character composer limit. Actual bytes are counted before parsing, not just the announced length. Invalid or excessive responses return 502. Upstream refusal exposes only its HTTP status; its diagnostic body is discarded. The 60-second upstream timeout still applies to the body.

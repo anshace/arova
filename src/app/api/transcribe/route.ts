@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { readBoundedProviderText } from "@/lib/provider-response";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
@@ -44,12 +45,18 @@ export async function POST(request: NextRequest) {
     headers: { authorization: `Bearer ${process.env.TRANSCRIBE_API_KEY}` },
     body: upstream,
     signal: AbortSignal.timeout(60_000),
-  }).catch((error: unknown) => {
-    console.error("transcription reach failed", error instanceof Error ? error.message : "unknown");
-    return null;
-  });
+  }).catch(() => null);
   if (!res) return NextResponse.json({ error: "The transcription provider did not answer." }, { status: 502 });
-  const body = (await res.json().catch(() => ({}))) as { text?: string; error?: { message?: string } };
-  if (!res.ok) return NextResponse.json({ error: `The transcription provider refused (${res.status}${body.error?.message ? `: ${body.error.message.slice(0, 160)}` : ""}).` }, { status: 502 });
-  return NextResponse.json({ ok: true, text: String(body.text ?? "").slice(0, 8000) });
+  if (!res.ok) {
+    // Provider errors can contain private audio or connection details; status alone is public.
+    void res.body?.cancel().catch(() => {});
+    return NextResponse.json({ error: `The transcription provider refused (${res.status}).` }, { status: 502 });
+  }
+  try {
+    const body: unknown = JSON.parse(await readBoundedProviderText(res));
+    if (!body || typeof body !== "object" || !("text" in body) || typeof body.text !== "string") throw new Error("Invalid transcript");
+    return NextResponse.json({ ok: true, text: body.text.slice(0, 8000) });
+  } catch {
+    return NextResponse.json({ error: "The transcription provider returned an unreadable or oversized transcript." }, { status: 502 });
+  }
 }
