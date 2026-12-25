@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { agents, approvals, delegations, messages } from "@/db/schema";
 import { completionMessage, completionText, estimateTokens, loadProfiles, readSseText, requestCompletion, resolveForAgent, usageFromJson, type ModelMessage, type ProviderProfile } from "@/lib/model-gateway";
 import { loadSearchProfile } from "@/lib/web-search";
-import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, type ToolExecution } from "@/lib/tool-loop";
+import { READONLY_TOOL_IDS, runToolLoop, toolDefinitions, toolLoopMetadata, type ToolExecution } from "@/lib/tool-loop";
 import { ORG_SYSTEM, buildPeerPrompt, decollide, extractJsonObject, extractRoster, fallbackRoster, isOrgIntent, isTeamIntent, mentionConsult, parseRouting, parseTurn, resolvePeer, routingPrompt, type Roster, type Routing } from "@/lib/orchestration";
 import { allowsAction, normaliseCapabilities, planBlocks, resolveTools, tokenBudgetFor } from "@/lib/tools";
 import { decollideOrg, normaliseOrg, orgTemplate, type Org } from "@/lib/org";
@@ -384,22 +384,6 @@ async function runAgentToolLoop(workspaceId: string, agent: ChatAgent, plan: Mod
 }
 
 /**
- * What a tool-loop reply records about itself. The citation report rides along so the reader can
- * see a number the model invented rather than a tidy source list implying every claim was checked.
- */
-function toolLoopMetadata(result: Awaited<ReturnType<typeof runAgentToolLoop>>, profile: { name: string; model: string }, hop: { peer: { name: string }; question: string } | null) {
-  return {
-    provider: profile.name,
-    model: profile.model,
-    ...(result.used.length ? { toolsUsed: result.used } : {}),
-    ...(result.sources.length ? { sources: result.sources } : {}),
-    citations: result.citations,
-    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : { truncated: true }) } : {}),
-    ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}),
-  };
-}
-
-/**
  * Spec 48 — the memory capture loop. After a stored reply, one bounded distiller pass over the
  * turn pair proposes org memories for review: candidates land as a proposal row in the seat's own
  * thread, and nothing is written to the org's memory until a person saves it. Gated by the seat's
@@ -461,7 +445,7 @@ export async function buildReply(workspaceId: string, agent: ChatAgent, history:
     }
     if (plan.toolLoop && plan.tools.length) {
       const result = await runAgentToolLoop(workspaceId, agent, plan, chat, () => {});
-      return { content: result.content, kind: "message", metadata: toolLoopMetadata(result, plan.profile, hop) };
+      return { content: result.content, kind: "message", metadata: toolLoopMetadata(result, plan.profile, hop, plan.memory) };
     }
     await requireBudget(workspaceId, plan.profile);
     const response = await requestCompletion({ profile: plan.profile, messages: chat, maxTokens: tokenBudgetFor(plan.caps), stream: false, timeoutMs: requestTimeoutMs() });
@@ -618,7 +602,7 @@ export function streamReply(workspaceId: string, agent: ChatAgent, agentId: stri
               }
               if (!result.content.trim()) throw new Error("The tool loop returned no text.");
               send({ type: "delta", text: result.content });
-              await persist({ content: result.content, kind: "message", metadata: toolLoopMetadata(result, profile, hop) }, profile.name, null, false);
+              await persist({ content: result.content, kind: "message", metadata: toolLoopMetadata(result, profile, hop, plan.memory) }, profile.name, null, false);
               return;
             } catch (error) {
               // The abort is the reader's own action, not a provider failure worth storing.

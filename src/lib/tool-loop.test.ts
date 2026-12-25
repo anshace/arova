@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { executeToolCall, runToolLoop, toolDefinitions } from "./tool-loop.ts";
+import { executeToolCall, runToolLoop, toolDefinitions, toolLoopMetadata } from "./tool-loop.ts";
 import { loadSearchProfile } from "./web-search.ts";
 
 const call = (name: string, args: Record<string, unknown>, id = "call-1") => ({ id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
@@ -311,4 +311,45 @@ test("repetition counters reset for each run", async () => {
     assert.equal(result.repetitionLimit, false);
     assert.equal(result.used.length, 2);
   }
+});
+
+test("tool-loop metadata carries selected memory IDs and counts alongside source citations", () => {
+  const result = {
+    content: "Answer [1].", used: ["web_fetch"], sources: [{ index: 1, title: "Doc", url: "https://example.com" }],
+    citations: { cited: [1], unresolved: [], uncited: [] },
+    partial: false, stopped: false, stepLimit: false, repetitionLimit: false,
+  };
+  const memory = { count: 2, ids: ["m1", "m2"], chars: 42, line: "from 2 org memories · 42 chars", internalText: "private note content" };
+  const metadata = toolLoopMetadata(result, { name: "test", model: "model" }, { peer: { name: "Reviewer" }, question: "Check this" }, memory);
+  assert.deepEqual(metadata.memory, { count: 2, ids: ["m1", "m2"], chars: 42, line: memory.line });
+  assert.deepEqual(metadata.sources, result.sources);
+  assert.deepEqual(metadata.citations, result.citations);
+  assert.deepEqual(metadata.toolsUsed, result.used);
+  assert.deepEqual(metadata.consulted, [{ name: "Reviewer", question: "Check this" }]);
+  assert.doesNotMatch(JSON.stringify(metadata), /private note content/);
+  assert.equal(metadata.incomplete, undefined);
+});
+
+test("tool-loop metadata omits empty recall and preserves distinct stop reasons", () => {
+  const result = {
+    content: "Partial", used: [], sources: [], citations: { cited: [], unresolved: [], uncited: [] },
+    partial: true, stopped: false, stepLimit: false, repetitionLimit: false,
+  };
+  const profile = { name: "test", model: "model" };
+  const empty = { count: 0, ids: [], chars: 0, line: null };
+  const repetitions = toolLoopMetadata({ ...result, repetitionLimit: true }, profile, null, empty);
+  assert.equal(repetitions.memory, undefined);
+  assert.equal(repetitions.incomplete, true);
+  assert.equal(repetitions.repetitionLimit, true);
+  assert.equal(repetitions.stepLimit, undefined);
+  assert.equal(repetitions.truncated, undefined);
+  assert.equal(repetitions.stopped, undefined);
+  const steps = toolLoopMetadata({ ...result, stepLimit: true }, profile, null, empty);
+  assert.equal(steps.stepLimit, true);
+  assert.equal(steps.truncated, undefined);
+  const reader = toolLoopMetadata({ ...result, stopped: true }, profile, null, empty);
+  assert.equal(reader.stopped, true);
+  assert.equal(reader.truncated, undefined);
+  const truncated = toolLoopMetadata(result, profile, null, empty);
+  assert.equal(truncated.truncated, true);
 });

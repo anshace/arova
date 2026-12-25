@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 import type { ModelMessage, ToolCall, ToolDefinition } from "./model-gateway.ts";
+import type { memoryProvenance } from "./memory.ts";
 import { runLocalTool } from "./local-tools.ts";
 import { webFetch, type FetchPolicy } from "./web-fetch.ts";
 import { addSource, citationReport, createLedger, type CitationLedger, type CitationReport, type CitationSource } from "./citations.ts";
@@ -19,6 +20,37 @@ export type ToolExecution = { ok: boolean; output: string; sources?: CitationSou
 export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean };
 export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Spec 31c — executes a discovered MCP read tool (`mcp:<server>:<tool>`). The loop stays DB-free: the caller binds the vault, the policy decision and the audit row. */ mcpExecutor?: (name: string, args: Record<string, unknown>) => Promise<ToolExecution> };
 export type CompleteTurn = (messages: ModelMessage[], tools: ToolDefinition[]) => Promise<{ content: string; toolCalls: ToolCall[] }>;
+
+/**
+ * Shared metadata for unary and streaming tool-loop replies. Memory here means
+ * the selected context supplied to the model, not proof that it used every
+ * note. Project only IDs and counts, never memory text.
+ */
+export function toolLoopMetadata(result: ToolLoopResult, profile: { name: string; model: string }, hop: { peer: { name: string }; question: string } | null, memory: ReturnType<typeof memoryProvenance>): {
+  provider: string;
+  model: string;
+  toolsUsed?: string[];
+  sources?: CitationSource[];
+  citations: CitationReport;
+  incomplete?: boolean;
+  stopped?: boolean;
+  stepLimit?: boolean;
+  repetitionLimit?: boolean;
+  truncated?: boolean;
+  consulted?: { name: string; question: string }[];
+  memory?: ReturnType<typeof memoryProvenance>;
+} {
+  return {
+    provider: profile.name,
+    model: profile.model,
+    ...(result.used.length ? { toolsUsed: result.used } : {}),
+    ...(result.sources.length ? { sources: result.sources } : {}),
+    citations: result.citations,
+    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : { truncated: true }) } : {}),
+    ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}),
+    ...(memory.count > 0 ? { memory: { count: memory.count, ids: memory.ids, chars: memory.chars, line: memory.line } } : {}),
+  };
+}
 
 const schema = (description: string, properties: Record<string, unknown>, required: string[]): ToolDefinition["function"]["parameters"] => ({
   type: "object", properties, required, additionalProperties: false,
