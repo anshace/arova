@@ -50,7 +50,9 @@ export const LOCAL_OS_CAPABILITIES: SandboxCapabilities = {
 export class UnconfiguredSandboxProvider implements SandboxProvider {
   readonly name = "unconfigured";
   readonly capabilities = UNCONFIGURED_CAPABILITIES;
-  private unavailable(): never { throw new Error("Computer runtime is not configured. Set AROVA_SANDBOX_PROVIDER=wsl or =local-os on the server, or configure another provider."); }
+  private readonly reason: string;
+  constructor(reason = "Computer runtime is not configured. Set AROVA_SANDBOX_PROVIDER=wsl or =local-os on the server, or configure another provider.") { this.reason = reason; }
+  private unavailable(): never { throw new Error(this.reason); }
   async create(_input: { workspaceId: string; agentId: string }): Promise<{ id: string; status: SandboxState }> { return this.unavailable(); }
   async get(_id: string): Promise<{ id: string; status: SandboxState }> { return this.unavailable(); }
   async start(_id: string): Promise<void> { return this.unavailable(); }
@@ -72,8 +74,26 @@ const safeId = (id: string): string => {
   return id;
 };
 
+// Bound operator configuration before splitting it or handing serialized settings to the
+// upstream process. These are local defense-in-depth limits, not domain syntax rules.
+const MAX_ALLOWLIST_INPUT_LENGTH = 65_536;
+const MAX_ALLOWLIST_ENTRIES = 128;
+const MAX_ALLOWLIST_ENTRY_LENGTH = 512;
+class SandboxConfigurationError extends Error {}
+
+function checkedAllowedDomains(domains: readonly string[]): string[] {
+  if (domains.length > MAX_ALLOWLIST_ENTRIES) throw new SandboxConfigurationError("The local OS sandbox allowlist is limited to 128 entries.");
+  if (domains.some(domain => typeof domain !== "string" || domain.length > MAX_ALLOWLIST_ENTRY_LENGTH)) {
+    throw new SandboxConfigurationError("Each local OS sandbox allowlist entry must be a string no longer than 512 characters.");
+  }
+  return [...domains];
+}
+
 export function parseAllowedDomains(raw: string | undefined): string[] {
-  return (raw ?? "").split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
+  if (raw !== undefined && raw.length > MAX_ALLOWLIST_INPUT_LENGTH) {
+    throw new SandboxConfigurationError("The local OS sandbox allowlist input is limited to 65,536 characters.");
+  }
+  return checkedAllowedDomains((raw ?? "").split(/[,\s]+/).map(s => s.trim()).filter(Boolean));
 }
 
 /**
@@ -82,6 +102,7 @@ export function parseAllowedDomains(raw: string | undefined): string[] {
  * allow-only and starts empty: a command that needs a host must be given one by the operator.
  */
 export function buildSrtSettings(input: { workspace: string; projectRoot?: string; allowedDomains?: string[]; platform?: NodeJS.Platform }): SrtSettings {
+  const allowedDomains = checkedAllowedDomains(input.allowedDomains ?? []);
   const projectRoot = input.projectRoot ?? process.cwd();
   // On Windows the credential stores are already protected: either the profile read grant excludes
   // them, or the profile is unreadable because no grant exists. Denying them here makes the runtime
@@ -95,7 +116,7 @@ export function buildSrtSettings(input: { workspace: string; projectRoot?: strin
     path.join(projectRoot, ".env"), path.join(projectRoot, ".env.local"),
   ];
   return {
-    network: { allowedDomains: input.allowedDomains ?? [], deniedDomains: [] },
+    network: { allowedDomains, deniedDomains: [] },
     filesystem: {
       denyRead,
       allowWrite: [input.workspace],
@@ -169,7 +190,7 @@ export class LocalOsSandboxProvider implements SandboxProvider {
   constructor(options: LocalOsOptions = {}) {
     this.root = options.root ?? defaultSandboxRoot();
     this.projectRoot = options.projectRoot ?? process.cwd();
-    this.allowedDomains = options.allowedDomains ?? [];
+    this.allowedDomains = checkedAllowedDomains(options.allowedDomains ?? []);
     // initialize() runs the runtime's own WFP probe, which has a 30 s budget and can retry; a
     // shorter cap kills setup and reports only "timed out" instead of the runtime's typed refusal.
     this.timeoutMs = options.timeoutMs ?? 120_000;
@@ -187,8 +208,8 @@ export class LocalOsSandboxProvider implements SandboxProvider {
 
   private async ensure(id: string): Promise<string> {
     const workspace = this.workspace(id);
-    await mkdir(workspace, { recursive: true });
     const settings = buildSrtSettings({ workspace, projectRoot: this.projectRoot, allowedDomains: this.allowedDomains });
+    await mkdir(workspace, { recursive: true });
     await writeFile(this.settingsPath(id), JSON.stringify(settings, null, 2), "utf8");
     return workspace;
   }
@@ -234,11 +255,16 @@ export function providerFromEnv(env: Record<string, string | undefined> = proces
     });
   }
   if (kind === "local-os" || kind === "local") {
-    return new LocalOsSandboxProvider({
-      root: env.AROVA_SANDBOX_ROOT,
-      allowedDomains: parseAllowedDomains(env.AROVA_SANDBOX_ALLOWED_DOMAINS),
-      timeoutMs: Number(env.AROVA_SANDBOX_TIMEOUT_MS) || undefined,
-    });
+    try {
+      return new LocalOsSandboxProvider({
+        root: env.AROVA_SANDBOX_ROOT,
+        allowedDomains: parseAllowedDomains(env.AROVA_SANDBOX_ALLOWED_DOMAINS),
+        timeoutMs: Number(env.AROVA_SANDBOX_TIMEOUT_MS) || undefined,
+      });
+    } catch (error) {
+      if (error instanceof SandboxConfigurationError) return new UnconfiguredSandboxProvider(`Local OS sandbox configuration refused: ${error.message}`);
+      throw error;
+    }
   }
   return new UnconfiguredSandboxProvider();
 }

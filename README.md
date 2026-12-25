@@ -122,6 +122,7 @@ Set **`AROVA_SANDBOX_PROVIDER=local-os`** and install `@anthropic-ai/sandbox-run
 - **Policy:** filesystem writes only to the agent workspace; `.env`, `.env.local`, `~/.ssh`, cloud credential paths denied; network starts with an empty allowlist (`AROVA_SANDBOX_ALLOWED_DOMAINS`).
 - **Windows:** run `npx srt windows-install` once (UAC; creates a local `srt-sandbox` user and WFP filters). On a shared machine use `--skip-profile-grant`.
 - **Security:** this shares the host kernel. It is not a multi-tenant boundary and the model cannot toggle it. Unset the env var to disable it.
+- **Configuration limits:** the server-side `AROVA_SANDBOX_ALLOWED_DOMAINS` input is limited to 65,536 characters, up to 128 entries and 512 characters per entry. Existing comma/whitespace separation and entry formats are unchanged. Invalid oversized configuration leaves the local provider unconfigured and refuses commands. Keep the provider disabled unless its runtime and host isolation are appropriate for your deployment; these bounds are defense in depth, not a vendor security patch.
 
 ## Tool loop and search
 

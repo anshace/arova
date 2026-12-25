@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalOsSandboxProvider, UnconfiguredSandboxProvider, buildSrtSettings, defaultSandboxRoot, parseAllowedDomains, type SrtRunner } from "./sandbox.ts";
+import { LocalOsSandboxProvider, UnconfiguredSandboxProvider, buildSrtSettings, defaultSandboxRoot, parseAllowedDomains, providerFromEnv, type SrtRunner } from "./sandbox.ts";
 
 const AGENT = "11111111-1111-4111-8111-111111111111";
 
@@ -37,6 +37,46 @@ test("a Windows workspace is outside the user profile, which the sandbox account
 test("the allowlist parser accepts commas and whitespace and drops empties", () => {
   assert.deepEqual(parseAllowedDomains("a.com, b.com  c.com"), ["a.com", "b.com", "c.com"]);
   assert.deepEqual(parseAllowedDomains(undefined), []);
+});
+
+test("provider selection remains opt-in even when the allowlist is present", async () => {
+  const provider = providerFromEnv({ AROVA_SANDBOX_ALLOWED_DOMAINS: "example.com" });
+  assert.equal(provider.name, "unconfigured");
+  await assert.rejects(() => provider.create({ workspaceId: "w", agentId: AGENT }), /not configured/i);
+  assert.equal(providerFromEnv({ AROVA_SANDBOX_PROVIDER: "local-os", AROVA_SANDBOX_ALLOWED_DOMAINS: "*.example.com" }).name, "local-os");
+});
+
+test("operator allowlist preserves opaque formats and enforces its documented limits", () => {
+  assert.deepEqual(parseAllowedDomains("*.example.com, example.com:443 [::1]"), ["*.example.com", "example.com:443", "[::1]"]);
+  const entries = Array.from({ length: 128 }, (_, i) => `host-${i}.example.com`);
+  assert.deepEqual(parseAllowedDomains(entries.join(",")), entries);
+  assert.equal(parseAllowedDomains("a".repeat(512))[0]?.length, 512);
+  assert.throws(() => parseAllowedDomains([...entries, "extra.example.com"].join(",")), /128 entries/i);
+  assert.throws(() => parseAllowedDomains("a".repeat(513)), /512 characters/i);
+  assert.throws(() => parseAllowedDomains(" ".repeat(65_537)), /65,536 characters/i);
+});
+
+test("oversized configured allowlists fail closed without echoing their values", async () => {
+  const privateMarker = "private-marker-" + "x".repeat(510);
+  const provider = providerFromEnv({
+    AROVA_SANDBOX_PROVIDER: "local-os",
+    AROVA_SANDBOX_ALLOWED_DOMAINS: privateMarker,
+  });
+  assert.equal(provider.name, "unconfigured");
+  assert.equal(provider.capabilities.pty, false);
+  await assert.rejects(() => provider.create({ workspaceId: "w", agentId: AGENT }),
+    (error: unknown) => error instanceof Error && error.message.includes("512 characters") && !error.message.includes(privateMarker));
+});
+
+test("direct settings and provider construction enforce the same bounds", () => {
+  assert.throws(() => buildSrtSettings({ workspace: "/work/agent", allowedDomains: Array(129).fill("example.com") }), /128 entries/i);
+  assert.throws(() => buildSrtSettings({ workspace: "/work/agent", allowedDomains: ["a".repeat(513)] }), /512 characters/i);
+  let invoked = false;
+  assert.throws(() => new LocalOsSandboxProvider({
+    allowedDomains: Array(129).fill("example.com"),
+    runner: async () => { invoked = true; return { code: 0, stdout: "", stderr: "" }; },
+  }), /128 entries/i);
+  assert.equal(invoked, false);
 });
 
 test("local-os advertises shell/files but no GUI, snapshot or takeover", () => {
