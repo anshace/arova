@@ -7,6 +7,7 @@ import { workspaces } from "@/db/schema";
 import { audit } from "@/lib/audit";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
 import { readActor } from "@/lib/auth-sessions";
+import { signInChoices } from "@/lib/auth-providers";
 import { reapStuckRuns, tickSchedules } from "@/lib/routine-runner";
 import { board } from "@/lib/board-payload";
 import { cookieName } from "@/lib/board-core";
@@ -53,7 +54,10 @@ export async function GET() {
   try {
     // Spec 47 — sign-in enforcement: REQUIRE_SIGNIN=1 demotes the cookie to diagnostics.
     const actorProbe = await readActor();
-    if (!actorProbe && process.env.REQUIRE_SIGNIN === "1") return NextResponse.json({ error: "Sign-in is required on this server (REQUIRE_SIGNIN=1), and no session is present." }, { status: 401 });
+    if (!actorProbe && process.env.REQUIRE_SIGNIN === "1") {
+      // Provide a way to sign in without loading or creating a workspace.
+      return NextResponse.json({ code: "SIGN_IN_REQUIRED", error: "Sign in to open your workspace.", providers: signInChoices(process.env) }, { status: 401, headers: { "Cache-Control": "private, no-store" } });
+    }
     const { workspace, isNew } = await initialize();
     // after() runs once the response is flushed: the page load is not held hostage by a model call,
     // and the work is not dropped the way a floating promise is when the request ends.

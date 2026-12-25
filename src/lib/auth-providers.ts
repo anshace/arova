@@ -75,3 +75,8 @@ export function loadAuthProviders(env: Record<string, string | undefined>): Auth
   }
   return { providers, incomplete };
 }
+
+/** Only these fields may cross the anonymous sign-in boundary. */
+export function signInChoices(env: Record<string, string | undefined>): { name: string; label: string }[] {
+  return loadAuthProviders(env).providers.map(({ name, label }) => ({ name, label }));
+}

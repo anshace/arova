@@ -215,6 +215,8 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
 export default function Workbench() {
   const [data, setData] = useState<Board | null>(null);
   const [loading, setLoading] = useState(true);
+  const [signInProviders, setSignInProviders] = useState<Board["auth"]["providers"] | null>(null);
+  const [authNotice, setAuthNotice] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane | null>("overview");
   const [busy, setBusy] = useState(false);
@@ -337,7 +339,7 @@ export default function Workbench() {
   /** A sign-in refusal arrives as a redirect with the sentence; show it once, then clean the URL. */
   useEffect(() => {
     const why = new URLSearchParams(window.location.search).get("auth");
-    if (why) { setToast(why); window.history.replaceState(null, "", window.location.pathname); }
+    if (why) { setAuthNotice(why); setToast(why); window.history.replaceState(null, "", window.location.pathname); }
   }, []);
   const [atBottom, setAtBottom] = useState(true);
   const [dialog, setDialog] = useState<null | "agent" | "routine" | "team" | "research" | Run>(null);
@@ -356,9 +358,22 @@ export default function Workbench() {
     if (abortRef.current) return; // a poll must never clobber a reply or brief that is still streaming
     try {
       const r = await fetch("/api/board", { cache: "no-store" });
+      if (r.status === 401) {
+        const reason = await r.json().catch(() => null);
+        // A locked board must not leave its previous workspace visible after session expiry.
+        setData(null);
+        if (reason?.code === "SIGN_IN_REQUIRED") {
+          const providers: unknown[] = Array.isArray(reason.providers) ? reason.providers : [];
+          setSignInProviders(providers.filter((p): p is { name: string; label: string } =>
+            !!p && typeof p === "object" && "name" in p && typeof p.name === "string" && "label" in p && typeof p.label === "string"));
+          return;
+        }
+      }
       if (!r.ok) throw new Error(`The workspace could not be loaded (${r.status}).`);
       const j = await r.json();
       if (abortRef.current) return; // the stream settled while this response was in flight
+      setSignInProviders(null);
+      setAuthNotice("");
       setData(j);
     } catch (e) { setToast(e instanceof Error ? e.message : "Could not load your workspace"); }
     finally { setLoading(false); }
@@ -747,6 +762,13 @@ export default function Workbench() {
   }, [data]);
 
   if (loading) return <div style={{ display: "grid", placeItems: "center", height: "100dvh" }}><span className="mark"><Sparkles size={15} /></span><p style={{ color: "var(--ink-2)", fontSize: 13, marginTop: 12 }}>Opening your workspace…</p></div>;
+  if (!data && signInProviders !== null) return <main className="blank" style={{ margin: "clamp(16px, 6vw, 64px) auto", maxWidth: 480 }} aria-labelledby="signin-heading">
+    <h1 id="signin-heading">Sign in to Arova</h1>
+    {authNotice && <p role="alert">{authNotice}</p>}
+    <p>{signInProviders.length ? "Sign in to open your workspace." : "Sign-in is required, but no provider is configured. Ask your administrator to enable a sign-in provider."}</p>
+    {signInProviders.length > 0 && <div className="blank-actions">{signInProviders.map(p => <a key={p.name} className="primary" href={`/api/auth/start?provider=${encodeURIComponent(p.name)}`}>Sign in with {p.label}</a>)}</div>}
+    {!signInProviders.length && <button className="ghost" onClick={() => { setLoading(true); void load(); }}>Check again</button>}
+  </main>;
   if (!data) return <div className="blank" style={{ margin: 40 }}><h3>Arova could not open</h3><p>{toast ?? "The workspace did not load."}</p><button className="primary" onClick={load}>Try again</button></div>;
 
   const realRuns = data.runs.filter(r => !isSample(r));

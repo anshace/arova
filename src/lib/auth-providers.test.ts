@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadAuthProviders, type AuthDiagnostics } from "./auth-providers.ts";
+import { loadAuthProviders, signInChoices, type AuthDiagnostics } from "./auth-providers.ts";
 
 /**
  * The provider registry for sign-in, built on the house doctrine: providers are env-driven, not code.
@@ -64,4 +64,10 @@ test("http issuers are refused — an identity token over plain text is not iden
 test("secrets never appear in diagnostics", () => {
   const d: AuthDiagnostics = loadAuthProviders(env({ GOOGLE_CLIENT_ID: undefined }));
   assert.doesNotMatch(JSON.stringify(d.incomplete), /gsec/);
+});
+
+test("anonymous sign-in choices contain only usable provider names and labels, never credentials or diagnostics", () => {
+  const settings = env({ AUTH_PROVIDERS: "google,acme", ACME_CLIENT_ID: "incomplete" });
+  assert.deepEqual(signInChoices(settings), [{ name: "google", label: "Google" }]);
+  assert.deepEqual(signInChoices({}), []);
 });
