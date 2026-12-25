@@ -8,3 +8,5 @@ vibe_images
 .impeccable
 # Runtime upload bytes are private data, not image build inputs.
 .data/
+# Native opt-in sandbox dependencies are not default Docker build inputs.
+sandbox-host/

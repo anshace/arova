@@ -165,6 +165,20 @@ assert_worker
 assert_no_jobs
 echo "PASS fresh Compose bootstrap, readiness and worker heartbeat"
 
+# The host-only CLI and its independent package must not be present in either default image.
+for service in app worker; do
+  "${stack[@]}" exec -T "$service" sh -ec '
+    for path in /app/node_modules/@anthropic-ai/sandbox-runtime /app/node_modules/.bin/srt /app/sandbox-host; do
+      if [ -e "$path" ] || [ -L "$path" ]; then exit 1; fi
+    done
+  ' || fail "default $service image contains opt-in host sandbox files"
+  "${stack[@]}" exec -T "$service" node --input-type=module -e '
+    import { sandboxProvider } from "./src/lib/sandbox.ts";
+    if (sandboxProvider.name !== "unconfigured") process.exit(1);
+  ' || fail "default $service sandbox provider was not disabled"
+done
+echo "PASS default app and worker omit opt-in host sandbox runtime and provider stays disabled"
+
 # Synthetic fixtures only. The workspace is paused and has no routines, jobs or model configuration.
 workspace=ca000000-0000-4000-8000-000000000001
 agent=ca000000-0000-4000-8000-000000000002

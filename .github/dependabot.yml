@@ -17,6 +17,14 @@ updates:
           - minor
           - patch
 
+  # Native host runtime is an independent opt-in package. Review paired npm/Bun locks and
+  # native runtime compatibility before merging its updates; no automatic merge.
+  - package-ecosystem: npm
+    directory: "/sandbox-host"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

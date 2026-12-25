@@ -89,8 +89,12 @@ destinations you own. Never enable a real queue or real external delivery merely
   filesystem/network policy and unresolved dependency risks have been reviewed and accepted.
   Sandbox configuration and input/output bounds are defense in depth, not vendor
   patches. This is person-operated host-kernel isolation, not an independent public multi-tenant
-  execution boundary. Disabling the feature limits its exposure, not the installed dependency risk.
-  A missing provider, disabled feature or synthetic test is not runtime proof.
+  execution boundary. The default app and Docker image omit the native local-os runtime; the opt-in
+  `sandbox-host` install has its own pinned npm/Bun locks. If enabling local-os, review a separate
+  `npm --prefix sandbox-host audit --omit=dev` (or the actual external runtime's dependency audit),
+  and document accepted unresolved host risk. A clean root audit does not remediate host advisories.
+  Disabling an already-installed host feature does not remove its dependency risk. A missing
+  provider, disabled feature or synthetic test is not runtime proof.
 
 ## 4. Record the release decision
 

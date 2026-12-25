@@ -153,13 +153,17 @@ const defaultRunner: SrtRunner = (bin, args, opts) => new Promise(resolve => {
   child.on("close", code => { clearTimeout(timer); resolve(capture(timeoutDiagnostic ? null : code, timeoutDiagnostic)); });
 });
 
-/** Resolve the packaged CLI's JS entry, so the provider does not depend on a .cmd shim in PATH. */
+/** Resolve the native host's JS entry without depending on a .cmd shim or executing discovery. */
 function resolveSrtCli(): string {
   const explicit = process.env.AROVA_SRT_CLI;
   if (explicit && existsSync(explicit)) return explicit;
-  const packaged = path.join(process.cwd(), "node_modules", "@anthropic-ai", "sandbox-runtime", "dist", "cli.js");
-  if (existsSync(packaged)) return packaged;
-  throw new Error("Local OS sandbox needs @anthropic-ai/sandbox-runtime on the server. Run `npm install @anthropic-ai/sandbox-runtime`, restart, and on Windows run `npx srt windows-install` once.");
+  const cli = path.join("node_modules", "@anthropic-ai", "sandbox-runtime", "dist", "cli.js");
+  const pinned = path.join(process.cwd(), "sandbox-host", cli);
+  if (existsSync(pinned)) return pinned;
+  // Compatibility for an existing native installation that has not migrated its root package yet.
+  const legacy = path.join(process.cwd(), cli);
+  if (existsSync(legacy)) return legacy;
+  throw new Error("Local OS sandbox needs @anthropic-ai/sandbox-runtime on the native server host. Run `npm ci --prefix sandbox-host`, restart, or set AROVA_SRT_CLI to the installed vendor dist/cli.js. On Windows follow the one-time provisioning instructions in the Local OS sandbox guide.");
 }
 
 export type LocalOsOptions = {
