@@ -88,6 +88,13 @@ panel counts all waiting jobs and `RUNNING` jobs with missing or expired leases 
 workspace. Treat such jobs as needing inspection: they are not automatically replayed, because an
 external action may already have happened. A fresh heartbeat does not prove that every job succeeded.
 
+Scheduled evaluation jobs become `SUCCEEDED` only in the transaction that records their suite run,
+latest applicable summary and audit event. A missing or unavailable suite or seat fails before
+evaluation; a cancelled or no-longer-owned job cannot add a successful aggregate. If prompt/task
+evidence or terminal persistence cannot be confirmed, inspect the recorded task history and queue
+job rather than replaying it: individual task evidence may already exist, and an unacknowledged
+transaction may have committed. A `SKIPPED` suite is honest recorded coverage, not a passed eval.
+
 Before upgrading an existing installation:
 
 1. Record the current commit or image tag. Pause scheduled work and writes, take a database backup,

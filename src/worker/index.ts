@@ -14,7 +14,7 @@ import { config as loadEnv } from "dotenv";
 loadEnv({ path: ".env.local", quiet: true });
 loadEnv({ path: ".env", quiet: true });
 
-import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db, pool } from "@/db";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
@@ -30,7 +30,7 @@ import { webFetch } from "@/lib/web-fetch";
 import { nextRunAt } from "@/lib/scheduler";
 import { resolveLead } from "@/lib/channel";
 import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
-import { buildSuiteRunHistoryValues } from "@/lib/suite-history";
+import { finishQueuedSuitePreflightFailure, persistQueuedSuiteEvidence, queuedSuiteClaimCurrent, queuedSuiteReference } from "@/lib/queue-suite-evidence";
 import { executeEvalTask } from "@/lib/eval-runner";
 import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
@@ -247,36 +247,68 @@ async function execute(job: JobRow) {
       await db.insert(messages).values({ workspaceId: job.workspaceId, agentId: agent.id, role: "assistant", ...reply });
       await finalize(job, { status: "COMPLETED" });
     } else if (job.kind === "eval_suite") {
-      // Spec 54 — continuous evals: the queued suite runs through the same runner the board and
-      // the CI gate use. Without a model key the run SKIPS honestly into the history, so the
-      // trend shows the gap instead of hiding it.
-      const payload = job.payload as { suiteId?: string };
-      const suiteRef = payload.suiteId ?? job.subjectId;
-      if (!suiteRef) throw new Error("The job names no suite.");
-      const [suite] = await db.select().from(evalSuites).where(eq(evalSuites.id, suiteRef)).limit(1);
-      if (!suite) { await finalize(job, { status: "COMPLETED" }); return; }
-      const [agent] = await db.select().from(agents).where(eq(agents.id, suite.agentId)).limit(1);
-      const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, suite.workspaceId), eq(evalTasks.agentId, suite.agentId))))
-        .filter(t => suite.taskIds.includes(t.id))
-        .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
-      const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
-      const startedAt = new Date();
-      let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
-      let status: SuiteStatus = "COMPLETE";
-      const profile = agent ? resolveForAgent(agent.provider, loadProfiles()) : null;
-      if (!agent || !profile || !profile.configured || profile.name === "local" || !tasks.length) {
-        status = "SKIPPED";
-        counts = { ...counts, skipped: tasks.length };
-      } else {
-        const system = await systemPromptFor(job.workspaceId, agent, []);
-        const outcome = await runSuiteTasks(tasks, suite.callCeiling, task => executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system }).then(a => a.outcome));
-        counts = outcome.counts;
-        status = outcome.status;
+      // Spec 54 — the suite's terminal aggregate and job completion are one durable write.
+      // Once prompt assembly or task execution may have persisted evidence or attempted a
+      // model request, do not send an uncertain failure through the generic job retry path.
+      const claim = { jobId: job.id, workspaceId: job.workspaceId, workerId, attempt: job.attempts };
+      let evidencePossible = false;
+      try {
+        if (!await queuedSuiteClaimCurrent(db, claim)) return;
+        const suiteRef = queuedSuiteReference(job.subjectId, job.payload?.suiteId);
+        const [suite] = suiteRef ? await db.select().from(evalSuites).where(and(
+          eq(evalSuites.id, suiteRef), eq(evalSuites.workspaceId, job.workspaceId),
+        )).limit(1) : [];
+        const [agent] = suite ? await db.select().from(agents).where(and(
+          eq(agents.id, suite.agentId), eq(agents.workspaceId, job.workspaceId), isNull(agents.deletedAt),
+        )).limit(1) : [];
+        if (!suite || !agent) {
+          // The terminal write may have committed even if its acknowledgment is lost.
+          evidencePossible = true;
+          await finishQueuedSuitePreflightFailure(db, claim, job.maxAttempts, "unavailable");
+          return;
+        }
+        const tasks = (await db.select().from(evalTasks).where(and(eq(evalTasks.workspaceId, job.workspaceId), eq(evalTasks.agentId, suite.agentId))))
+          .filter(t => suite.taskIds.includes(t.id))
+          .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
+        const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
+        const startedAt = new Date();
+        let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
+        let status: SuiteStatus = "COMPLETE";
+        const profile = resolveForAgent(agent.provider, loadProfiles());
+        if (!profile || !profile.configured || profile.name === "local" || !tasks.length) {
+          status = "SKIPPED";
+          counts = { ...counts, skipped: tasks.length };
+        } else {
+          if (!await queuedSuiteClaimCurrent(db, claim)) return;
+          // Prompt assembly can write skill usage; every task can persist evidence even
+          // without a confirmed provider response. Neither is safe to replay blindly.
+          evidencePossible = true;
+          const system = await systemPromptFor(job.workspaceId, agent, []);
+          const outcome = await runSuiteTasks(tasks, suite.callCeiling, async task => {
+            if (!await queuedSuiteClaimCurrent(db, claim)) throw new Error("Scheduled suite ownership changed.");
+            return (await executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system })).outcome;
+          });
+          counts = outcome.counts;
+          status = outcome.status;
+        }
+        evidencePossible = true;
+        const result = await persistQueuedSuiteEvidence(db, claim, {
+          suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount, startedAt, finishedAt: new Date(),
+        });
+        if (result === "suite-unavailable") console.error("Scheduled suite completion could not be recorded; inspect the uncertain queue job.");
+      } catch {
+        if (evidencePossible) {
+          // Leave the durable outcome as observed in the DB. A failed or unacknowledged
+          // commit is not proof of rollback, and an expired RUNNING job is not reclaimed.
+          console.error("Scheduled suite evidence could not be confirmed; inspect the uncertain queue job.");
+        } else {
+          try {
+            await finishQueuedSuitePreflightFailure(db, claim, job.maxAttempts, "preflight");
+          } catch {
+            console.error("Scheduled suite preflight outcome could not be confirmed; inspect the queue job.");
+          }
+        }
       }
-      await finalize(job, { status: "COMPLETED" });
-      await db.insert(suiteRuns).values(buildSuiteRunHistoryValues({ workspaceId: suite.workspaceId, suiteId: suite.id, status, counts, expectedTaskCount, availableTaskCount, trigger: "queue", startedAt, finishedAt: new Date() }));
-      await db.update(evalSuites).set({ ...counts, status, startedAt, finishedAt: new Date() }).where(eq(evalSuites.id, suite.id));
-      await db.insert(events).values({ workspaceId: suite.workspaceId, agentId: suite.agentId, type: "suite.scheduled_run", detail: `${suite.name}: ${status} (${counts.passed}/${counts.passed + counts.failed} scored)` });
     } else if (job.kind === "channel_retry") {
       // Spec 49 — the durable second chance for a failed delivery. The job's own retry/backoff
       // policy is the schedule; three dead attempts land in the ledger and the digest.
