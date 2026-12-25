@@ -20,7 +20,7 @@ import { claimJobSql } from "@/worker/claim";
 import { createQueueHeartbeat, waitForQueuePoll } from "@/lib/queue-heartbeat";
 import { readQueueWorkerConfig, QueueWorkerConfigError, type QueueWorkerConfig } from "@/lib/queue-worker-config";
 import { checkDatabaseSchema, createReadinessProbe } from "@/lib/schema-readiness";
-import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, messages, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
+import { agents, approvals, attentionItems, channelConnections, channels, credentials, digests, evalSuites, evalTasks, events, goals, jobs, modelUsage, routines, suiteRuns, teams, triggers, watches, workerHeartbeats, workspaces as workspacesTable } from "@/db/schema";
 import { collectEvalDigestEvidence, EVAL_DIGEST_HISTORY_LIMIT } from "@/lib/eval-digest";
 import { afterFailure, backoffMs, leaseUntil, retentionCutoff, workerIsStale, type JobStatus } from "@/lib/jobs";
 import { decryptSecret } from "@/lib/credentials";
@@ -32,6 +32,7 @@ import { nextRunAt } from "@/lib/scheduler";
 import { resolveLead } from "@/lib/channel";
 import { runSuiteTasks, type SuiteStatus } from "@/lib/suite";
 import { finishQueuedSuitePreflightFailure, persistQueuedSuiteEvidence, queuedSuiteClaimCurrent, queuedSuiteReference } from "@/lib/queue-suite-evidence";
+import { runBoundInboxJob } from "@/lib/inbox-worker-binding";
 import { executeEvalTask } from "@/lib/eval-runner";
 import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
@@ -212,18 +213,15 @@ async function execute(job: JobRow) {
         }
       }
     } else if (job.kind === "inbox_message") {
-      // Spec 55 — the seat answers its own inbox through the same reply path as chat (unary):
-      // no key on the server means the honest local notice is stored, never silence.
-      const payload = job.payload as { agentId?: string };
-      const agentRef = payload.agentId ?? job.subjectId;
-      if (!agentRef) throw new Error("The job names no seat.");
-      const [agent] = await db.select().from(agents).where(eq(agents.id, agentRef)).limit(1);
-      if (!agent || agent.status !== "ACTIVE") { await finalize(job, { status: "COMPLETED" }); return; }
-      const { buildReply } = await import("@/lib/chat-runner");
-      const { recentTurns } = await import("@/lib/board-core");
-      const reply = await buildReply(job.workspaceId, agent, await recentTurns(job.workspaceId, agent.id));
-      await db.insert(messages).values({ workspaceId: job.workspaceId, agentId: agent.id, role: "assistant", ...reply });
-      await finalize(job, { status: "COMPLETED" });
+      // New inbox jobs carry their exact admitted message. Do not infer a request from the
+      // latest thread turn, and do not automatically retry a possibly attempted reply.
+      const outcome = await runBoundInboxJob(db, {
+        jobId: job.id, workspaceId: job.workspaceId, workerId, attempt: job.attempts,
+      }, job.subjectId, job.payload, async (agent, history) => {
+        const { buildReply } = await import("@/lib/chat-runner");
+        return buildReply(job.workspaceId, agent, history);
+      });
+      if (outcome === "uncertain") console.error("Inbox reply completion is uncertain; inspect the job before any retry.");
     } else if (job.kind === "eval_suite") {
       // Spec 54 — the suite's terminal aggregate and job completion are one durable write.
       // Once prompt assembly or task execution may have persisted evidence or attempted a
