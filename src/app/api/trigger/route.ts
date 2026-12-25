@@ -92,23 +92,24 @@ export async function POST(request: NextRequest) {
 
 /** A small status line so an operator can tell a live token from a dead one without firing it. */
 export async function GET(request: NextRequest) {
+  const headers = { "Cache-Control": "private, no-store" };
   const raw = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-  if (!raw) return NextResponse.json({ error: "Unknown token." }, { status: 404 });
+  if (!raw) return NextResponse.json({ error: "Unknown token." }, { status: 404, headers });
   const [trigger] = await db.select().from(triggers).where(eq(triggers.token, hashToken(raw))).limit(1);
-  if (!trigger) return NextResponse.json({ error: "Unknown token." }, { status: 404 });
-  const [team] = await db.select({ name: teams.name }).from(teams).where(eq(teams.id, trigger.teamId)).limit(1);
-  const [last] = await db.select({ createdAt: events.createdAt, detail: events.detail }).from(events)
-    .where(and(eq(events.workspaceId, trigger.workspaceId), eq(events.type, "trigger.fired"))).orderBy(desc(events.createdAt)).limit(1);
+  if (!trigger) return NextResponse.json({ error: "Unknown token." }, { status: 404, headers });
+  const [team] = await db.select({ name: teams.name }).from(teams).where(and(eq(teams.id, trigger.teamId), eq(teams.workspaceId, trigger.workspaceId))).limit(1);
+  // Historical event rows do not identify the triggering credential. A workspace-wide latest
+  // event is not a safe substitute for this trigger’s own status; keep the scoped job instead.
   // The newest job this trigger enqueued carries the honest state: QUEUED, RUNNING (with the run
   // it started once the worker claims it), SUCCEEDED, or FAILED with the worker's own reason.
   const [job] = await db.select({ id: jobs.id, status: jobs.status, runId: jobs.runId, lastError: jobs.lastError, updatedAt: jobs.updatedAt })
     .from(jobs)
-    .where(and(eq(jobs.workspaceId, trigger.workspaceId), eq(jobs.kind, "trigger_brief"), sql`${jobs.subjectId} = ${trigger.id}`))
+    .where(and(eq(jobs.workspaceId, trigger.workspaceId), eq(jobs.kind, "trigger_brief"), eq(jobs.subjectId, trigger.id)))
     .orderBy(desc(jobs.createdAt)).limit(1);
   let run: { id: string; status: string; summary: string } | null = null;
   if (job?.runId) {
-    const [runRow] = await db.select({ id: runs.id, status: runs.status, summary: runs.summary }).from(runs).where(eq(runs.id, job.runId)).limit(1);
+    const [runRow] = await db.select({ id: runs.id, status: runs.status, summary: runs.summary }).from(runs).where(and(eq(runs.id, job.runId), eq(runs.workspaceId, trigger.workspaceId))).limit(1);
     run = runRow ?? null;
   }
-  return NextResponse.json({ org: team?.name ?? null, label: trigger.label, tokenPreview: tokenPreview(raw), hits: trigger.hits, lastFiredAt: trigger.lastFiredAt, lastEvent: last ?? null, job: job ?? null, run, workerLive: await queueWorkerIsLive() });
+  return NextResponse.json({ org: team?.name ?? null, label: trigger.label, tokenPreview: tokenPreview(raw), hits: trigger.hits, lastFiredAt: trigger.lastFiredAt, lastEvent: null, job: job ? { ...job, runId: run?.id ?? null } : null, run, workerLive: await queueWorkerIsLive() }, { headers });
 }
