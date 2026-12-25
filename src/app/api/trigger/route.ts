@@ -7,6 +7,7 @@ import { agents, events, jobs, messages, runs, teams, triggers } from "@/db/sche
 import { resolveLead } from "@/lib/channel";
 import { hashToken, tokenPreview } from "@/lib/policy";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
+import { readTextWebhookBody } from "@/lib/channels/text-webhook-body";
 
 export const dynamic = "force-dynamic";
 
@@ -33,7 +34,9 @@ export async function POST(request: NextRequest) {
   const [trigger] = await db.select().from(triggers).where(eq(triggers.token, token)).limit(1);
   if (!trigger || !trigger.enabled) return NextResponse.json({ error: "Unknown or revoked trigger token." }, { status: 404 });
 
-  const parsed = await request.json().catch(() => null);
+  const admitted = await readTextWebhookBody(request);
+  if (!admitted.ok) return NextResponse.json({ error: admitted.status === 413 ? "The text webhook body exceeds 1 MiB." : 'The body needs {"text": "what this organisation should work on"}.' }, { status: admitted.status });
+  const parsed = await admitted.reader.json().catch(() => null);
   const input = z.object({ text: z.string().trim().min(3).max(4000) }).safeParse(parsed ?? {});
   if (!input.success) return NextResponse.json({ error: 'The body needs {"text": "what this organisation should work on"}.' }, { status: 400 });
 
