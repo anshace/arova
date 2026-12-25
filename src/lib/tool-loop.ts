@@ -5,6 +5,7 @@
  * Kept dependency-free of Next and the database so it can be tested with a fake completion.
  */
 
+import { createHash } from "node:crypto";
 import type { ModelMessage, ToolCall, ToolDefinition } from "./model-gateway.ts";
 import { runLocalTool } from "./local-tools.ts";
 import { webFetch, type FetchPolicy } from "./web-fetch.ts";
@@ -15,7 +16,7 @@ import { formatSearchResults, searchWeb, type SearchProfile } from "./web-search
 export const READONLY_TOOL_IDS = ["calc", "now_in_timezone", "json_transform", "checksum", "web_fetch"] as const;
 export type ToolLoopEvent = { type: "tool"; name: string; status: "running" | "completed" | "failed"; detail?: string };
 export type ToolExecution = { ok: boolean; output: string; sources?: CitationSource[] };
-export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean };
+export type ToolLoopResult = { content: string; used: string[]; sources: CitationSource[]; citations: CitationReport; partial: boolean; stopped: boolean; /** The loop ran out of steps, which is not the output-token cap. */ stepLimit: boolean; /** Identical tool requests reached the retry guard before another execution. */ repetitionLimit: boolean };
 export type ToolLoopDeps = { searchProfile?: SearchProfile; fetchImpl?: typeof fetch; lookup?: FetchPolicy["lookup"]; /** Spec 31c — executes a discovered MCP read tool (`mcp:<server>:<tool>`). The loop stays DB-free: the caller binds the vault, the policy decision and the audit row. */ mcpExecutor?: (name: string, args: Record<string, unknown>) => Promise<ToolExecution> };
 export type CompleteTurn = (messages: ModelMessage[], tools: ToolDefinition[]) => Promise<{ content: string; toolCalls: ToolCall[] }>;
 
@@ -48,6 +49,21 @@ export function toolDefinitions(ids: string[], searchConfigured: boolean, mcpToo
     function: { name: t.name, description: t.description || `MCP tool ${t.name}`, parameters: { type: "object", properties: {}, required: [], additionalProperties: true, description: "Arguments exactly as this MCP tool documents them." } },
   }));
   return [...base, ...mcp];
+}
+
+/** Only two matching attempts in one run, regardless of call IDs or object-key ordering. */
+const MAX_IDENTICAL_TOOL_REQUESTS = 2;
+function requestKey(call: ToolCall): string {
+  const raw = call.function.arguments || "{}";
+  let args = raw;
+  try {
+    args = JSON.stringify(JSON.parse(raw), (_key, value) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+        : value);
+  } catch { /* Malformed arguments can still be compared as the exact original string. */ }
+  // Ephemeral digest only: never report the request's raw arguments or digest.
+  return createHash("sha256").update(JSON.stringify([call.function.name, args])).digest("hex");
 }
 
 const str = (value: unknown): string => typeof value === "string" ? value : "";
@@ -116,10 +132,11 @@ export async function runToolLoop(input: {
   const messages = input.messages;
   const used: string[] = [];
   const ledger = createLedger();
+  const attempts = new Map<string, number>();
   const maxSteps = Math.max(1, Math.min(8, input.maxSteps ?? 4));
   let lastContent = "";
   // The report runs on the answer, not on reasoning: a number mentioned while thinking is not a claim.
-  const finish = (content: string, partial: boolean, stopped = false, stepLimit = false): ToolLoopResult => ({
+  const finish = (content: string, partial: boolean, stopped = false, stepLimit = false, repetitionLimit = false): ToolLoopResult => ({
     content,
     used,
     sources: ledger.sources,
@@ -127,6 +144,7 @@ export async function runToolLoop(input: {
     partial,
     stopped,
     stepLimit,
+    repetitionLimit,
   });
 
   for (let step = 0; step < maxSteps; step++) {
@@ -140,6 +158,16 @@ export async function runToolLoop(input: {
       // A tool already under way is finished — its result is real and half a command is worse than
       // none — but nothing new is started after the reader leaves.
       if (input.shouldStop?.()) return finish(lastContent, true, true);
+      const key = requestKey(call);
+      const tries = attempts.get(key) ?? 0;
+      if (tries >= MAX_IDENTICAL_TOOL_REQUESTS) {
+        // A repeated batch is incomplete; no further calls or misleading execution events.
+        let partial = lastContent.trim();
+        // Preserve reasoning while ensuring the stop explanation is visible to the reader.
+        if (partial.startsWith("<think>") && !/<\/think>/i.test(partial)) partial += "\n</think>";
+        return finish(`${partial ? partial + "\n\n" : ""}Stopped before a third identical tool request. The two earlier requests were processed; this duplicate was not executed and the answer is incomplete. Try a different approach or refine the task.`, true, false, false, true);
+      }
+      attempts.set(key, tries + 1);
       input.onEvent?.({ type: "tool", name: call.function.name, status: "running" });
       const started = Date.now();
       const result = await executeToolCall(call, input.allowed, input.deps, ledger);

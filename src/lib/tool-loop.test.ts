@@ -225,3 +225,90 @@ test("mcp tool definitions ride as free-object function definitions", () => {
   assert.ok(mcp, "the mcp tool is in the set");
   assert.equal((mcp!.function.parameters as Record<string, unknown>).additionalProperties, true, "arguments are the tool's own shape");
 });
+
+test("three requests for the same tool and canonical nested arguments pause before the third executes", async () => {
+  let turns = 0, executed = 0;
+  const events: string[] = [], audit: string[] = [];
+  const secret = "fixture-key-must-not-be-logged";
+  const name = "mcp:docs:search";
+  const args = { query: { term: secret, limit: 2 }, flags: ["a", "b"] };
+  const reordered = { flags: ["a", "b"], query: { limit: 2, term: secret } };
+  const result = await runToolLoop({
+    messages: [{ role: "user", content: "look it up" }],
+    tools: toolDefinitions([], false, [{ name, description: "Search" }]),
+    allowed: [],
+    deps: { mcpExecutor: async () => { executed++; return { ok: true, output: "same" }; } },
+    complete: async () => {
+      turns++;
+      return { content: turns === 3 ? "<think>Still working..." : "", toolCalls: [
+        { ...call(name, args, String(turns)), function: { name, arguments: JSON.stringify(turns === 2 ? reordered : args, null, 2) } },
+      ] };
+    },
+    onEvent: e => events.push(e.status),
+    audit: detail => audit.push(detail),
+  });
+  assert.equal(turns, 3);
+  assert.equal(executed, 2);
+  assert.deepEqual(result.used, [name, name]);
+  assert.equal(result.partial, true);
+  assert.equal(result.repetitionLimit, true);
+  assert.equal(result.stopped, false, "not a stop by the reader");
+  assert.equal(result.stepLimit, false, "not the ordinary step cap");
+  assert.match(result.content, /Stopped before a third identical tool request/);
+  assert.match(result.content, /<\/think>/, "the explanation must be outside open reasoning");
+  assert.deepEqual(events, ["running", "completed", "running", "completed"]);
+  assert.equal(audit.length, 2, "the blocked third request was not recorded as an execution");
+  assert.doesNotMatch(result.content + audit.join(" "), new RegExp(secret));
+});
+
+test("the guard stops a repeated batch before any later request in that batch", async () => {
+  const name = "mcp:docs:search";
+  const seen: unknown[] = [];
+  const result = await runToolLoop({
+    messages: [],
+    tools: toolDefinitions([], false, [{ name, description: "Search" }]), allowed: [],
+    deps: { mcpExecutor: async (_name, args) => { seen.push(args); return { ok: true, output: "same" }; } },
+    complete: async () => ({ content: "", toolCalls: [
+      call(name, { q: "same" }, "a"), call(name, { q: "same" }, "b"), call(name, { q: "same" }, "c"), call(name, { q: "later" }, "d"),
+    ] }),
+  });
+  assert.deepEqual(seen, [{ q: "same" }, { q: "same" }]);
+  assert.equal(result.repetitionLimit, true);
+});
+
+test("distinct nested values, array order and tool names do not count as repeated arguments", async () => {
+  const seen: unknown[] = [];
+  const calls = [
+    call("mcp:docs:search", { nested: { value: 1 }, list: [1, 2] }, "1"),
+    call("mcp:docs:search", { nested: { value: 2 }, list: [1, 2] }, "2"),
+    call("mcp:docs:search", { nested: { value: 1 }, list: [2, 1] }, "3"),
+    call("mcp:docs:other", { nested: { value: 1 }, list: [1, 2] }, "4"),
+    call("mcp:docs:other", { nested: { value: 1 }, list: [1, 2] }, "5"),
+  ];
+  let turn = 0;
+  const result = await runToolLoop({
+    messages: [],
+    tools: toolDefinitions([], false, [{ name: "mcp:docs:search", description: "Search" }, { name: "mcp:docs:other", description: "Other" }]),
+    allowed: [],
+    deps: { mcpExecutor: async (name, args) => { seen.push([name, args]); return { ok: true, output: "ok" }; } },
+    complete: async () => ++turn === 1 ? { content: "", toolCalls: calls } : { content: "Done", toolCalls: [] },
+  });
+  assert.equal(seen.length, 5);
+  assert.equal(result.content, "Done");
+  assert.equal(result.repetitionLimit, false);
+  assert.equal(result.partial, false);
+});
+
+test("repetition counters reset for each run", async () => {
+  for (let i = 0; i < 2; i++) {
+    let turn = 0;
+    const result = await runToolLoop({
+      messages: [],
+      tools: toolDefinitions(["calc"], false), allowed: ["calc"],
+      complete: async () => ++turn <= 2 ? { content: "", toolCalls: [call("calc", { expression: "1+1" }, String(turn))] } : { content: "2", toolCalls: [] },
+    });
+    assert.equal(result.content, "2");
+    assert.equal(result.repetitionLimit, false);
+    assert.equal(result.used.length, 2);
+  }
+});

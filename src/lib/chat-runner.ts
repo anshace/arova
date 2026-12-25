@@ -393,7 +393,7 @@ function toolLoopMetadata(result: Awaited<ReturnType<typeof runAgentToolLoop>>, 
     ...(result.used.length ? { toolsUsed: result.used } : {}),
     ...(result.sources.length ? { sources: result.sources } : {}),
     citations: result.citations,
-    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : { truncated: true }) } : {}),
+    ...(result.stopped ? { incomplete: true, stopped: true } : result.partial ? { incomplete: true, ...(result.stepLimit ? { stepLimit: true } : result.repetitionLimit ? { repetitionLimit: true } : { truncated: true }) } : {}),
     ...(hop ? { consulted: [{ name: hop.peer.name, question: hop.question }] } : {}),
   };
 }
