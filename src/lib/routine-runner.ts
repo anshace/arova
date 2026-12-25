@@ -4,7 +4,7 @@ import { db } from "@/db";
 import { digests, evalSuites, routines, runs, runSteps, schedulerHeartbeats, watches, workspaces } from "@/db/schema";
 import { enqueueJob, queueWorkerIsLive } from "@/lib/work-queue";
 import { occurrenceKey } from "@/lib/jobs";
-import { admitRoutineDispatch, settleRoutineRun, startRoutineRun } from "./routine-run-ownership.ts";
+import { admitRoutineDispatch, settleRoutineRun, startRoutineRun, RoutineQueueOwnershipUnconfirmed } from "./routine-run-ownership.ts";
 import { missedIntervalMs, nextRunAt, parseSchedule } from "@/lib/scheduler";
 import { completionText, estimateTokens, loadProfiles, requestCompletion, resolveForAgent, usageFromJson } from "@/lib/model-gateway";
 import { overQuota, recordUsage } from "@/lib/budget";
@@ -85,7 +85,7 @@ async function tickSchedules(workspaceId: string): Promise<Promise<unknown>[]> {
     const schedule = parseSchedule(routine.schedule);
     const missed = schedule && routine.nextRunAt ? missedIntervalMs(schedule, routine.nextRunAt, now) : false;
     const claim = (executor: Pick<typeof db, "update">) => executor.update(routines)
-      .set({ lastRunAt: now, nextRunAt: next, lastStatus: "QUEUED" })
+      .set({ lastRunAt: now, nextRunAt: next, ...(queueLive ? {lastStatus:"QUEUED"} : {}) })
       .where(and(eq(routines.id, routine.id), eq(routines.workspaceId,workspaceId), sql`${routines.lastStatus} is distinct from 'RUNNING'`, lte(routines.nextRunAt, now), activeWorkspaceAtClaim(workspaceId)))
       .returning();
     if (queueLive) {
@@ -228,10 +228,10 @@ async function markWorkerStarted() {
 }
 
 /** One scheduled execution: a real run, real steps, and the answer posted into the agent's thread. */
-export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false, queueClaim?: RunQueueClaim): Promise<{ runId: string; status: string; summary: string; retryAllowed?:boolean }> {
+export async function executeRoutine(workspaceId: string, routine: typeof routines.$inferSelect, startedAt: Date, nextRun: Date | null, manual?: { idempotencyKey: string }, missed = false, queueClaim?: RunQueueClaim): Promise<{ runId: string; status: string; summary: string; retryAllowed?:boolean; ownershipUnconfirmed?:boolean }> {
   const run = await startRoutineRun(db, workspaceId, routine, { workspaceId, agentId: routine.agentId, routineId: routine.id, title: routine.name, status: "RUNNING", summary: manual ? "Started by you with Run now" : missed ? "The scheduled instant was missed; this is the single catch-up." : `Scheduled for ${startedAt.toISOString()}`, initiator: manual ? "person" : "routine", idempotencyKey: manual?.idempotencyKey, startedAt }, queueClaim);
   const identity = { workspaceId, routineId:routine.id, runId:run.id };
-  let dispatchAdmitted=false;
+  let dispatchAdmitted=false, queueOwnershipLost=false;
   let outcome = { runId: run.id, status: "RUNNING", summary: "", retryAllowed:true };
   let agentName = "";
   let teamId: string | null = null;
@@ -262,7 +262,10 @@ export async function executeRoutine(workspaceId: string, routine: typeof routin
     const peers = await peersOf(workspaceId, agent);
     const system = await systemPromptFor(workspaceId, agent, peers);
     const response = await requestCompletion({ profile, admitTransport:async kind=>{
-      const admitted=await admitRoutineDispatch(db,identity,profile.label,kind);
+      if(queueOwnershipLost)throw new RoutineQueueOwnershipUnconfirmed();
+      let admitted:boolean;
+      try { admitted=await admitRoutineDispatch(db,identity,profile.label,kind); }
+      catch(error) { if(queueClaim)queueOwnershipLost=true; throw error; }
       if(admitted && kind==="completion")dispatchAdmitted=true;
       return admitted;
     }, messages: [{ role: "system", content: system }, ...history.filter(m => m.role === "user" || m.role === "assistant").slice(-8).map(m => ({ role: m.role, content: m.content })), { role: "user", content: task }], maxTokens: tokenBudgetFor(caps), stream: false, timeoutMs: requestTimeoutMs() });
@@ -279,6 +282,7 @@ export async function executeRoutine(workspaceId: string, routine: typeof routin
       content:answer, metadata:{provider:profile.name,model:profile.model,scheduled:!manual,routineId:routine.id,runId:run.id},
     });
   } catch (error) {
+    if(queueOwnershipLost)return {runId:run.id,status:"UNKNOWN",summary:"The linked queue attempt is unconfirmed. Inspect the recorded run before taking action.",retryAllowed:false,ownershipUnconfirmed:true};
     await step("Failed", error instanceof Error ? error.message.slice(0, 200) : "unknown error");
     await finish("FAILED", error instanceof Error ? error.message.slice(0, 280) : "The scheduled run failed.");
   }

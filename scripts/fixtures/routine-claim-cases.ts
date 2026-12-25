@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {eq} from "drizzle-orm";
 import type {NodePgDatabase} from "drizzle-orm/node-postgres";
 import {routines} from "../../src/db/schema.ts";
-import {admitRoutineDispatch,cancelRecordedRun,settleRoutineRun,startRoutineRun,RoutineAdmissionRefused} from "../../src/lib/routine-run-ownership.ts";
+import {admitRoutineDispatch,cancelRecordedRun,settleRoutineRun,startRoutineRun,RoutineAdmissionRefused,RoutineQueueOwnershipUnconfirmed} from "../../src/lib/routine-run-ownership.ts";
 type Query=(q:string,p?:unknown[])=>Promise<{rows:Record<string,unknown>[]}>;
 export async function exerciseRoutineClaims(db:NodePgDatabase,query:Query) {
   const id=(n:number)=>"f6000000-0000-4000-8000-"+String(n).padStart(12,"0");
@@ -17,13 +17,23 @@ export async function exerciseRoutineClaims(db:NodePgDatabase,query:Query) {
   const reply={content:"synthetic projected answer",metadata:{fixture:true}};
   const finish=(n:number)=>settleRoutineRun(db,identity(n),routine,{status:"COMPLETED",summary:"synthetic complete",manual:true,nextRun:null,reply});
   const count=async(q:string,p:unknown[]=[])=>Number((await query(q,p)).rows[0]?.n);
-  await start(10);await assert.rejects(start(11),RoutineAdmissionRefused);assert.equal(await count("SELECT count(*) AS n FROM runs WHERE id=$1",[id(11)]),0);
+  await start(10);assert.equal(await admitRoutineDispatch(db,identity(10),"synthetic","catalog"),true);await assert.rejects(start(11),RoutineAdmissionRefused);assert.equal(await count("SELECT count(*) AS n FROM runs WHERE id=$1",[id(11)]),0);
   await assert.rejects(cancelRecordedRun(db,other,id(10)));
   await cancelRecordedRun(db,ws,id(10));assert.equal(await admitRoutineDispatch(db,identity(10),"synthetic"),false);
   assert.equal((await finish(10)).status,"CANCELLED");
   await query("INSERT INTO jobs(id,workspace_id,kind,status,worker_id,attempts,lease_until) VALUES ($1,$2,'manual_run','RUNNING','routine-fixture',1,now()+interval '1 hour')",[job,ws]);
   await start(12,true);
   assert.equal(await count("SELECT count(*) AS n FROM run_queue_attempts WHERE job_id=$1 AND run_id=$2",[job,id(12)]),1);
+  // Independent fixture conditions; the immutable original link is never modified.
+  for(const [set,undo] of [
+    ["lease_until=now()-interval '1 hour'","lease_until=now()+interval '1 hour'"],
+    ["worker_id='other-worker'","worker_id='routine-fixture'"],["attempts=2","attempts=1"],["status='CANCELLED'","status='RUNNING'"]
+  ]){
+    await query("UPDATE jobs SET "+set+" WHERE id=$1",[job]);
+    for(const phase of ["catalog","completion"] as const)await assert.rejects(admitRoutineDispatch(db,identity(12),"synthetic",phase),RoutineQueueOwnershipUnconfirmed);
+    await query("UPDATE jobs SET "+undo+" WHERE id=$1",[job]);
+  }
+  assert.equal(await count("SELECT count(*) AS n FROM run_steps WHERE run_id=$1 AND title LIKE '%admitted'",[id(12)]),0);
   assert.equal(await admitRoutineDispatch(db,identity(12),"synthetic"),true);
   // An intercepted provider result arrives after the explicit stop. Observed usage can be recorded,
   // but it may not post an answer, emit a success, release a newer run or replay the request.

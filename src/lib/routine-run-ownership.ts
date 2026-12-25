@@ -1,7 +1,7 @@
 /** A routine marker is presentation; only its exact durable run claim may release it. */
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { events,messages,routines,routineRunClaims,runs,runSteps } from "../db/schema.ts";
+import { events,jobs,messages,routines,routineRunClaims,runQueueAttempts,runs,runSteps } from "../db/schema.ts";
 import { nextFatigue } from "./fatigue.ts";
 import { withRunAttempt, type RunQueueClaim } from "./queue-run-ownership.ts";
 type Database=Pick<NodePgDatabase,"insert"|"update"|"select"|"transaction">;
@@ -14,6 +14,9 @@ const scopedRoutine=(r:Pick<Identity,"workspaceId"|"routineId">)=>and(eq(routine
 
 /** Only a definite pre-dispatch refusal may terminalize an unstarted queue attempt. */
 export class RoutineAdmissionRefused extends Error {}
+export class RoutineQueueOwnershipUnconfirmed extends Error {
+  constructor() { super("The original queue attempt no longer has a confirmed lease. Inspect the recorded run."); }
+}
 
 export async function startRoutineRun(database:Database, workspaceId:string, routine:Routine, values:typeof runs.$inferInsert, claim?:RunQueueClaim) {
   const create=async(tx:Writer)=>{
@@ -37,10 +40,25 @@ export async function startRoutineRun(database:Database, workspaceId:string, rou
  * admitted before the stop may still complete and its actual recorded usage is preserved. */
 export function admitRoutineDispatch(database:Database,r:Identity,provider:string,kind:"catalog"|"completion"="completion") {
   return database.transaction(async tx=>{
+    // An immutable link appears in the same transaction as its run. Job before run
+    // matches queued creation; cancellation never locks a job and providers run outside.
+    const [link]=await tx.select({job:runQueueAttempts.jobId,worker:runQueueAttempts.workerId,attempt:runQueueAttempts.attempt})
+      .from(runQueueAttempts).where(and(eq(runQueueAttempts.workspaceId,r.workspaceId),eq(runQueueAttempts.runId,r.runId))).limit(1);
+    const owner=link?and(eq(jobs.id,link.job),eq(jobs.workspaceId,r.workspaceId),inArray(jobs.kind,["routine","manual_run"]),
+      eq(jobs.status,"RUNNING"),eq(jobs.workerId,link.worker),eq(jobs.attempts,link.attempt)):undefined;
+    if(link){
+      const [job]=await tx.select({id:jobs.id}).from(jobs).where(owner).limit(1).for("update");
+      if(!job)throw new RoutineQueueOwnershipUnconfirmed();
+    }
     const [current]=await tx.select({id:runs.id}).from(runs).where(and(scopedRun(r),eq(runs.status,"RUNNING"))).limit(1).for("update");
     if(!current)return false;
     const [claim]=await tx.select({id:routineRunClaims.runId}).from(routineRunClaims).where(held(r)).limit(1);
     if(!claim)return false;
+    if(link){
+      // A wait on either lock can outlast the lease. Do not use statement-start time.
+      const [live]=await tx.select({valid:sql<boolean>`${jobs.leaseUntil} > clock_timestamp()`}).from(jobs).where(owner).limit(1);
+      if(live?.valid!==true)throw new RoutineQueueOwnershipUnconfirmed();
+    }
     await tx.insert(runSteps).values({workspaceId:r.workspaceId,runId:r.runId,title:kind==="completion"?"Model request admitted":"Model catalog lookup admitted",detail:provider});
     return true;
   });

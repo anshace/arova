@@ -194,6 +194,7 @@ async function execute(job: JobRow) {
       if (!await currentAttempt(job)) return;
       dispatchPossible = true;
       const outcome = await executeRoutine(job.workspaceId, routine, new Date(), nextRun, manual, false, runClaim(job, job.kind));
+      if(outcome.ownershipUnconfirmed)return; // The old attempt cannot terminalize or replay uncertain work.
       // The routine's exact run claim, not this job snapshot, owns its presentation marker.
       await finalize(job,outcome);
     } else if (job.kind === "trigger_brief") {
