@@ -323,6 +323,8 @@ export default function Workbench() {
   const [consoleInput, setConsoleInput] = useState("");
   const [toolRuns, setToolRuns] = useState<Record<string, { ok: boolean; output?: string; error?: string }>>({});
   const [settingsTab, setSettingsTab] = useState<"workspace" | "models" | "limits" | "registry">("workspace");
+  const teamSaveTicket = useRef(0);
+  const [teamSaveFailed, setTeamSaveFailed] = useState(false);
   const [teamForm, setTeamForm] = useState({ name: "", brief: "" });
   const [channelForm, setChannelForm] = useState({ name: "", kind: "webhook", target: "", teamId: "", credentialLabel: "" });
   // A known stale-workspace notice also hides temporary credentials while preserving ordinary drafts.
@@ -516,6 +518,9 @@ export default function Workbench() {
   const sheetRef = useRef<HTMLElement>(null);
   const createdAgentFocus = useRef<string | null>(null);
   const previouslyVisibleDrawer = useRef(false);
+  const dismissTeam = () => { teamSaveTicket.current += 1; setTeamSaveFailed(false); setDialog(null); };
+  const dialogVisit = useRef(0);
+  useLayoutEffect(() => { dialogVisit.current += 1; }, [dialog]);
   const modalOpen = !!(dialog || settingsFor || askDelete);
   const drawerOpener = useRef<HTMLElement | null>(null);
   const drawerReturnFocus = useRef(false);
@@ -646,6 +651,7 @@ export default function Workbench() {
   const hasBoard = !!data;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(String((e.target as HTMLElement | null)?.tagName));
       if (!modalOpen && hasBoard && e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
@@ -2511,37 +2517,36 @@ export default function Workbench() {
       </form>
     </AccessibleDialog>}
 
-    {dialog && dialog !== "agent" && dialog !== "routine" && dialog !== "research" && <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) setDialog(null); }}>
-      {dialog === "team" && <form className="dialog" onSubmit={async e => { e.preventDefault(); const r = await act("createEmptyTeam", teamForm, `${teamForm.name} created`); if (r) { setDialog(null); setOrgTab("teams"); setOrgSel(String((r as { teamId?: string }).teamId ?? "")); setPane("org"); setTeamForm({ name: "", brief: "" }); } }}>
-        <div className="dialog-top"><span className="mark"><Network size={14} /></span><h2>New team</h2><button type="button" className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
-        <div className="field"><label htmlFor="tn">Team name</label><input disabled={writeBlocked} id="tn" required maxLength={60} placeholder="Growth" value={teamForm.name} onChange={e => setTeamForm({ ...teamForm, name: e.target.value })} /></div>
+    {dialog === "team" && <AccessibleDialog labelledBy="create-team-title" onDismiss={dismissTeam}><form aria-busy={busy || undefined} onSubmit={async e => { e.preventDefault(); if (busy || writeBlocked) return; const ticket = ++teamSaveTicket.current; const r = await act("createEmptyTeam", teamForm, `${teamForm.name} created`); if (teamSaveTicket.current !== ticket) return; if (!r) { setTeamSaveFailed(true); return; } dismissTeam(); setOrgTab("teams"); setOrgSel(String((r as { teamId?: string }).teamId ?? "")); setPane("org"); setTeamForm({ name: "", brief: "" }); }}>
+        <div className="dialog-top"><span className="mark"><Network size={14} /></span><h2 id="create-team-title">New team</h2><button type="button" className="icon-btn x" onClick={dismissTeam} aria-label="Close"><X size={15} /></button></div>
+        <div className="field"><label htmlFor="tn">Team name</label><input disabled={writeBlocked} id="tn" data-dialog-initial-focus required maxLength={60} placeholder="Growth" value={teamForm.name} onChange={e => setTeamForm({ ...teamForm, name: e.target.value })} /></div>
         <div className="field"><label htmlFor="tb">What is it for?</label><textarea disabled={writeBlocked} id="tb" rows={3} maxLength={400} placeholder="Shared goal, scope, or how the team should work." value={teamForm.brief} onChange={e => setTeamForm({ ...teamForm, brief: e.target.value })} /></div>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={() => setDialog(null)}>Cancel</button><button className="primary" disabled={writeBlocked || busy}>Create team</button></div>
-      </form>}
+        {teamSaveFailed && <p className="hint" role="alert">Could not confirm creation. Your entries are still here; check the team list before trying again.</p>}
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={dismissTeam}>Cancel</button><button className="primary" disabled={writeBlocked || busy}>Create team</button></div>
+      </form></AccessibleDialog>}
 
-      {typeof dialog === "object" && <div className="dialog wide">
-        <div className="dialog-top"><span className="mark"><Activity size={14} /></span><h2>{dialog.title}</h2><button className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
+    {dialog && typeof dialog === "object" && <AccessibleDialog key={dialog.id} wide labelledBy="run-detail-title" onDismiss={() => setDialog(null)}>
+        <div className="dialog-top"><span className="mark"><Activity size={14} /></span><h2 id="run-detail-title">{dialog.title}</h2><button type="button" data-dialog-initial-focus className="icon-btn x" onClick={() => setDialog(null)} aria-label="Close"><X size={15} /></button></div>
         <div className="dialog-meta"><State status={dialog.status} sample={isSample(dialog)} /><span className="mono">{dayLabel(dialog.startedAt)} {clock(dialog.startedAt)}</span><span>{byId(dialog.agentId)?.name ?? "removed agent"}</span><span title="A run pins the instructions and capabilities it started with; a later edit cannot rewrite it.">{dialog.agentVersionId ? "instructions pinned" : "instructions were not pinned for this run"}</span></div>
         <p className="dialog-summary">{dialog.summary}</p>
         {data.runs.some(r => r.id === dialog.id && r.longRunning) && <p className="hint">This run has been recorded as running for at least 15 minutes. Its age does not confirm progress, failure, or external effects. Inspect recorded steps and queue activity before deciding whether to stop it; never replay solely because it is old.</p>}
         <div className="rows">{data.steps.filter(s => s.runId === dialog.id).map(s => <div className="row" key={s.id}><span className="row-face"><Check size={14} /></span><span className="row-main"><strong>{s.title}</strong><span>{s.detail}</span></span><span className="row-side"><time className="mono">{clock(s.createdAt)}</time></span></div>)}{!data.steps.some(s => s.runId === dialog.id) && <div className="row"><span className="row-main"><span>No steps recorded.</span></span></div>}</div>
-        {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills")) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
+        {data.steps.some(s => s.runId === dialog.id) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const visit = dialogVisit.current; if (await act("draftSkillFromRun", { runId: dialog.id }, "Skill drafted from this run — review it in Integrations › Skills") && dialogVisit.current === visit) setDialog(null); }}><BookOpen size={14} />Draft skill from this run</button></div>}
         {["FAILED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions" style={{ width: "100%", flexDirection: "column", alignItems: "stretch" }}>
           <div className="field"><label htmlFor="promote-expected">Promote this failure into the suite — the answer must never contain</label><input disabled={writeBlocked} id="promote-expected" maxLength={500} placeholder="the fragment that would prove this was wrong" value={promoteExpected} onChange={e => setPromoteExpected(e.target.value)} /></div>
-          <button className="ghost" disabled={writeBlocked || (busy || promoteExpected.trim().length < 2)} onClick={async () => { if (await act("promoteRunToEval", { runId: dialog.id, expected: promoteExpected.trim() }, "Promoted — it is in this seat's eval tasks now")) { setPromoteExpected(""); setDialog(null); setPane("scheduler"); setAutoTab("evals"); } }}><Gauge size={14} />Promote to eval task</button>
+          <button className="ghost" disabled={writeBlocked || (busy || promoteExpected.trim().length < 2)} onClick={async () => { const visit = dialogVisit.current; if (await act("promoteRunToEval", { runId: dialog.id, expected: promoteExpected.trim() }, "Promoted — it is in this seat's eval tasks now") && dialogVisit.current === visit) { setPromoteExpected(""); setDialog(null); setPane("scheduler"); setAutoTab("evals"); } }}><Gauge size={14} />Promote to eval task</button>
         </div>}
-        {!["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { if (await act("cancelRun", { runId: dialog.id }, "Run cancelled")) setDialog(null); }}>Cancel run</button></div>}
-      </div>}
-    </div>}
+        {!["COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"].includes(dialog.status) && <div className="dialog-actions"><button className="ghost" disabled={writeBlocked || busy} onClick={async () => { const visit = dialogVisit.current; if (await act("cancelRun", { runId: dialog.id }, "Run cancelled") && dialogVisit.current === visit) setDialog(null); }}>Cancel run</button></div>}
+    </AccessibleDialog>}
 
     {settingsFor && byId(settingsFor) && <AgentDialog key={settingsFor} agent={byId(settingsFor)!} team={(() => { const id = byId(settingsFor)?.teamId; return id ? data.teams.find(t => t.id === id) ?? null : null; })()} tierActive={!!data.workspace.creatorAgentId} profiles={data.profiles} teammates={(() => { const target = byId(settingsFor); if (!target?.teamId) return []; return data.agents.filter(a => a.teamId === target.teamId && a.id !== target.id).map(a => ({ id: a.id, name: a.name, role: a.role })); })()} busy={busy} act={act} toolNotes={data.toolNotes} inbox={data.inboxes.find(i => i.agentId === settingsFor) ?? null} origin={origin} notify={setToast} onClose={() => setSettingsFor(null)} onAskDelete={setAskDelete} />}
 
     {askDelete && deletePlan && <AccessibleDialog role="alertdialog" labelledBy="delete-dialog-title" describedBy="delete-dialog-description"
       onDismiss={() => setAskDelete(null)} style={{ width: 'min(380px, 100%)' }}>
-        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">{deletePlan.heading}</h2><button disabled={writeBlocked} type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
+        <div className="dialog-top"><span className="mark" style={{ background: 'var(--fault)' }}><Trash2 size={14} /></span><h2 id="delete-dialog-title">{deletePlan.heading}</h2><button type="button" className="icon-btn x" onClick={() => setAskDelete(null)} aria-label="Close"><X size={15} /></button></div>
         <p id="delete-dialog-description" className="dialog-summary" style={{ marginBottom: 0 }}>{deletePlan.description}</p>
         <div className="dialog-actions">
-          <button disabled={writeBlocked} type="button" className="ghost" data-dialog-initial-focus onClick={() => setAskDelete(null)}>Keep it</button>
+          <button type="button" className="ghost" data-dialog-initial-focus onClick={() => setAskDelete(null)}>Keep it</button>
           <button type="button" className="primary solid-fault" disabled={writeBlocked || busy} onClick={async () => {
             const target = askDelete;
             setAskDelete(null);
@@ -2807,9 +2812,8 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
   const [section, setSection] = useState<"identity" | "capabilities">("identity");
   const [hire, setHire] = useState({ name: "", role: "", reportsTo: "" });
   const isLead = team?.leadAgentId === agent.id;
-  return <div className="scrim" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
-    <div className="dialog">
-      <div className="dialog-top"><span className="mark"><SlidersHorizontal size={14} /></span><h2>{agent.name}</h2><button type="button" className="icon-btn x" onClick={onClose} aria-label="Close"><X size={15} /></button></div>
+  return <AccessibleDialog labelledBy="agent-settings-title" onDismiss={onClose}>
+      <div className="dialog-top"><span className="mark"><SlidersHorizontal size={14} /></span><h2 id="agent-settings-title">{agent.name} settings</h2><button type="button" data-dialog-initial-focus className="icon-btn x" onClick={onClose} aria-label="Close"><X size={15} /></button></div>
       <form onSubmit={e => { e.preventDefault(); act("updateAgent", { agentId: agent.id, name, role, instructions, provider, capabilities: caps }, "Agent saved"); }}>
         <div className="field"><label htmlFor="sn">Name</label><input disabled={writeBlocked} id="sn" value={name} maxLength={40} required onChange={e => setName(e.target.value)} /></div>
         <div className="field"><label htmlFor="sr">Role</label><input disabled={writeBlocked} id="sr" value={role} maxLength={80} required onChange={e => setRole(e.target.value)} /></div>
@@ -2856,8 +2860,7 @@ function AgentDialog({ agent, team, tierActive, profiles, teammates, toolNotes, 
       <hr className="dialog-rule" />
       <div className="kv"><span>{agent.status === "ACTIVE" ? "Active now" : "Paused now"}</span><button type="button" className="ghost push" disabled={writeBlocked || busy} onClick={() => act("updateAgent", { agentId: agent.id, status: agent.status === "ACTIVE" ? "PAUSED" : "ACTIVE" }, agent.status === "ACTIVE" ? "Paused" : "Resumed")}>{agent.status === "ACTIVE" ? <Pause size={14} /> : <Play size={14} />}{agent.status === "ACTIVE" ? "Pause" : "Resume"}</button></div>
       <div className="kv"><span style={{ color: "var(--ink-2)" }}>Deleting removes the agent from the board</span><button type="button" className="ghost danger push" disabled={writeBlocked || busy} onClick={() => onAskDelete({ kind: "agent", id: agent.id, name: agent.name })}><Trash2 size={14} />Delete agent</button></div>
-    </div>
-  </div>;
+  </AccessibleDialog>;
 }
 
 /** Segmented tabs that divide one sidebar panel into sections; counts come from stored rows. */
