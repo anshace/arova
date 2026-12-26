@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, rmdir, unlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
@@ -288,6 +288,41 @@ test("agent HTTP acceptance matrix (Next production build, isolated PostgreSQL, 
       assert.equal(stored.content, "Synthetic plain answer.");
       assert.equal(stored.metadata.incomplete, undefined);
       await count(ids, 1);
+    });
+  }
+
+  for (const stream of [false, true]) {
+    await testCase(`stored attachment references remain scoped and supply valid text to the ${stream ? "streaming" : "unary"} model`, [
+      completion({ content: "Read the fixture attachment.", mode: stream ? "sse" : "json", expect: body => {
+        assert.ok(body.messages.some(m => m.role === "user" && typeof m.content === "string"
+          && m.content.includes("[Attached file: note.txt]") && m.content.includes("Synthetic attachment evidence.")));
+      } }),
+    ], async () => {
+      const owner = await seed(), other = await seed();
+      const form = new FormData();
+      form.append("files", new File(["Synthetic attachment evidence."], "note.txt", { type: "text/plain" }));
+      const uploaded = await fetch(`${origin}/api/upload`, {
+        method: "POST", headers: { origin, cookie: `arova_workspace=${owner.workspace}` }, body: form,
+      });
+      assert.equal(uploaded.status, 200);
+      const [ref] = (await uploaded.json()).attachments;
+      const dir = `.data/attachments/${owner.workspace}`;
+      assert.match(ref.id, /^[0-9a-f-]{36}$/);
+      try {
+        const requestFor = ids => ({ ...action(ids.lead, "Read the attached fixture.", stream), attachments: [ref] });
+        await accept(other, requestFor(other), 400);
+        assert.equal((await rows("select id from messages where workspace_id=$1", [other.workspace])).length, 0);
+        const accepted = stream ? (await readFrames(await request(owner, requestFor(owner)))).find(e => e.type === "reply").reply
+          : (await accept(owner, requestFor(owner))).reply;
+        assert.equal(accepted.content, "Read the fixture attachment.");
+        const [stored] = await rows("select attachments from messages where workspace_id=$1 and role='user'", [owner.workspace]);
+        assert.deepEqual(stored.attachments, [ref]);
+      } finally {
+        // This fixture owns exactly this upload. Remove it from inside the container so the
+        // runner need not remove service-owned file bytes on the disposable bind mount.
+        await unlink(`${dir}/${ref.id}`);
+        await rmdir(dir);
+      }
     });
   }
 

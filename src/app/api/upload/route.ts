@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { attachmentDirectory, isAttachmentId, readStoredAttachment } from "@/lib/attachment-storage";
 import { authorizeWorkspace } from "@/lib/workspace-access";
 import { checkExpectedWorkspace, WORKSPACE_CONTEXT_HEADER } from "@/lib/workspace-context";
 import { allowWrite, sameOrigin, type Bucket } from "@/lib/write-guard";
@@ -40,14 +41,14 @@ export async function POST(request: NextRequest) {
     if (!VISIBLE_NAME.test(file.name)) return NextResponse.json({ error: `${file.name}: the name carries characters this server refuses.` }, { status: 400 });
   }
 
-  const dir = path.join(process.cwd(), ".data", "attachments", workspaceId);
   const refs: { id: string; name: string; mime: string; size: number }[] = [];
   const owned: string[] = [];
   try {
-    await mkdir(dir, { recursive: true });
+    const dir = await attachmentDirectory(workspaceId, true);
     for (const file of files) {
       const id = randomUUID();
-      const dest = path.join(dir, id);
+      const dest = path.resolve(dir, id);
+      if (!isAttachmentId(id) || !dest.startsWith(dir + path.sep)) throw new Error("Attachment path is outside workspace storage");
       // Never truncate or remove an existing file, even on an ID collision.
       const handle = await open(dest, "wx", 0o600);
       owned.push(dest); // includes this file if writing or closing fails midway
@@ -72,12 +73,11 @@ export async function GET(request: NextRequest) {
   if (!access.ok) return NextResponse.json({ error: access.error }, { status: access.status });
   const { workspaceId } = access;
   const id = request.nextUrl.searchParams.get("id") ?? "";
-  if (!/^[0-9a-f-]{36}$/.test(id)) return NextResponse.json({ error: "Bad id." }, { status: 400 });
+  if (!isAttachmentId(id)) return NextResponse.json({ error: "Bad id." }, { status: 400 });
   const name = request.nextUrl.searchParams.get("name") ?? "";
   if (!/^[\w .()\-]{1,120}$/.test(name)) return NextResponse.json({ error: "Bad name." }, { status: 400 });
-  const { readFile } = await import("node:fs/promises");
   try {
-    const bytes = await readFile(path.join(process.cwd(), ".data", "attachments", workspaceId, id));
+    const bytes = await readStoredAttachment(workspaceId, id);
     const ext = name.split(".").pop()?.toLowerCase() ?? "";
     const mime = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", txt: "text/plain", md: "text/plain", csv: "text/csv", json: "application/json", xml: "application/xml" }[ext] ?? "application/octet-stream";
     return new NextResponse(new Uint8Array(bytes), { headers: { "content-type": mime, "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });

@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { mkdtemp, mkdir, writeFile, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { WORKSPACE_CONTEXT_HEADER } from "./workspace-context.ts";
 
-test("upload validates the whole batch, cleans up only its own files on failure, and returns readable refs", async () => {
+test("upload validates the whole batch, cleans up only its own files on failure, and returns readable refs", async t => {
   const orig = process.cwd(), dir = await mkdtemp(path.join(tmpdir(), "arova-upload-test-"));
-  const workspaceId = "synthetic-upload";
+  const workspaceId = "10000000-0000-4000-8000-000000000010";
   const storeDir = path.join(dir, ".data", "attachments", workspaceId);
   const ids = Array.from({ length: 4 }, (_, i) => "10000000-0000-4000-8000-00000000000" + i);
   const state = { ids: [] as string[] };
@@ -51,6 +51,31 @@ test("upload validates the whole batch, cleans up only its own files on failure,
     const download = await GET(new NextRequest("http://localhost/api/upload?id=" + refs[0].id + "&name=" + refs[0].name));
     assert.equal(download.status, 200);
     assert.equal(await download.text(), "hello");
+    const get = (id: string) => GET(new NextRequest("http://localhost/api/upload?id=" + encodeURIComponent(id) + "&name=one.txt"));
+    assert.equal((await get("a".repeat(36))).status, 400, "malformed storage IDs are refused");
+    assert.equal((await get("invalid/reference")).status, 400);
+    await t.test("linked storage entries are not treated as attachments", async linkTest => {
+      try {
+        await symlink(path.join(storeDir, ids[1]), path.join(storeDir, ids[0]), "file");
+      } catch (error) {
+        if (["EPERM", "EACCES", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+          linkTest.skip("Runner does not permit link creation");
+          return;
+        }
+        throw error;
+      }
+      assert.equal((await get(ids[0])).status, 404);
+      assert.equal((await get(ids[3])).status, 200, "other regular files remain readable");
+      const independent = path.join(dir, "independent");
+      await mkdir(independent);
+      await writeFile(path.join(independent, ids[0]), "independent");
+      await rm(storeDir, { recursive: true });
+      await symlink(independent, storeDir, "junction");
+      assert.equal((await get(ids[0])).status, 404);
+      state.ids = [ids[2]];
+      assert.equal((await upload(file)).status, 500);
+      assert.deepEqual(await readdir(independent), [ids[0]], "misconfigured storage received no write");
+    });
   } finally {
     hooks.deregister();
     delete global.__uploadIds;

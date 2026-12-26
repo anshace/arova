@@ -1,6 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
+import { readStoredAttachment } from "@/lib/attachment-storage";
 import { z } from "zod";
 import { db } from "@/db";
 import { agents, channels, channelDeliveries, credentials, memories, messages, skills } from "@/db/schema";
@@ -22,7 +21,7 @@ const uuid = z.string().uuid();
 const maxOutputTokens = () => num(process.env.MODEL_MAX_TOKENS, 800);
 
 export type Reply = { content: string; kind: string; metadata: Record<string, unknown> };
-export type Turn = { role: string; content: string; kind?: string };
+export type Turn = { role: string; content: string; kind?: string; attachments?: { id: string; name: string; mime: string; size: number }[] | null };
 export type ChatAgent = typeof agents.$inferSelect;
 export type Peer = { id: string; name: string; role: string; instructions: string; provider: string; capabilities: Record<string, unknown> | null; teamId?: string | null; managerId?: string | null };
 export type AgentLike = { name: string; role: string; instructions: string; capabilities?: unknown };
@@ -164,7 +163,7 @@ export async function readAttachments(workspaceId: string, attachments: { id: st
   const parts: string[] = [];
   for (const a of attachments) {
     try {
-      const bytes = await readFile(path.join(process.cwd(), ".data", "attachments", workspaceId, a.id));
+      const bytes = await readStoredAttachment(workspaceId, a.id);
       if (a.mime.startsWith("image/")) {
         if (!visionOk) { out.refused.push(`${a.name}: this model does not accept images`); continue; }
         out.images.push({ mime: a.mime, base64: bytes.toString("base64") });
@@ -207,7 +206,7 @@ export async function peersOf(workspaceId: string, agent: { id: string; teamId: 
 }
 
 export async function recentTurns(workspaceId: string, agentId: string): Promise<Turn[]> {
-  const rows = await db.select({ role: messages.role, content: messages.content, kind: messages.kind }).from(messages)
+  const rows = await db.select({ role: messages.role, content: messages.content, kind: messages.kind, attachments: messages.attachments }).from(messages)
     .where(and(eq(messages.workspaceId, workspaceId), eq(messages.agentId, agentId))).orderBy(desc(messages.createdAt)).limit(64);
   return rows.reverse();
 }

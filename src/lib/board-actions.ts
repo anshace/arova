@@ -1,8 +1,7 @@
 import { isOwnerBoardAction } from "./board-action-permissions.ts";
 import { cancelRecordedRun } from "./routine-run-ownership.ts";
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
+import { readStoredAttachment } from "@/lib/attachment-storage";
 import { z } from "zod";
 import type { NextRequest } from "next/server";
 import { db } from "@/db";
@@ -176,7 +175,7 @@ export async function dispatchAction({ workspace, actor, body, request }: Action
     const refInput = z.array(z.object({ id: z.string().uuid(), name: z.string().min(1).max(120), mime: z.string().min(3).max(80), size: z.number().int().min(0).max(10 * 1024 * 1024) })).max(4).default([]).parse(body.attachments ?? []);
     const validated = [];
     for (const ref of refInput) {
-      try { await readFile(path.join(process.cwd(), ".data", "attachments", workspaceId, ref.id)); } catch { throw new Error(`${ref.name}: the upload could not be found in this workspace's storage — upload it again.`); }
+      try { await readStoredAttachment(workspaceId, ref.id); } catch { throw new Error(`${ref.name}: the upload could not be found in this workspace's storage — upload it again.`); }
       validated.push(ref);
     }
     await db.insert(messages).values({ workspaceId, agentId: agent.id, role: "user", content, ...(validated.length ? { attachments: validated } : {}) });
