@@ -274,6 +274,7 @@ assert_no_jobs
 # A separately backed-up fixture key is necessary to read an encrypted credential after restore.
 # Generate only a new synthetic key and never include it in the database/attachment archive.
 openssl rand -hex 32 > "$fixture/vault-key"
+[[ "$(stat -c %a "$fixture/vault-key")" == 600 ]] || fail "synthetic vault key permissions are not private"
 vault_key="$(cat "$fixture/vault-key")"
 vault_digest="$("${stack[@]}" run --rm --no-deps -T \
   -e AROVA_VAULT_RECOVERY_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova \
@@ -363,6 +364,22 @@ restored_vault_digest="$("${restore[@]}" run --rm --no-deps --pull never -T \
 unset vault_key
 [[ "$restored_vault_digest" == "$vault_digest" ]] || fail "restored synthetic credential envelope differs"
 echo "PASS synthetic credential archive recovery requires the separately retained key"
+# Later fixture clones deliberately require an empty credential table. Preserve the original
+# archive/source, and retire only the proved fictional envelope from this restored test DB.
+retired_vault="$(restoresql -At -v workspace="$workspace" <<'SQL'
+WITH retired AS (
+  DELETE FROM public.credentials
+  WHERE current_database() = 'arova_restore_fixture'
+    AND id = 'ca000000-0000-4000-8000-000000000006'::uuid
+    AND workspace_id = :'workspace'::uuid
+    AND kind = 'api' AND label = 'synthetic recovery fixture'
+  RETURNING 1
+)
+SELECT count(*) FROM retired;
+SQL
+)"
+[[ "$retired_vault" == 1 && "$(restoresql -Atqc 'SELECT count(*) FROM public.credentials')" == 0 ]] ||
+  fail "could not isolate downstream recovery clones from the synthetic vault fixture"
 "${restore_run[@]}" --input-type=module -e '
   import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
   if (!await checkDatabaseSchema(AbortSignal.timeout(2500))) process.exitCode = 1;
