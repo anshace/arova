@@ -1,6 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
+import { readStoredAttachment } from "@/lib/attachment-storage";
 import { z } from "zod";
 import { db } from "@/db";
 import { agents, channels, channelDeliveries, credentials, memories, messages, skills } from "@/db/schema";
@@ -164,7 +163,7 @@ export async function readAttachments(workspaceId: string, attachments: { id: st
   const parts: string[] = [];
   for (const a of attachments) {
     try {
-      const bytes = await readFile(path.join(process.cwd(), ".data", "attachments", workspaceId, a.id));
+      const bytes = await readStoredAttachment(workspaceId, a.id);
       if (a.mime.startsWith("image/")) {
         if (!visionOk) { out.refused.push(`${a.name}: this model does not accept images`); continue; }
         out.images.push({ mime: a.mime, base64: bytes.toString("base64") });

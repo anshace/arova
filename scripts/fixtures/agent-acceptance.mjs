@@ -291,6 +291,29 @@ test("agent HTTP acceptance matrix (Next production build, isolated PostgreSQL, 
     });
   }
 
+  await testCase("stored attachment references remain scoped and supply valid text to the model", [
+    completion({ content: "Read the fixture attachment.", expect: body => {
+      assert.ok(body.messages.some(m => m.role === "user" && typeof m.content === "string"
+        && m.content.includes("[Attached file: note.txt]") && m.content.includes("Synthetic attachment evidence.")));
+    } }),
+  ], async () => {
+    const owner = await seed(), other = await seed();
+    const form = new FormData();
+    form.append("files", new File(["Synthetic attachment evidence."], "note.txt", { type: "text/plain" }));
+    const uploaded = await fetch(`${origin}/api/upload`, {
+      method: "POST", headers: { origin, cookie: `arova_workspace=${owner.workspace}` }, body: form,
+    });
+    assert.equal(uploaded.status, 200);
+    const [ref] = (await uploaded.json()).attachments;
+    const requestFor = ids => ({ ...action(ids.lead, "Read the attached fixture."), attachments: [ref] });
+    await accept(other, requestFor(other), 400);
+    assert.equal((await rows("select id from messages where workspace_id=$1", [other.workspace])).length, 0);
+    const accepted = await accept(owner, requestFor(owner));
+    assert.equal(accepted.reply.content, "Read the fixture attachment.");
+    const [stored] = await rows("select attachments from messages where workspace_id=$1 and role='user'", [owner.workspace]);
+    assert.deepEqual(stored.attachments, [ref]);
+  });
+
   await testCase("exact MCP wire roster, matched SSE response, malformed annotation and unadvertised names refuse", [
     completion({ content: "Checking fixture evidence.", tools: body => {
       const { read, deny } = exactRoster(body, { calculator: true, mcp: true });
