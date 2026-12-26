@@ -21,7 +21,7 @@ const uuid = z.string().uuid();
 const maxOutputTokens = () => num(process.env.MODEL_MAX_TOKENS, 800);
 
 export type Reply = { content: string; kind: string; metadata: Record<string, unknown> };
-export type Turn = { role: string; content: string; kind?: string };
+export type Turn = { role: string; content: string; kind?: string; attachments?: { id: string; name: string; mime: string; size: number }[] | null };
 export type ChatAgent = typeof agents.$inferSelect;
 export type Peer = { id: string; name: string; role: string; instructions: string; provider: string; capabilities: Record<string, unknown> | null; teamId?: string | null; managerId?: string | null };
 export type AgentLike = { name: string; role: string; instructions: string; capabilities?: unknown };
@@ -206,7 +206,7 @@ export async function peersOf(workspaceId: string, agent: { id: string; teamId: 
 }
 
 export async function recentTurns(workspaceId: string, agentId: string): Promise<Turn[]> {
-  const rows = await db.select({ role: messages.role, content: messages.content, kind: messages.kind }).from(messages)
+  const rows = await db.select({ role: messages.role, content: messages.content, kind: messages.kind, attachments: messages.attachments }).from(messages)
     .where(and(eq(messages.workspaceId, workspaceId), eq(messages.agentId, agentId))).orderBy(desc(messages.createdAt)).limit(64);
   return rows.reverse();
 }
