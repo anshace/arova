@@ -39,3 +39,21 @@ AROVA_AUTH_ACCEPTANCE_DATABASE_URL=postgresql://arova:arova_smoke_fixture@127.0.
 Use the port of your isolated test database. The script refuses another database name or an
 existing schema and never resets or connects to a deployment. This supplements, rather than
 replaces, real OIDC, intended infrastructure, and the broader release checklist.
+
+## Configured loopback issuer
+
+The same disposable deployment job creates a **separate empty** `arova_oidc_acceptance`
+database and a one-day synthetic HTTPS certificate pinned only in the fixture's child
+Node process. `scripts/fixtures/oidc-loopback-smoke.mjs` starts a built application with
+required sign-in and the loopback issuer. It exercises discovery, strict client and
+redirect matching, S256 PKCE and one-use codes, state/nonce and signed-token expiry
+refusal, first owner and allowlisted member admission, overlapping signing keys followed
+by old-key retirement, server-side sign-out and membership revocation. No global TLS
+verification bypass, external issuer, model/provider credential or existing database
+is used. It supplements the post-verification native database tests above.
+
+The CI certificate and database are destroyed with the test project's disposable
+resources. Passing this test does **not** establish compatibility with the intended
+identity provider or deployment, the availability or rotation procedure for real
+operational keys, or GitHub Dependency Review permissions. Those remain separate
+release checks.

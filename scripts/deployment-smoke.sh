@@ -181,6 +181,19 @@ dbsql -qc 'CREATE DATABASE arova_auth_acceptance'
   app node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test scripts/fixtures/auth-postgres-smoke.mjs
 echo "PASS concurrent synthetic admission and membership, dormant restore and workspace isolation"
 
+# Separately exercise the configured real OIDC routes against a strict loopback HTTPS issuer.
+# A fresh ephemeral certificate is trusted only by the synthetic Next child, never globally.
+mkdir -m 700 "$fixture/oidc"
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+  -subj '/CN=arova-synthetic-oidc' -addext 'subjectAltName=IP:127.0.0.1' \
+  -keyout "$fixture/oidc/key.pem" -out "$fixture/oidc/cert.pem" >/dev/null 2>&1
+dbsql -qc 'CREATE DATABASE arova_oidc_acceptance'
+"${stack[@]}" run --rm --no-deps -T \
+  -v "$fixture/oidc:/run/arova-oidc-fixture:ro" \
+  -e AROVA_OIDC_ACCEPTANCE_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_oidc_acceptance \
+  app node --test scripts/fixtures/oidc-loopback-smoke.mjs
+echo "PASS configured synthetic HTTPS OIDC callback, key rotation, sign-out and revocation"
+
 # The host-only CLI and its independent package must not be present in either default image.
 for service in app worker; do
   "${stack[@]}" exec -T "$service" sh -ec '
