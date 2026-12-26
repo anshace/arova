@@ -271,6 +271,15 @@ echo "PASS missing attachment prevented startup, restoring verified bytes permit
 "${stack[@]}" stop app worker
 assert_worker_retired
 assert_no_jobs
+# A separately backed-up fixture key is necessary to read an encrypted credential after restore.
+# Generate only a new synthetic key and never include it in the database/attachment archive.
+openssl rand -hex 32 > "$fixture/vault-key"
+vault_key="$(cat "$fixture/vault-key")"
+vault_digest="$("${stack[@]}" run --rm --no-deps -T \
+  -e AROVA_VAULT_RECOVERY_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova \
+  -e "AROVA_QA_VAULT_KEY=$vault_key" --entrypoint node app scripts/fixtures/vault-recovery-smoke.mjs seed)"
+unset vault_key
+[[ "$vault_digest" =~ ^[0-9a-f]{64}$ ]] || fail "synthetic credential envelope not verified before backup"
 "${stack[@]}" exec -T db pg_dump -U arova -d arova --format=custom > "$backup_dir/database.dump"
 [[ -s "$backup_dir/database.dump" ]] || fail "database backup is empty"
 cp -a "$AROVA_ATTACHMENTS_DIR/." "$backup_dir/attachments/"
@@ -346,6 +355,14 @@ restore_run=("${restore[@]}" run --rm --no-deps --pull never -T
 restore_check="$("${restore_run[@]}" scripts/attachments-check.ts 2>&1)" ||
   { printf '%s\n' "$restore_check" >&2; fail "restored attachment verification failed"; }
 [[ "$restore_check" == *"rows=1, refs=1, valid=1"* ]] || fail "restore check did not inspect the expected attachment"
+# A read-only restore check uses the separately retained key, never a model/connector runtime.
+vault_key="$(cat "$fixture/vault-key")"
+restored_vault_digest="$("${restore[@]}" run --rm --no-deps --pull never -T \
+  -e AROVA_VAULT_RECOVERY_DATABASE_URL=postgresql://arova:arova_smoke_fixture@db:5432/arova_restore_fixture \
+  -e "AROVA_QA_VAULT_KEY=$vault_key" --entrypoint node app scripts/fixtures/vault-recovery-smoke.mjs verify)"
+unset vault_key
+[[ "$restored_vault_digest" == "$vault_digest" ]] || fail "restored synthetic credential envelope differs"
+echo "PASS synthetic credential archive recovery requires the separately retained key"
 "${restore_run[@]}" --input-type=module -e '
   import { checkDatabaseSchema } from "./src/lib/schema-readiness.ts";
   if (!await checkDatabaseSchema(AbortSignal.timeout(2500))) process.exitCode = 1;
