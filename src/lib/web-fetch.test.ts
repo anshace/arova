@@ -134,3 +134,66 @@ test("webFetch preserves the final URL and readable title through an offline red
   assert.deepEqual(requested, ["https://example.com/start", "https://example.com/article"]);
   assert.deepEqual(result, { ok: true, title: "News & weather", url: "https://example.com/article", output: "News & weather · 200 · example.com\nNews & weather Forecast" });
 });
+
+test("webFetch cancels every unread redirect and refusal body without draining it", async () => {
+  for (const [status, headers, expectedCalls] of [
+    [302, { location: "/article" }, 2],
+    [302, {}, 1],
+    [302, { location: "https://[" }, 1],
+    [503, {}, 1],
+    [200, { "content-type": "application/octet-stream" }, 1],
+  ] as [number, Record<string, string>, number][]) {
+    let cancelled = 0, fetched = 0, pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull() { pulled++; },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 });
+    const result = await webFetch("https://example.com/start", {
+      lookup: resolver(["93.184.216.34"]),
+      fetchImpl: async () => {
+        if (++fetched === 1) return new Response(stream, { status, headers });
+        assert.equal(cancelled, 1, "release the previous body before fetching the next hop");
+        return new Response("ready", { headers: { "content-type": "text/plain" } });
+      },
+    });
+    assert.equal(result.ok, expectedCalls === 2);
+    assert.equal(fetched, expectedCalls);
+    assert.equal(cancelled, 1);
+    assert.equal(pulled, 0);
+    assert.equal(stream.locked, false);
+  }
+});
+
+test("webFetch treats interrupted response bodies as failures, not partial excerpts", async () => {
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (pulls++ === 0) c.enqueue(new TextEncoder().encode("incomplete excerpt"));
+      else c.error(new Error("private fixture detail"));
+    },
+  });
+  const result = await webFetch("https://example.com/article", {
+    lookup: resolver(["93.184.216.34"]),
+    fetchImpl: async () => new Response(stream, { headers: { "content-type": "text/plain" } }),
+  });
+  assert.deepEqual(result, { ok: false, error: "The page body could not be read." });
+  assert.equal(stream.locked, false);
+});
+
+test("readCapped retains only the prefix and unlocks EOF and capped readers", async () => {
+  for (const cap of [3, 15]) {
+    let cancelled = 0, release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(new TextEncoder().encode("abcdefgh")); if (cap === 15) c.close(); },
+      cancel() { cancelled++; return cleanup; },
+    });
+    try {
+      const output = await readCapped(new Response(stream), cap);
+      assert.equal(new TextDecoder().decode(output), cap === 3 ? "abc" : "abcdefgh");
+      assert.equal(cancelled, cap === 3 ? 1 : 0);
+      assert.equal(stream.locked, false);
+    } finally { release(); }
+  }
+  assert.equal((await readCapped(new Response(null))).byteLength, 0);
+});

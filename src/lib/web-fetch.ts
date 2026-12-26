@@ -177,26 +177,29 @@ const MAX_HOPS = 3;
 /** Stop reading at the cap and close the connection; never buffer a whole body first. */
 export async function readCapped(res: Response, cap = MAX_BYTES): Promise<Uint8Array> {
   const reader = res.body?.getReader();
-  if (!reader) return new Uint8Array(await res.arrayBuffer()).subarray(0, cap);
+  if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let finished = false;
   try {
     while (size < cap) {
       const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      size += value.length;
+      if (done) { finished = true; break; }
+      const take = Math.min(value.byteLength, cap - size);
+      chunks.push(take === value.byteLength ? value : value.slice(0, take));
+      size += take;
     }
   } finally {
-    if (size >= cap) await reader.cancel().catch(() => {});
+    // The excerpt is complete at the limit. Do not wait for the peer to finish
+    // cancellation or hold the reader lock after a stream error.
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  const out = new Uint8Array(Math.min(size, cap));
+  const out = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {
-    if (offset >= out.length) break;
-    const take = Math.min(chunk.length, out.length - offset);
-    out.set(chunk.subarray(0, take), offset);
-    offset += take;
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
   }
   return out;
 }
@@ -215,16 +218,27 @@ export async function webFetch(raw: string, deps: FetchPolicy & { fetchImpl?: ty
       return { ok: false, error: `The page could not be reached: ${error instanceof Error ? error.name : "unknown"}` };
     }
     if ([301, 302, 303, 307, 308].includes(res.status)) {
+      // Redirect and refusal bodies are intentionally never consumed.
+      void res.body?.cancel().catch(() => {});
       const location = res.headers.get("location");
       if (!location) return { ok: false, error: `The page redirected (${res.status}) with nowhere to go.` };
       if (hop === MAX_HOPS) return { ok: false, error: "The page redirected more than three times, so the fetch stopped." };
-      next = new URL(location, target.url).toString();
+      try { next = new URL(location, target.url).toString(); }
+      catch { return { ok: false, error: "The page returned an invalid redirect." }; }
       continue;
     }
-    if (!res.ok) return { ok: false, error: `The page answered ${res.status}.` };
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      return { ok: false, error: `The page answered ${res.status}.` };
+    }
     const type = res.headers.get("content-type") ?? "";
-    if (!/text\/|json|xml/.test(type)) return { ok: false, error: `That is ${type.split(";")[0] || "an unknown type"}, not readable text — this tool does not download files.` };
-    const full = await readCapped(res);
+    if (!/text\/|json|xml/.test(type)) {
+      void res.body?.cancel().catch(() => {});
+      return { ok: false, error: `That is ${type.split(";")[0] || "an unknown type"}, not readable text — this tool does not download files.` };
+    }
+    let full: Uint8Array;
+    try { full = await readCapped(res); }
+    catch { return { ok: false, error: "The page body could not be read." }; }
     // Never interpret a declared plain text or JSON body as markup. XML-like types retain
     // the existing markup-to-text behavior. This is extraction, not HTML sanitization.
     const mime = type.split(";")[0].trim().toLowerCase();
