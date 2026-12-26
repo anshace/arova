@@ -18,6 +18,8 @@ type QueuedSuiteTerminal = {
   agentId: string;
   status: SuiteStatus;
   counts: SuiteCounts;
+  benchmarkCaseId?: string | null;
+  benchmarkContextId?: string | null;
   expectedTaskCount: number;
   availableTaskCount: number;
   startedAt: Date;

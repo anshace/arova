@@ -20,7 +20,10 @@ export async function assertApprovalFocus(page, url, fixture, { decision, thread
   board.messages = thread ? [{ id: messageId, agentId: seat.id, teamId: null, role: "assistant", kind: "approval_request", content: "", metadata: { approvalId: id }, createdAt }] : [];
   if (offWindow) board.events = Array.from({ length: 25 }, (_, i) => ({ id: "e" + i, type: "team.created", detail: "Fixture", createdAt: "2026-01-02T12:00:00Z" }));
   board.overview.approvalCheckedAtMs = 1000;
-  board.overview.nextApprovalExpiryMs = decision ? null : 3000;
+  // Advance the expiry explicitly only after focus has been placed. The clock can
+  // otherwise expire a two-second fixture during a slow browser startup.
+  board.overview.nextApprovalExpiryMs = decision ? null : 31_000;
+  if (!decision) await page.clock.install({ time: new Date("2026-01-01T12:00:00Z") });
   const requests = [];
   let reads = 0;
   await page.route("**/api/**", async route => {
@@ -47,6 +50,7 @@ export async function assertApprovalFocus(page, url, fixture, { decision, thread
   await button.focus();
   if (outside) await page.getByRole("button", { name: "Activity record", exact: true }).focus();
   if (decision) await button.press("Enter");
+  else await page.clock.fastForward(31_000);
   await button.waitFor({ state: "detached" });
   const target = offWindow ? "approval-record-heading" : thread ? "approval-message-" + messageId : "approval-record-a" + id;
   assert.equal(await page.evaluate(() => document.activeElement?.id), outside ? "" : target);

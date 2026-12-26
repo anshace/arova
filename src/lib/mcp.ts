@@ -165,7 +165,7 @@ const SAFE_SESSION_MESSAGES = new Set([
   "MCP server returned no matching JSON-RPC response", "MCP session changed unexpectedly",
   "MCP session header was invalid", "MCP server did not negotiate the supported tools protocol",
   "MCP initialization notification was not accepted", "MCP session returned an unsupported tool list",
-  "MCP operation expired", "Provider response exceeded the 1 MiB byte limit",
+  "MCP configuration or authorization changed", "MCP operation expired", "Provider response exceeded the 1 MiB byte limit",
 ]);
 function safeSessionError(error: unknown): Error {
   const message = error instanceof Error ? error.message : "";
@@ -287,6 +287,14 @@ export async function openMcpInvocation(endpoint: McpEndpoint, authorization: st
   };
   const dropEnded = (error:unknown) => { if (error instanceof McpSessionEndedError) { session=undefined; closed=true; } };
   const assertLive = () => { if (closed || (local.ephemeralSession && Date.now() >= deadline)) throw new Error("MCP operation expired"); };
+  const revalidate = async () => {
+    assertLive();
+    if (!await checkedGrant()) {
+      session = undefined; closed = true;
+      throw new Error("MCP configuration or authorization changed");
+    }
+    assertLive();
+  };
   try {
     let tools: McpTool[];
     if (!local.ephemeralSession) {
@@ -304,14 +312,15 @@ export async function openMcpInvocation(endpoint: McpEndpoint, authorization: st
           !isRecord(initialized.result?.capabilities) || !isRecord(initialized.result.capabilities.tools)) {
         throw new Error("MCP server did not negotiate the supported tools protocol");
       }
-      assertLive();
+      await revalidate();
       const notification = await fetch(local.url, {method:"POST",redirect:"manual",headers:{...headers(),"content-type":"application/json"},
         body:JSON.stringify({jsonrpc:"2.0",method:"notifications/initialized"}),signal:AbortSignal.timeout(timeoutMs)});
       void notification.body?.cancel().catch(()=>{});
       if (notification.status !== 202) throw new Error("MCP initialization notification was not accepted");
-      assertLive();
+      await revalidate();
       const list = await mcpRequest(local,buildToolsListRequest(),authorization,timeoutMs,{ headers:headers() });
       if (list.error || !Array.isArray(list.result?.tools) || list.result.nextCursor) throw new Error("MCP session returned an unsupported tool list");
+      await revalidate();
       tools=parseToolList(list).filter(tool=>!privateValues().some(secret=>tool.name.includes(secret)))
         .map(tool=>({...tool,description:scrub(tool.description)}));
     }

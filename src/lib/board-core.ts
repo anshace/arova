@@ -121,10 +121,13 @@ export function systemPrompt(agent: AgentLike, peers: Peer[], channel?: string, 
  * unauthenticated server.
  */
 export async function vaultAuthorization(workspaceId: string, label: string | undefined): Promise<string | undefined> {
+  return (await vaultBinding(workspaceId, label))?.authorization;
+}
+export async function vaultBinding(workspaceId: string, label: string | undefined) {
   if (!label) return undefined;
   const [row] = await db.select().from(credentials).where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.label, label))).limit(1);
   if (!row) return undefined;
-  return `Bearer ${decryptSecret(row.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)}`;
+  return { id: row.id, authorization: `Bearer ${decryptSecret(row.envelope, process.env.CREDENTIAL_ENCRYPTION_KEY)}` };
 }
 
 /**

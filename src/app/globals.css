@@ -983,3 +983,16 @@ button.sp-item:hover, button.node:hover { background: color-mix(in srgb, var(--s
 .research-excerpt p { margin: 6px 0 0; line-height: 1.55; max-height: 220px; overflow: auto; }
 .research-facts { margin-bottom: 10px; }
 .icon-btn[href] { display: inline-grid; place-items: center; }
+
+/* Bounded, read-only saved-conversation reader; never modifies the board's thread window. */
+.conversation-search { max-width: 1040px; margin: 0 auto; padding: 12px var(--gutter) 4px; }
+.conversation-search summary { cursor: pointer; color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.conversation-search[open] summary { margin-bottom: 8px; }
+.history-search-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.history-search-form .field { flex: 1 1 160px; min-width: 0; margin: 8px 0; }
+.history-search-results { list-style: none; padding: 0; display: grid; gap: 6px; margin: 8px 0; }
+.history-result { display: grid; width: 100%; text-align: left; gap: 4px; white-space: normal; overflow-wrap: anywhere; }
+.history-result time, .history-record time { color: var(--ink-3); font-size: 11px; }
+.history-result span { font-weight: 400; }
+.history-record { border: 1px solid var(--rule-2); border-radius: var(--r); background: var(--card); margin-top: 10px; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.conversation-search .ghost { white-space: normal; margin-right: 5px; }

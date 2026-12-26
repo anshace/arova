@@ -37,6 +37,8 @@ import { activeSlackConnection, queuedBrief, queuedRoutine } from "@/lib/queued-
 import { queuedChannel, queuedDigest, queuedDeliveryEvent, queuedWatch } from "@/lib/queued-delivery-subject";
 import { runBoundInboxJob } from "@/lib/inbox-worker-binding";
 import { executeEvalTask } from "@/lib/eval-runner";
+import { benchmarkCaseId as caseIdentity } from "@/lib/eval-benchmark";
+import { captureSuiteContext } from "@/lib/suite-context";
 import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
 import { executeRoutine } from "@/lib/routine-runner";
@@ -278,6 +280,8 @@ async function execute(job: JobRow) {
           .filter(t => suite.taskIds.includes(t.id))
           .sort((a, b) => suite.taskIds.indexOf(a.id) - suite.taskIds.indexOf(b.id));
         const expectedTaskCount = suite.taskIds.length, availableTaskCount = tasks.length;
+        const benchmarkCaseId = caseIdentity({workspaceId:job.workspaceId,suiteId:suite.id,taskIds:suite.taskIds,callCeiling:suite.callCeiling,tasks});
+        let benchmarkContextId: string | null = null;
         const startedAt = new Date();
         let counts = { passed: 0, failed: 0, skipped: 0, errored: 0, modelCalls: 0 };
         let status: SuiteStatus = "COMPLETE";
@@ -291,16 +295,18 @@ async function execute(job: JobRow) {
           // without a confirmed provider response. Neither is safe to replay blindly.
           evidencePossible = true;
           const system = await systemPromptFor(job.workspaceId, agent, []);
+          const context = await captureSuiteContext(agent, profile, system);
+          benchmarkContextId = context.benchmarkContextId;
           const outcome = await runSuiteTasks(tasks, suite.callCeiling, async task => {
             if (!await queuedSuiteClaimCurrent(db, claim)) throw new Error("Scheduled suite ownership changed.");
-            return (await executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system, queueClaim:runClaim(job,"eval_suite") })).outcome;
+            return (await executeEvalTask({ workspaceId: job.workspaceId, task, agent, profile, system, pinnedVersionId:context.agentVersionId, queueClaim:runClaim(job,"eval_suite") })).outcome;
           });
           counts = outcome.counts;
           status = outcome.status;
         }
         evidencePossible = true;
         const result = await persistQueuedSuiteEvidence(db, claim, {
-          suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount, startedAt, finishedAt: new Date(),
+          suiteId: suite.id, agentId: agent.id, status, counts, expectedTaskCount, availableTaskCount, benchmarkCaseId, benchmarkContextId, startedAt, finishedAt: new Date(),
         });
         if (result === "suite-unavailable") console.error("Scheduled suite completion could not be recorded; inspect the uncertain queue job.");
       } catch {

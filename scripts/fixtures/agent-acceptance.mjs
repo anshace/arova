@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import pg from "pg";
+import { sessionModelCases, syntheticVaultKey } from "./model-session-cases.mjs";
 
 const password = "arova_smoke_fixture";
 const databaseName = "arova_agent_acceptance";
@@ -136,7 +137,7 @@ test("agent HTTP acceptance matrix (Next production build, isolated PostgreSQL, 
         assert.equal(req.headers.authorization, `Bearer ${providerKey}`);
         const next = modelScript.shift();
         assert.ok(next, "unexpected additional model request");
-        next.expect(body);
+        await next.expect(body);
         if (next.mode === "refuse") return res.writeHead(400).end("synthetic refusal");
         if (next.mode === "json") {
           assert.equal(Boolean(body.stream), false);
@@ -200,7 +201,7 @@ test("agent HTTP acceptance matrix (Next production build, isolated PostgreSQL, 
       NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", DATABASE_URL: dbUrl.href,
       SCHEDULER_WORKER: "off", REQUIRE_SIGNIN: "0", PROVIDERS: "fixture",
       FIXTURE_BASE_URL: `${fixtureOrigin}/v1`, FIXTURE_MODEL: "strict-fixture", FIXTURE_API_KEY: providerKey,
-      MODEL_TIMEOUT_MS: "2500", MODEL_STREAM_TIMEOUT_MS: "4000", MAX_DELEGATIONS: "4",
+      CREDENTIAL_ENCRYPTION_KEY: syntheticVaultKey, MODEL_TIMEOUT_MS: "2500", MODEL_STREAM_TIMEOUT_MS: "4000", MAX_DELEGATIONS: "4",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -318,6 +319,8 @@ test("agent HTTP acceptance matrix (Next production build, isolated PostgreSQL, 
     assert.deepEqual(observations.mcp.slice(before.mcp), [{ name: toolName, arguments: { requested: "sample" } }]);
     await count(ids, 2);
   });
+
+  await sessionModelCases(t, { testCase, seed, rows, accept, action, getReply, completion, toolCall });
 
   for (const [mode, failure] of [["wrong-id", /no matching JSON-RPC response/], ["error", /application error/], ["large", /byte limit/]]) {
     await testCase(`person-triggered MCP ${mode} remains failed in the durable ledger`, [], async before => {
