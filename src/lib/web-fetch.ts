@@ -6,7 +6,8 @@
  * resolved HERE and every answer must be a public address (loopback, RFC1918, link-local — the
  * cloud metadata endpoint — CGNAT, unique-local and v4-mapped ranges are refused), redirects are
  * manual and each hop re-runs the whole check, the body is capped, the content-type must be text,
- * and script/style markup is dropped before the model ever sees the page.
+ * and script/style markup is dropped from HTML and XML-like bodies before the model sees them.
+ * Declared plain text and JSON stay data.
  *
  * Residual risk, said out loud: DNS rebinding — the name is checked at resolve time, and the
  * socket resolves again when fetch connects. Closing that fully means connecting by pinned IP with
@@ -16,6 +17,7 @@
 
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { SAXParser } from "parse5-sax-parser";
 
 export type FetchPolicy = { lookup?: (host: string) => Promise<{ address: string; family: number | string }[]> };
 
@@ -110,20 +112,61 @@ export async function validateFetchTarget(raw: string, policy: FetchPolicy = {})
   return { url, ips: answers.map(a => a.address) };
 }
 
-/** Text and title out of markup; scripts, styles and comments never reach the excerpt. */
-export function extractReadable(body: string): { title: string; text: string } {
-  const title = /<title[^>]*>([\s\S]{0,200}?)<\/title>/i.exec(body)?.[1]?.replace(/<[^>]*>/g, "").trim() ?? "";
-  let text = body;
-  if (/<[a-z!/]/i.test(text)) {
-    text = text
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<!--[\s\S]*?-->/g, " ")
-      .replace(/<(?:script|style)[^>]*>/gi, " ")
-      .replace(/<[^>]+>/g, " ");
+/**
+ * Extract inert text, not safe HTML. A standards-aware streaming tokenizer handles quoted
+ * attributes, comments, raw-text elements and entity decoding. Never serialize tags/attributes
+ * or decode the emitted text again. Consumers must continue to render it as text, not markup.
+ */
+export async function extractReadable(body: string, kind: "markup" | "text" = "markup"): Promise<{ title: string; text: string }> {
+  const collapse = (value: string) => value.replace(/\s+/g, " ").trim();
+  let title = "", text = body;
+  if (kind === "markup") {
+    const parser = new SAXParser();
+    const parts: string[] = [], titleParts: string[] = [];
+    let omitted: "script" | "style" | null = null, omittedDepth = 0;
+    let readingTitle = false, sawTitle = false;
+    const separator = () => { if (!omitted) parts.push(" "); };
+    parser.on("startTag", ({ tagName, selfClosing }) => {
+      if (omitted) {
+        if (tagName === omitted && !selfClosing) omittedDepth++;
+        return;
+      }
+      separator();
+      if (tagName === "script" || tagName === "style") {
+        // In HTML a slash on these raw-text tags does not close them; conservatively omit
+        // text until a corresponding end tag, even if a malformed document never closes it.
+        omitted = tagName;
+        omittedDepth = 1;
+      } else if (!sawTitle && tagName === "title") {
+        sawTitle = true;
+        readingTitle = true;
+      }
+    });
+    parser.on("endTag", ({ tagName }) => {
+      if (omitted) {
+        if (tagName === omitted && --omittedDepth === 0) omitted = null;
+        return;
+      }
+      if (tagName === "title") readingTitle = false;
+      separator();
+    });
+    parser.on("comment", separator);
+    parser.on("doctype", separator);
+    parser.on("text", ({ text: value }) => {
+      if (omitted) return;
+      parts.push(value);
+      if (readingTitle) titleParts.push(value);
+    });
+    // Wait for EOF, including pending text. No DOM tree allocation or execution of HTML.
+    await new Promise<void>((resolve, reject) => {
+      parser.once("finish", resolve);
+      parser.once("error", reject);
+      parser.end(body);
+    });
+    title = collapse(titleParts.join("")).slice(0, 200);
+    text = parts.join("");
   }
-  text = text.replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/\s+/g, " ").trim();
+  text = collapse(text);
   if (text.length > 4000) text = `${text.slice(0, 4000)} … truncated at 4,000 characters of ${text.length}`;
   return { title, text };
 }
@@ -182,7 +225,14 @@ export async function webFetch(raw: string, deps: FetchPolicy & { fetchImpl?: ty
     const type = res.headers.get("content-type") ?? "";
     if (!/text\/|json|xml/.test(type)) return { ok: false, error: `That is ${type.split(";")[0] || "an unknown type"}, not readable text — this tool does not download files.` };
     const full = await readCapped(res);
-    const { title, text } = extractReadable(new TextDecoder().decode(full));
+    // Never interpret a declared plain text or JSON body as markup. XML-like types retain
+    // the existing markup-to-text behavior. This is extraction, not HTML sanitization.
+    const mime = type.split(";")[0].trim().toLowerCase();
+    const kind = mime === "text/html" || mime.includes("xml") ? "markup" : "text";
+    let readable: Awaited<ReturnType<typeof extractReadable>>;
+    try { readable = await extractReadable(new TextDecoder().decode(full), kind); }
+    catch { return { ok: false, error: "The page could not be read." }; }
+    const { title, text } = readable;
     if (!text) return { ok: false, error: "The page carried no readable text." };
     // The final URL is the one a citation must carry: a redirect is still the page that was read.
     return { ok: true, output: `${title ? `${title} · ` : ""}${res.status} · ${target.url.hostname}\n${text}`, title: title || target.url.hostname, url: target.url.toString() };
