@@ -13,6 +13,11 @@ try {
   const [safe]=(await pool.query("SELECT current_database()='arova_queue_attempt_fixture' AND (SELECT count(*) FROM jobs)=0 AND (SELECT count(*) FROM run_queue_attempts)=0 AND (SELECT count(*) FROM credentials)=0 AS safe")).rows;
   assert.equal(safe.safe,true);
   await exerciseRunAttempts(db,(q,p)=>pool.query(q,p));
+  const {exerciseRoutineClaims}=await import("./routine-claim-cases.ts");
+  await exerciseRoutineClaims(db,(q,p)=>pool.query(q,p));
+  const {actualRoutineStop}=await import("./routine-runner-stop-smoke.ts");
+  await actualRoutineStop();
+  console.log("PASS exact routine dispatch/stop/late-result ownership, atomic release/rollback, legacy markers retained");
   // Independent native connections: an already updating attempt wins. A waiting old
   // admission must re-evaluate ownership and cannot produce a run, even after reading it.
   const ws="f5000000-0000-4000-8000-000000000001", job="f5000000-0000-4000-8000-000000000002";

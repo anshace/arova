@@ -6,8 +6,8 @@ export type RunQueueClaim = {
   jobId: string; workspaceId: string; workerId: string; attempt: number;
   kind: "routine" | "manual_run" | "trigger_brief" | "eval_suite";
 };
-type Database = Pick<NodePgDatabase, "insert" | "transaction">;
-type Insert = Pick<NodePgDatabase, "insert">;
+type Database = Pick<NodePgDatabase, "insert" | "select" | "update" | "transaction">;
+type Insert = Pick<NodePgDatabase, "insert" | "select" | "update">;
 
 /** No model, tool or delivery calls belong in the callback. An idempotent duplicate returns
  * an empty insert and can never acquire its later caller's identity. Inline runs stay unlinked. */

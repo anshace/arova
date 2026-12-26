@@ -12,6 +12,7 @@ export const AROVA_TABLES = [
   "agent_versions",
   "messages",
   "routines",
+  "routine_run_claims",
   "runs",
   "run_steps",
   "approvals",

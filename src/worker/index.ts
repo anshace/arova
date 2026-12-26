@@ -40,6 +40,7 @@ import { executeEvalTask } from "@/lib/eval-runner";
 import { systemPromptFor } from "@/lib/board-core";
 import { resolveForAgent, loadProfiles } from "@/lib/model-gateway";
 import { executeRoutine } from "@/lib/routine-runner";
+import { RoutineAdmissionRefused } from "@/lib/routine-run-ownership";
 import { renderDigest } from "@/lib/digest";
 import { realActionableApprovalAt } from "@/lib/approval-query";
 import { sendPush } from "@/lib/push";
@@ -103,7 +104,7 @@ async function currentAttempt(job: JobRow) {
  * dead-letters as FAILED once attempts run out. Returns the job's final status so a caller that
  * delivers outward can speak once, on the outcome — not once per attempt.
  */
-async function finalize(job: JobRow, outcome: { status: string; runId?: string } | null, error?: unknown): Promise<JobStatus | null> {
+async function finalize(job: JobRow, outcome: { status: string; runId?: string; retryAllowed?:boolean } | null, error?: unknown): Promise<JobStatus | null> {
   let status: JobStatus;
   let runAt: Date | undefined;
   let lastError: string | undefined;
@@ -119,6 +120,9 @@ async function finalize(job: JobRow, outcome: { status: string; runId?: string }
     status = "SUCCEEDED";
   } else if (outcome.status === "CANCELLED") {
     status = "CANCELLED";
+  } else if (outcome.retryAllowed === false) {
+    status = "FAILED";
+    lastError = "Routine work may have been attempted. Inspect the run; no automatic retry.";
   } else if (outcome.status === "WAITING_FOR_TOOL") {
     // The daily budget stopped the run; try again later rather than declaring it dead on attempt one.
     const verdict = afterFailure(job.attempts, job.maxAttempts);
@@ -190,13 +194,9 @@ async function execute(job: JobRow) {
       if (!await currentAttempt(job)) return;
       dispatchPossible = true;
       const outcome = await executeRoutine(job.workspaceId, routine, new Date(), nextRun, manual, false, runClaim(job, job.kind));
-      const finalStatus = await finalize(job, outcome);
-      if (!finalStatus) return;
-      // The tick marked the routine QUEUED when it enqueued this job; a dead-lettered or cancelled
-      // attempt must not leave it saying QUEUED forever — the routine row carries the outcome.
-      if (["FAILED", "TIMED_OUT", "CANCELLED"].includes(finalStatus)) {
-        await db.update(routines).set({ lastStatus: finalStatus }).where(and(eq(routines.id, routine.id),eq(routines.workspaceId,job.workspaceId)));
-      }
+      if(outcome.ownershipUnconfirmed)return; // The old attempt cannot terminalize or replay uncertain work.
+      // The routine's exact run claim, not this job snapshot, owns its presentation marker.
+      await finalize(job,outcome);
     } else if (job.kind === "trigger_brief") {
       const payload = await queuedBrief(db, job);
       if (!payload) { await refuseSubject(job); return; }
@@ -483,7 +483,11 @@ async function execute(job: JobRow) {
       await finalize(job, null, new Error(`Unknown job kind: ${job.kind}`));
     }
   } catch (error) {
-    if (!dispatchPossible) await finalize(job, null, error);
+    if ((job.kind==="routine" || job.kind==="manual_run") && error instanceof RoutineAdmissionRefused) {
+      // This is a definite refusal before any new run or transport, not a lost ACK.
+      await db.update(jobs).set({status:"FAILED",leaseUntil:null,updatedAt:new Date(),
+        lastError:"No new routine run was admitted for this attempt. Inspect the existing run or routine settings."}).where(ownedAttempt(job));
+    } else if (!dispatchPossible) await finalize(job, null, error);
     else {
       // A lost response or a late ledger write is not proof the operation never ran.
       // Leave a bounded uncertainty outcome (or the original RUNNING claim), never a new attempt.
