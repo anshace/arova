@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { encryptSecret } from "../../src/lib/credentials.ts";
+import { channelOccurrenceKeys } from "../../src/lib/channels/channel-occurrence.ts";
 
 export const fixtureCipherKey = "1f".repeat(32);
 const sender = "inbound@example.invalid";
@@ -149,4 +150,88 @@ export async function assertNativeIngress(t, base, observer) {
     }
     assert.deepEqual(await Promise.all(retry.map(([kind]) => count(left.workspace, kind))), before.map(n => n + 1));
   });
+  await t.test("native synchronous generic channel receipts stay bound to the originating connection", async () => {
+    // Generic ingress is synchronous. Give its fixture channels empty teams so even
+    // an unexpected fresh admission cannot reach a model or run an external action.
+    const input = "Synthetic generic channel evidence.";
+    const currentKey = "fixture-shared-current";
+    const legacyKey = "fixture-shared-legacy";
+    const teamA = fixtureId(60), teamB = fixtureId(61);
+    await observer.query("insert into teams(id,workspace_id,name) values($1,$2,'Empty generic fixture A'),($3,$4,'Empty generic fixture B')",
+      [teamA, left.workspace, teamB, right.workspace]);
+    const channels = [
+      { id: fixtureId(62), token: "synthetic-generic-62", scope: left, team: teamA },
+      { id: fixtureId(63), token: "synthetic-generic-63", scope: left, team: teamA },
+      { id: fixtureId(64), token: "synthetic-generic-64", scope: right, team: teamB },
+    ];
+    for (const c of channels) {
+      await observer.query("insert into channels(id,workspace_id,team_id,name,kind,token) values($1,$2,$3,'Synthetic generic receipt','webhook',$4)",
+        [c.id, c.scope.workspace, c.team, c.token]);
+    }
+    const seedReceipt = async (c, ordinal, callerKey, event, status, detail) => {
+      const runId = fixtureId(ordinal);
+      const key = event === "inbound.v2"
+        ? channelOccurrenceKeys(c.scope.workspace, c.id, c.token, input, callerKey).scoped
+        : callerKey;
+      await observer.query("insert into runs(id,workspace_id,agent_id,title,status,summary,idempotency_key) values($1,$2,$3,'Synthetic generic run',$4,'Not the receipt projection',$5)",
+        [runId, c.scope.workspace, c.scope.agent, status, key]);
+      if (detail !== null) {
+        await observer.query("insert into channel_deliveries(workspace_id,channel_id,direction,event,status,detail,run_id) values($1,$2,'in',$3,$4,$5,$6)",
+          [c.scope.workspace, c.id, event, status, detail, runId]);
+      }
+      return runId;
+    };
+    const aRun = await seedReceipt(channels[0], 65, currentKey, "inbound.v2", "COMPLETED", "Receipt A.");
+    const bRun = await seedReceipt(channels[1], 66, currentKey, "inbound.v2", "FAILED", "Receipt B.");
+    const cRun = await seedReceipt(channels[2], 67, currentKey, "inbound.v2", "COMPLETED", "Receipt C.");
+    const legacyA = await seedReceipt(channels[0], 68, legacyKey, "inbound", "COMPLETED", "Legacy A.");
+    const legacyC = await seedReceipt(channels[2], 69, legacyKey, "inbound", "FAILED", "Legacy C.");
+    await seedReceipt(channels[0], 70, "fixture-unconfirmed", "inbound.v2", "RUNNING", null);
+
+    const footprint = () => rows(`
+      select
+        (select jsonb_agg(jsonb_build_array(c.id, c.last_inbound_at) order by c.id) from channels c where c.id = any($1::uuid[])) as cooldowns,
+        (select jsonb_agg(jsonb_build_array(d.channel_id, d.event, d.status, d.detail, d.run_id) order by d.id) from channel_deliveries d where d.channel_id = any($1::uuid[])) as receipts,
+        (select jsonb_agg(jsonb_build_array(r.id, r.status, r.summary, r.idempotency_key) order by r.id) from runs r where r.workspace_id = any($2::uuid[])) as runs,
+        (select count(*)::int from messages where workspace_id = any($2::uuid[])) as messages,
+        (select count(*)::int from events where workspace_id = any($2::uuid[])) as events,
+        (select count(*)::int from jobs where workspace_id = any($2::uuid[])) as jobs
+    `, [channels.map(c => c.id), [left.workspace, right.workspace]]);
+    const before = await footprint();
+    const send = async (c, key, message = input) => {
+      const res = await fetch(base + `/api/channels/${c.token}`, {
+        method: "POST", signal: AbortSignal.timeout(12_000),
+        headers: { "content-type": "application/json", "idempotency-key": key },
+        body: JSON.stringify({ text: message }),
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const replay = async (c, key, httpStatus, runId, status, summary) => {
+      const response = await send(c, key);
+      assert.equal(response.status, httpStatus);
+      assert.deepEqual(
+        [response.body.runId, response.body.status, response.body.summary, response.body.deduplicated],
+        [runId, status, summary, true],
+      );
+    };
+    await Promise.all([
+      replay(channels[0], currentKey, 200, aRun, "COMPLETED", "Receipt A."),
+      replay(channels[0], currentKey, 200, aRun, "COMPLETED", "Receipt A."),
+      replay(channels[1], currentKey, 502, bRun, "FAILED", "Receipt B."),
+      replay(channels[2], currentKey, 200, cRun, "COMPLETED", "Receipt C."),
+      replay(channels[0], legacyKey, 200, legacyA, "COMPLETED", "Legacy A."),
+      replay(channels[2], legacyKey, 502, legacyC, "FAILED", "Legacy C."),
+    ]);
+    for (const response of await Promise.all([
+      send(channels[1], legacyKey),
+      send(channels[0], "fixture-unconfirmed"),
+    ])) {
+      assert.equal(response.status, 409);
+      assert.equal(response.body.runId, undefined);
+      assert.equal(response.body.summary, undefined);
+    }
+    assert.equal((await send(channels[0], "fixture-body", "x".repeat(1_048_577))).status, 413);
+    assert.deepEqual(await footprint(), before, "receipt lookup and refused requests must not admit or mutate work");
+  });
+
 }
