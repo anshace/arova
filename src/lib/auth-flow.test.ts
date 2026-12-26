@@ -20,10 +20,10 @@ const provider: AuthProvider = {
 };
 const endpoints: Endpoints = { authorize: "https://issuer.test/authorize", token: "https://issuer.test/token", jwks: "https://issuer.test/jwks" };
 
-function signToken(claims: Record<string, unknown>, opts: { kid?: string; alg?: string; tamper?: boolean } = {}): string {
+function signToken(claims: Record<string, unknown> | string, opts: { kid?: string; alg?: string; tamper?: boolean } = {}): string {
   const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const header = b64({ alg: opts.alg ?? "RS256", typ: "JWT", kid: opts.kid ?? KID });
-  const payload = b64(claims);
+  const payload = typeof claims === "string" ? Buffer.from(claims).toString("base64url") : b64(claims);
   const signer = createSign("RSA-SHA256");
   signer.update(`${header}.${payload}`, "ascii");
   let sig = signer.sign(keys.privateKey).toString("base64url");
@@ -97,6 +97,25 @@ test("verifyIdToken: a real RS256 signature against the issuer's JWKS passes; ev
 
   const algNone = await verifyIdToken(`${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(JSON.stringify(goodClaims())).toString("base64url")}.`, provider, { jwks: endpoints.jwks }, deps);
   assert.ok("error" in algNone, "alg:none is refused before any key lookup");
+});
+
+test("verifyIdToken requires a finite numeric expiration and refuses the exact expiry boundary", async () => {
+  const deps = { fetchImpl: fetchWith({ "https://issuer.test/jwks": { keys: [{ kid: KID, kty: "RSA", n: jwk.n, e: jwk.e }] } }) };
+  const now = 1_800_000_000;
+  const opts = { jwks: endpoints.jwks, now };
+  const withoutExpiry: Record<string, unknown> = goodClaims();
+  delete withoutExpiry.exp;
+  for (const claims of [withoutExpiry, { ...withoutExpiry, exp: String(now + 60) }, { ...withoutExpiry, exp: null },
+    JSON.stringify(withoutExpiry).slice(0, -1) + ',"exp":1e400}']) {
+    const result = await verifyIdToken(signToken(claims), provider, opts, deps);
+    assert.ok("error" in result && /valid expiration time/.test(result.error));
+  }
+  for (const exp of [now - 1, now]) {
+    const result = await verifyIdToken(signToken({ ...withoutExpiry, exp }), provider, opts, deps);
+    assert.ok("error" in result && /expired/.test(result.error));
+  }
+  const valid = await verifyIdToken(signToken({ ...withoutExpiry, exp: now + 60 }), provider, opts, deps);
+  assert.ok("claims" in valid);
 });
 
 test("exchangeCode: the verifier and secret go in the body, and a response without an ID token is refused", async () => {
