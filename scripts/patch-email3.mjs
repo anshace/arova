@@ -35,12 +35,6 @@ g = g.replace(
                 ? <>
                   {null}`
 );
-g = g.replace(
-  `<div className="field"><label htmlFor="ch-target">Chat id</label><input id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel's inbound token when you call setWebhook.</span></div>
-                  <div className="field"><label htmlFor="ch-cred">Bot token (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">Seal the bot token in the vault first; the row stores only the label.</span></div>`,
-  `<div className="field"><label htmlFor="ch-target">Chat id</label><input id="ch-target" placeholder="-1001234567890 or @channelname" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">A numeric chat id or @channelname. Set the webhook secret to this channel's inbound token when you call setWebhook.</span></div>
-                  <div className="field"><label htmlFor="ch-cred">Bot token (vault)</label><select id="ch-cred" value={channelForm.credentialLabel} onChange={e => setChannelForm({ ...channelForm, credentialLabel: e.target.value })}><option value="">Choose a vault credential…</option>{data.credentials.map(c => <option key={c.id} value={c.label}>{c.label}</option>)}</select><span className="hint">Seal the bot token in the vault first; the row stores only the label.</span></div>`
-);
 // add the email branch after the telegram ternary's alternative
 g = g.replace(
   `: <div className="field"><label htmlFor="ch-target">Target URL</label><input id="ch-target" type="url" placeholder="https://hooks.slack.com/services/…" value={channelForm.target} onChange={e => setChannelForm({ ...channelForm, target: e.target.value })} /><span className="hint">https only, public address, no credentials in the URL. Slack and Teams incoming webhooks work as-is.</span></div>}`,

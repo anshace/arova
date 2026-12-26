@@ -28,10 +28,6 @@ a = a.replace(anchor, `  } else if (action === "resendFromMessage") {
     await db.insert(messages).values({ workspaceId, agentId: agent.id, role: "assistant", ...reply });
     result = { reply, branchedId: branched.id };
   } else if (action === "promoteRunToEval") {`);
-// imports needed: buildReply + recentTurns already imported? check
-if (!a.includes("buildReply, streamReply")) {
-  a = a.replace("import { buildReply, streamReply } from \"@/lib/chat-runner\";", "import { buildReply, streamReply } from \"@/lib/chat-runner\";");
-}
 writeFileSync("src/lib/board-actions.ts", a);
 console.log("resend action added");
 
