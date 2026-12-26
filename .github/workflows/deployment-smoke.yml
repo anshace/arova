@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/deployment-smoke.yml"
       - "scripts/deployment-smoke.sh"
+      - "scripts/local-quickstart-smoke.sh"
       - "scripts/fixtures/**"
       - ".dockerignore"
       - "deploy/**"
@@ -57,9 +58,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify environment files stay outside the Docker build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d "$RUNNER_TEMP/arova-build-context.XXXXXXXX")"
+          trap 'rm -rf "$fixture"' EXIT
+          context="$fixture/context"
+          mkdir -p "$context/nested/deep"
+          cp .dockerignore "$context/.dockerignore"
+          printf 'FROM scratch\nCOPY . /checked/\n' > "$context/Dockerfile"
+          files=(.env .env.local .env.production .env.production.local .env.example
+            nested/.env nested/.env.test nested/deep/.env.development.local)
+          for file in "${files[@]}"; do
+            printf 'SYNTHETIC_FIXTURE=placeholder\n' > "$context/$file"
+          done
+          touch "$context/ordinary.txt" "$context/nested/deep/ordinary.txt"
+          docker buildx build --file "$context/Dockerfile" --output "type=local,dest=$fixture/result" "$context"
+          for file in "${files[@]}"; do
+            test ! -e "$fixture/result/checked/$file"
+          done
+          test -f "$fixture/result/checked/ordinary.txt"
+          test -f "$fixture/result/checked/nested/deep/ordinary.txt"
+          echo "PASS actual Docker context excludes synthetic environment files"
       - name: Build and exercise a disposable Compose deployment
         shell: bash
         run: bash scripts/deployment-smoke.sh
+      - name: Exercise the documented local quickstart
+        shell: bash
+        run: bash scripts/local-quickstart-smoke.sh
       - name: Check the runtime image footprint
         shell: bash
         env:
