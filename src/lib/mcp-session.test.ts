@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mcpCallTool, mcpDiscoverTools, mcpEndpointFromConfig, openMcpInvocation } from "./mcp.ts";
+import { advertisedSessionReads, modelSessionGrant } from "./model-mcp-grant.ts";
 import { normaliseCapabilities } from "./tools.ts";
 
 const base = { url:"https://session.example.invalid/mcp",ephemeralSession:true as const };
@@ -159,5 +160,41 @@ test("discovery and successful text omit exact echoed session handles and bearer
     assert.deepEqual(catalog.tools.map(t=>t.name),["lookup"]);assert.doesNotMatch(JSON.stringify(catalog.tools),/opaque-fixture|synthetic-private/);
     const output=await catalog.call("lookup",{},seat);assert.equal(output,"done [redacted] [redacted] [redacted]");
     await catalog.close();
+  });
+});
+
+test("session model authorization is a separate literal HTTP-only opt-in", () => {
+  const server={name:"fixture",transport:"http",url:base.url};
+  const normalize=(opts:Record<string,unknown>)=>normaliseCapabilities({mcpServers:[{...server,...opts}]}).mcpServers[0];
+  assert.equal(normalize({ephemeralSession:true}).modelSession,undefined);
+  assert.equal(normalize({modelSession:true}).modelSession,undefined);
+  assert.equal(normalize({ephemeralSession:true,modelSession:"true"}).modelSession,undefined);
+  assert.equal(normalize({ephemeralSession:true,modelSession:true,transport:"stdio"}).modelSession,undefined);
+  assert.equal(normalize({ephemeralSession:true,modelSession:true}).modelSession,true);
+});
+test("a session model roster offers only unique unambiguous reads",()=>{
+  const t={name:"a",description:"a",source:"mcp",risk:"READ" as const};
+  assert.deepEqual(advertisedSessionReads([t,{...t,name:"b"},{...t,name:"b",risk:"WRITE"},{...t,name:"c",risk:"EXTERNAL"}]),[t]);
+});
+test("model grant cannot reopen after a possibly dispatched call failed",async()=>{
+  await simulate("expired",async f=>{
+    const grant=modelSessionGrant(base,undefined,scope("w","seat"));
+    const owner=scope("w","seat");
+    await assert.rejects(grant.open(scope("other","seat")),/another scope/);
+    assert.equal(f.wires.length,0);
+    const discovery=await grant.open(owner); await discovery.close();
+    const fresh=await grant.open(owner);
+    await assert.rejects(grant.call(fresh,"lookup",{},scope("w","other")),/another scope/);
+    await assert.rejects(grant.call(fresh,"lookup",{},owner),/404/);
+    await fresh.close(); await assert.rejects(grant.open(owner),/no longer available/);
+    assert.equal(f.wires.filter(r=>r.method==="tools/call").length,1);
+    assert.equal(f.wires.filter(r=>r.method==="initialize").length,2);
+  });
+});
+test("revocation during initialization sends no notification, catalog or cleanup with the retired grant",async()=>{
+  await simulate("ok",async f=>{
+    const grant=modelSessionGrant(base,"Bearer credential",scope("w","seat",async()=>f.wires.length===0));
+    await assert.rejects(grant.open(scope("w","seat")),/authorization changed/);
+    assert.deepEqual(f.wires.map(r=>r.method),["initialize"]);
   });
 });

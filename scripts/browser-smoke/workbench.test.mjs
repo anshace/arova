@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
+import { assertBoardPolling } from "../fixtures/board-polling-smoke.mjs";
 import { approvalFocusCases, assertApprovalFocus } from "../fixtures/approval-focus-smoke.mjs";
 import { assertLegacyDialogs } from "../fixtures/legacy-dialog-smoke.mjs";
 import { assertWorkbenchAccess } from "../fixtures/workbench-access-smoke.mjs";
@@ -168,6 +169,268 @@ test("Workbench Chromium smoke (built client, synthetic same-origin APIs, no ext
     args: ["--disable-background-networking", "--disable-dev-shm-usage"],
   });
   t.after(() => browser.close());
+
+  await t.test("due and upcoming routine labels use the last server observation, not a skewed client clock", async t => {
+    const board = boardFixture();
+    board.routines = ["Past check", "Future check"].map((name, i) => ({ id: `routine-${i}`, agentId: "desk", name, description: "Fixture", schedule: "Every day at 8:00 AM", timezone: "UTC", enabled: true, lastRunAt: null, nextRunAt: i ? "2026-01-02T12:10:00Z" : "2026-01-02T11:50:00Z", lastStatus: null, failStreak: 0 }));
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    await page.clock.install({ time: new Date("2026-02-01T12:00:00Z") });
+    await page.goto(url);
+    const toggle = page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name: "Activity record", exact: true });
+    if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
+    await shown(page.getByText("Past check is due", { exact: true }));
+    const upcoming = page.locator(".board-sec").filter({ has: page.getByText("Upcoming", { exact: true }) });
+    await shown(upcoming.getByText("Future check", { exact: true }));
+    assert.match(await upcoming.textContent(), /in 10m/);
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("adaptive polling cadence, visibility and decision fencing", async t => {
+    const board = boardFixture();
+    const { page, url } = await openFixture(t, browser, appPort, 1280, { board });
+    await assertBoardPolling(page, url, board);
+  });
+
+  for (const [kind, status] of [["seat", 200], ["team", 401]]) {
+    await t.test(`pre-turn board refresh cannot replace a completed ${kind} turn (${status})`, async t => {
+      const board = boardFixture();
+      if (kind === "team") {
+        board.teams = [{ id: "fixtures", name: "Fixture Team", brief: "Synthetic", leadAgentId: "desk", creatorAgentId: null, createdAt: syntheticDate }];
+        board.agents[0].teamId = "fixtures";
+        board.agents[0].provider = "fixture";
+        board.profiles = [{ name: "fixture", label: "Synthetic model", model: "fixture", configured: true, builtIn: false, maxContextTokens: 8192, modelPinned: true }];
+        board.modelConfigured = true;
+        board.providers = { fixture: true };
+      }
+      const stale = structuredClone(board);
+      const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board, onAction: (_, res, body) => {
+        assert.equal(body.action, kind === "seat" ? "sendMessage" : "briefOrg");
+        const subject = kind === "seat" ? { agentId: "desk", teamId: null } : { agentId: null, teamId: "fixtures" };
+        board.messages.push(message("finished-answer", "Completed reply survives refresh.", subject));
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+        sendFrame(res, { type: "end", board });
+        res.end();
+      } });
+      await page.goto(url);
+      const nav = page.getByRole("navigation", { name: "Sections" });
+      const toggle = nav.getByRole("button", { name: "Activity record", exact: true });
+      if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
+      await nav.getByRole("button", { name: "Agents", exact: true }).click();
+      const composer = kind === "seat" ? await activateSeat(page, "Desk") : page.getByRole("textbox", { name: "Brief Desk", exact: true });
+      if (kind === "team") await page.getByRole("button", { name: "Open the Fixture Team channel" }).click();
+      // Hold a snapshot taken before the turn until the terminal board has rendered.
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      let began;
+      const requested = new Promise(resolve => { began = resolve; });
+      await page.route("**/api/board", async route => {
+        if (route.request().method() !== "GET") return route.fallback();
+        began(); await held;
+        return route.fulfill({ status, json: status === 401 ? { code: "SIGN_IN_REQUIRED", providers: [] } : stale });
+      });
+      await page.getByRole("button", { name: "Refresh activity" }).click();
+      await requested;
+      await composer.fill("Synthetic finished turn.");
+      await page.getByRole("button", { name: kind === "seat" ? "Send message" : "Brief the organisation", exact: true }).press("Enter");
+      const answer = page.getByText("Completed reply survives refresh.", { exact: true });
+      await shown(answer);
+      assert.equal(requests.length, 1);
+      const responded = page.waitForResponse(r => r.request().method() === "GET" && r.url().endsWith("/api/board"));
+      // Wait for both fetch resolution and JSON/React processing, not just for request dispatch.
+      release(); await (await responded).finished();
+      await page.waitForTimeout(350);
+      assert.equal(await answer.isVisible(), true);
+      assert.equal(await page.getByRole("heading", { name: "Sign in to Arova" }).count(), 0);
+    });
+  }
+
+  for (const role of ["viewer", "owner"]) {
+    await t.test(`saved history search, paging, exact older record, role and context fence (${role})`, async t => {
+      const board = boardFixture({ twoSeats: true });
+      board.identity.signedIn.role = role;
+      const id = board.agents[0].id = "22222222-2222-4222-8222-222222222222";
+      board.agents[1].id = "33333333-3333-4333-8333-333333333333";
+      const recordId = "44444444-4444-4444-8444-444444444444";
+      const cursor = "55555555-5555-4555-8555-555555555555";
+      const { page, url, requests } = await openFixture(t, browser, appPort, role === "viewer" ? 390 : 1280, { board });
+      let delayed;
+      let seen;
+      const pending = new Promise(resolve => { seen = resolve; });
+      const pause = new Promise(resolve => { delayed = resolve; });
+      const read = [];
+      await page.route("**/api/history/search", async route => {
+        const request = route.request();
+        assert.equal(request.method(), "POST");
+        assert.equal(request.headers()["x-arova-workspace"], board.workspace.id);
+        assert.match(request.headers()["content-type"], /^application\/x-www-form-urlencoded/);
+        const input = Object.fromEntries(new URLSearchParams(request.postData()));
+        read.push(input); assert.equal(input.kind, "seat"); assert.equal(input.subjectId, id);
+        if (input.q === "late reply") {
+          seen(); await pause;
+          return route.fulfill({ json: { workspaceId: board.workspace.id, matches: [{ id: recordId, author: "Assistant", createdAt: syntheticDate, snippet: "Old context must not appear" }], scanned: 1, next: null } }).catch(() => {});
+        }
+        if (input.q === "scope mismatch") return route.fulfill({ json: { workspaceId: "foreign", matches: [{ id: recordId, author: "Assistant", createdAt: syntheticDate, snippet: "Foreign result" }], scanned: 1, next: null } });
+        if (input.recordId) {
+          assert.equal(input.recordId, recordId);
+          return route.fulfill({ json: { workspaceId: board.workspace.id, record: { id: recordId, createdAt: syntheticDate, author: "Assistant", text: input.offset === "8192" ? "Later saved chunk" : "Older stored answer — outside the loaded window", nextOffset: input.offset === "8192" ? null : 8192 } } });
+        }
+        assert.equal(input.q, "needle & literal");
+        return route.fulfill({ json: { workspaceId: board.workspace.id, matches: input.beforeId === cursor ? [{ id: recordId, author: "Assistant", createdAt: syntheticDate, snippet: "A match in older saved history" }] : [], scanned: input.beforeId ? 1 : 64, next: input.beforeId ? null : cursor } });
+      });
+      await page.goto(url);
+      await page.getByRole("navigation", { name: "Sections" }).waitFor();
+      const nav = page.getByRole("navigation", { name: "Sections" });
+      const menu = page.getByRole("button", { name: "Open the section menu" });
+      if (await menu.isVisible() && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+      await nav.getByRole("button", { name: "Agents", exact: true }).click();
+      await page.locator("#section-panel").getByRole("button", { name: /Desk/ }).first().click();
+      const composer = page.getByRole("textbox", { name: "Message Desk", exact: true });
+      if (role === "owner") await composer.fill("Unsent draft must survive");
+      await page.getByText("Search saved conversation", { exact: true }).click();
+      const query = page.getByRole("textbox", { name: "Search saved history" });
+      await query.fill("needle & literal"); await query.press("Enter");
+      await shown(page.getByText("No matches in this page of saved records.", { exact: true }));
+      await page.getByRole("button", { name: "Search earlier records" }).click();
+      await shown(page.getByText("A match in older saved history", { exact: true }));
+      await page.getByRole("button", { name: /Open saved record/ }).click();
+      await shown(page.getByText("Older stored answer — outside the loaded window", { exact: true }));
+      await page.getByRole("button", { name: "Read next portion" }).click();
+      await shown(page.getByText("Later saved chunk", { exact: true }));
+      assert.equal(read.length, 4);
+      assert.equal(requests.length, 0, "history search cannot issue board mutations");
+      if (role === "owner") assert.equal(await composer.inputValue(), "Unsent draft must survive");
+      await query.fill("scope mismatch"); await query.press("Enter");
+      await shown(page.getByText("Saved history could not be read. Refresh or try again.", { exact: true }));
+      assert.equal(await page.getByText("Foreign result").count(), 0);
+      await query.fill("late reply"); await query.press("Enter"); await pending;
+      if (await menu.isVisible() && await menu.getAttribute("aria-expanded") !== "true") await menu.click();
+      await page.locator("#section-panel").getByRole("button", { name: /Studio/ }).first().click();
+      delayed();
+      await page.getByText("Search saved conversation", { exact: true }).click();
+      assert.equal(await page.getByRole("textbox", { name: "Search saved history" }).inputValue(), "");
+      assert.equal(await page.getByText("Old context must not appear").count(), 0);
+      await noOverflow(page);
+    });
+  }
+
+  await t.test("saved history search stays in the selected organisation", async t => {
+    const board = boardFixture();
+    const teamId = "66666666-6666-4666-8666-666666666666";
+    board.teams = [{ id: teamId, name: "Fixture Team", brief: "Synthetic", leadAgentId: "desk", creatorAgentId: null, createdAt: syntheticDate }];
+    board.agents[0].teamId = teamId;
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    await page.route("**/api/history/search", async route => {
+      assert.equal(route.request().headers()["x-arova-workspace"], board.workspace.id);
+      assert.deepEqual(Object.fromEntries(new URLSearchParams(route.request().postData())), { kind: "team", subjectId: teamId, q: "fixture" });
+      await route.fulfill({ json: { workspaceId: board.workspace.id, matches: [], scanned: 0, next: null } });
+    });
+    await page.goto(url);
+    await page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name: "Agents", exact: true }).click();
+    await page.getByRole("button", { name: "Open the Fixture Team channel" }).click();
+    await page.getByText("Search saved conversation", { exact: true }).click();
+    const query = page.getByRole("textbox", { name: "Search saved history" });
+    await query.fill("fixture"); await query.press("Enter");
+    await shown(page.getByText("No matches in this page of saved records.", { exact: true }));
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("research edit and source state reset on a different project", async t => {
+    const board = boardFixture();
+    board.research.projects = ["First", "Second"].map((name, i) => ({ id: `project-${i}`, name, question: `${name} question`, status: "ACTIVE", agentId: null, teamId: null, createdAt: syntheticDate, updatedAt: syntheticDate, sourceCount: 0, findingCount: 0 }));
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    await page.goto(url);
+    await page.getByRole("navigation", { name: "Sections" }).getByRole("button", { name: "Research", exact: true }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.locator("#rp-name").fill("Unsent first-project edit");
+    await page.locator("#src-url").fill("https://example.invalid/first");
+    await page.locator("#section-panel").getByRole("button", { name: /Second/ }).click();
+    assert.equal(await page.locator("#rp-name").count(), 0);
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    assert.equal(await page.locator("#rp-name").inputValue(), "Second");
+    assert.equal(await page.locator("#src-url").inputValue(), "");
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("conversation change stops synthetic microphone and preserves unsent draft", async t => {
+    const board = boardFixture({ twoSeats: true });
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    await page.addInitScript(() => {
+      window.fixtureMicrophone = { stopped: 0, started: 0 };
+      Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => { window.fixtureMicrophone.stopped++; } }] }) } });
+      window.MediaRecorder = class {
+        state = "inactive";
+        start() { this.state = "recording"; window.fixtureMicrophone.started++; }
+        stop() { this.state = "inactive"; this.onstop?.(); }
+      };
+    });
+    await page.goto(url);
+    const composer = await activateSeat(page, "Desk");
+    await composer.fill("Draft preserved across seats");
+    await page.getByTitle("Dictate — the transcript lands in the draft box for review").click();
+    await page.waitForFunction(() => window.fixtureMicrophone.started === 1);
+    await activateSeat(page, "Studio");
+    await page.waitForFunction(() => window.fixtureMicrophone.stopped === 1);
+    await activateSeat(page, "Desk");
+    assert.equal(await composer.inputValue(), "Draft preserved across seats");
+    assert.equal(await page.getByTitle("Stop dictation").count(), 0);
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("sign-in redirect notice survives hydration, then is removed from the URL", async t => {
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { signIn: true });
+    const detail = "This synthetic identity was refused.";
+    await page.goto(`${url}?auth=${encodeURIComponent(detail)}`);
+    await shown(page.getByRole("heading", { name: "Sign in to Arova" }));
+    await shown(page.getByText(detail, { exact: true }));
+    await page.waitForURL(url);
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("initial board restores only a valid remembered seat; first visit stays on Overview", async t => {
+    const board = boardFixture({ twoSeats: true });
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    await page.addInitScript(() => { localStorage.setItem("arova.lastAgent", location.search.includes("foreign") ? "not-a-seat-in-this-workspace" : "studio"); });
+    await page.goto(url);
+    await shown(page.getByRole("textbox", { name: "Message Studio", exact: true }));
+    assert.equal(await page.getByRole("textbox", { name: "Message Desk", exact: true }).count(), 0);
+    // A saved ID from another workspace, not present in this board, is ignored.
+    await page.goto(`${url}?foreign=1`);
+    await shown(page.getByRole("heading", { name: "Overview", exact: true }).first());
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("initial board failure releases its read and manual retry opens the workspace", async t => {
+    const board = boardFixture();
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board });
+    let reads = 0;
+    await page.route("**/api/board", route => {
+      assert.equal(route.request().method(), "GET");
+      return ++reads === 1 ? route.fulfill({ status: 503, json: { error: "Fixture unavailable" } }) : route.fulfill({ json: board });
+    });
+    await page.goto(url);
+    await shown(page.getByText("Arova could not open", { exact: true }));
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await shown(page.getByRole("navigation", { name: "Sections" }));
+    assert.equal(reads, 2);
+    assert.equal(requests.length, 0);
+  });
+
+  await t.test("stored organisation proposal renders without side effects and passes its scoped decision only on click", async t => {
+    const board = boardFixture();
+    const members = [{ name: "Fixture adviser", role: "Adviser", instructions: "Synthetic only", reportsTo: null }];
+    board.messages.push({ ...message("proposal", "Proposed organisation", { agentId: "desk", teamId: null }, { agents: members, team: "Fixture Org", brief: "Synthetic brief" }), kind: "org_proposal" });
+    const { page, url, requests } = await openFixture(t, browser, appPort, 1280, { board, onAction: (_, res, body) => {
+      assert.deepEqual(body, { action: "createOrg", team: "Fixture Org", brief: "Synthetic brief", members, provider: "local", managerId: "desk", onBehalfOf: "desk" });
+      return json(res, { ok: true, board });
+    } });
+    await page.goto(url);
+    const create = page.getByRole("button", { name: "Create 1 seats", exact: true });
+    await shown(create);
+    assert.equal(requests.length, 0);
+    await create.click();
+    await shown(page.getByText("Fixture Org founded with 1 seats", { exact: true }));
+    assert.equal(requests.length, 1);
+  });
 
   for (const width of [320, 390, 1280]) {
     await t.test(`required sign-in gate is truthful at ${width}px`, async t => {

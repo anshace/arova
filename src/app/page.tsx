@@ -19,11 +19,13 @@ import { suiteCallCeilingWarning, suiteStopEvidence } from "@/lib/suite";
 import { AlwaysOn, type SchedulerInfo } from "./AlwaysOn";
 import { ScheduleBuilder } from "./ScheduleBuilder";
 import { ComposerAction } from "./ComposerAction";
+import { ConversationSearch } from "./ConversationSearch";
 import { RoutinePreflight } from "./RoutinePreflight";
 import { orgTree, type OrgNode } from "@/lib/org";
 import { resolveLead, summonCeiling } from "@/lib/channel";
 import { teamBriefReadiness } from "@/lib/brief-readiness";
 import { searchRegistry, type RegistryRow } from "@/lib/registry";
+import { boardPollDelay, startBoardPolling } from "@/lib/board-polling";
 import { approvalRefreshDelay } from "@/lib/approval-state";
 import { attachmentOmissionNotice } from "@/lib/portable-attachments";
 import { authenticatedRestoreAvailability, MAX_RESTORE_BYTES } from "@/lib/restore-availability";
@@ -59,7 +61,7 @@ type Capabilities = {
   toolLoop: boolean; captureMemory: boolean;
   canConsult: string[]; canHandoffTo: string[]; effort: "low" | "medium" | "high";
   maxTurns: number | null; modelParams: { temperature?: number; maxTokens?: number };
-  mcpServers: { name: string; transport: string; url?: string; credential?: string; ephemeralSession?: boolean }[]; mcpInheritance: unknown; skills: string[];
+  mcpServers: { name: string; transport: string; url?: string; credential?: string; ephemeralSession?: boolean; modelSession?: boolean }[]; mcpInheritance: unknown; skills: string[];
 };
 type Team = { id: string; name: string; brief: string; createdAt: string; leadAgentId: string | null; creatorAgentId: string | null };
 /** What an organisation recorded. Scoped to its team, authored by a seat or by the human. */
@@ -125,7 +127,7 @@ const clock = (s: string) => new Date(s).toLocaleTimeString("en-US", { hour: "nu
 const stamp = (s: string) => `${new Date(s).toLocaleDateString("en-US", { month: "2-digit", day: "2-digit" })} ${new Date(s).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })}`;
 const dayLabel = (s: string) => new Date(s).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
 const ago = (s: string) => { const ms = Date.now() - new Date(s).getTime(); if (ms < 6e4) return "now"; if (ms < 36e5) return `${Math.floor(ms / 6e4)}m`; if (ms < 864e5) return `${Math.floor(ms / 36e5)}h`; return `${Math.floor(ms / 864e5)}d`; };
-const agoTo = (s: string) => { const ms = new Date(s).getTime() - Date.now(); if (ms < 6e4) return "1m"; if (ms < 36e5) return `${Math.floor(ms / 6e4)}m`; if (ms < 864e5) return `${Math.floor(ms / 36e5)}h`; return `${Math.floor(ms / 864e5)}d`; };
+const agoTo = (s: string, now: number) => { const ms = new Date(s).getTime() - now; if (ms < 6e4) return "1m"; if (ms < 36e5) return `${Math.floor(ms / 6e4)}m`; if (ms < 864e5) return `${Math.floor(ms / 36e5)}h`; return `${Math.floor(ms / 864e5)}d`; };
 /** The server's own budgeting rule, so the figure on screen means the same thing as the one in the code. */
 const est = (s: string) => Math.ceil(s.length / 4);
 
@@ -237,7 +239,71 @@ function CopyBtn({ text, label }: { text: string; label: string }) {
   }} aria-label={label}><Check size={12} style={{ opacity: done ? 1 : 0 }} />{done ? "copied" : <><Copy size={12} />{label}</>}</button>;
 }
 
+/** These proposal rows are render-only; the parent supplies the event action that owns
+ * the current turn/board refs. No proposal decision is run while building the message tree. */
+function MessageProposalActions({ m, agent, data, writeBlocked, busy, onAction }: {
+  m: Message; agent: Agent; data: Board; writeBlocked: boolean; busy: boolean;
+  onAction: (action: string, payload?: Record<string, unknown>, say?: string) => Promise<unknown>;
+}) {
+  return <>
+    {m.kind === "org_proposal" && <div className="team-card">
+      {(() => {
+        const seats = (m.metadata?.agents as Seat[] ?? []).filter(x => x && x.name);
+        const team = String(m.metadata?.team ?? "New organisation");
+        return <>
+          <div className="team-card-head"><span className="mark"><Network size={13} /></span><div><strong>{team}</strong><span>{seats.length} seats · nothing created yet · they would report to {agent.name}</span></div></div>
+          <div className="org-chart">{orgTree(seats).map(node => <OrgBranch key={node.name} node={node} depth={0} />)}</div>
+          <div className="team-card-foot">
+            <span>Confirm and every seat exists inside one organisation, able to ask any other seat in it. The top of the chart becomes the lead you brief, and its summons post in that channel.</span>
+            <button className="primary" disabled={writeBlocked || busy} onClick={() => onAction("createOrg", { team, brief: String(m.metadata?.brief ?? ""), members: seats, provider: agent.provider, managerId: agent.id, onBehalfOf: agent.id }, `${team} founded with ${seats.length} seats`)}>Create {seats.length} seats<ArrowRight size={14} /></button>
+          </div>
+        </>;
+      })()}
+    </div>}
+    {m.kind === "team_proposal" && <div className="team-card">
+      <div className="team-card-head"><span className="mark"><Users size={13} /></span><div><strong>{String(m.metadata?.team ?? "New team")}</strong><span>{(m.metadata?.agents as { name: string; role: string }[] ?? []).length} teammates · nothing created yet</span></div></div>
+      <ul className="team-roster">{(m.metadata?.agents as { name: string; role: string; instructions: string }[] ?? []).map(a => <li key={a.name}><b>{a.name}</b><span>{a.role}</span><em>{a.instructions}</em></li>)}</ul>
+      <div className="team-card-foot">
+        <span>They will be able to consult each other on your next question.</span>
+        <button className="primary" disabled={writeBlocked || busy} onClick={() => onAction("createTeam", { team: String(m.metadata?.team ?? "New team"), agents: m.metadata?.agents ?? [], provider: agent.provider, onBehalfOf: agent.id }, "Team created")}>Create team<ArrowRight size={14} /></button>
+      </div>
+    </div>}
+    {m.metadata?.handoffFrom ? <div className="consult">
+      <div className="consult-head"><ArrowLeft size={13} /><span><b>{String(m.metadata.handoffFrom)}</b> handed this turn to <b>{String(m.metadata?.authoredByName ?? agent.name)}</b></span><time className="mono">{clock(m.createdAt)}</time></div>
+      <p className="consult-q">{String(m.metadata?.reason ?? "")}</p>
+    </div> : null}
+    {m.kind === "approval_request" ? (() => {
+      const approval = data.approvals.find(a => a.id === String(m.metadata?.approvalId));
+      const pending = approval?.status === "PENDING" && !approval.detail.startsWith("Sample approval");
+      return <div className="propose">
+        <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
+        {pending && approval ? <span className="propose-actions"><button disabled={writeBlocked} className="ghost" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void onAction("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button disabled={writeBlocked} className="primary" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void onAction("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
+          : <span className="hint" id={`approval-message-${m.id}`} tabIndex={-1}>{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
+      </div>;
+    })() : null}
+    {m.kind === "routine_proposal" && <div className="propose">
+      <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span>
+        <RoutinePreflight compact seat={agent} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
+      <button className="primary" disabled={writeBlocked || busy} onClick={() => onAction("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>
+    </div>}
+  </>;
+}
+
 const ReadOnlyWorkspace = createContext(true);
+// A same-document origin is immutable; use the server snapshot during hydration.
+const subscribeOrigin = () => () => {};
+const browserOrigin = () => window.location.origin;
+const serverOrigin = () => "";
+const browserBootEvent = "arova:browser-boot-state";
+const subscribeBrowserBoot = (notify: () => void) => {
+  for (const event of ["storage", "popstate", browserBootEvent]) window.addEventListener(event, notify);
+  return () => { for (const event of ["storage", "popstate", browserBootEvent]) window.removeEventListener(event, notify); };
+};
+const redirectAuthNotice = () => new URLSearchParams(window.location.search).get("auth") ?? "";
+const rememberedSeat = () => {
+  try { return window.localStorage.getItem("arova.lastAgent") ?? ""; }
+  catch { return ""; }
+};
 
 export default function Workbench() {
   const [data, setData] = useState<Board | null>(null);
@@ -300,10 +366,11 @@ export default function Workbench() {
     invalidateTurnRequest(turnRequest.current, origin);
     setDraftSession(session => invalidateDraftSession(session, origin));
   }, []);
+  const { scope: draftScope, generation: draftGeneration } = draftSession;
   useEffect(() => {
     const request = turnRequest.current;
-    if (request && (scope !== draftSession.scope || !sameEpoch(request.origin.address, draftSession))) invalidateTurnRequest(request);
-  }, [scope, draftSession.scope, draftSession.generation]);
+    if (request && (scope !== draftScope || !sameEpoch(request.origin.address, { scope: draftScope, generation: draftGeneration }))) invalidateTurnRequest(request);
+  }, [scope, draftScope, draftGeneration]);
   const [toast, setToast] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [rail, setRail] = useState(false);
@@ -367,7 +434,17 @@ export default function Workbench() {
     } catch { setToast("Push was refused by the browser or is unavailable."); }
   };
   const [retentionForm, setRetentionForm] = useState<RetentionForm>({ events: "", usage: "" });
-  const [dictating, setDictating] = useState(false);
+  const [retentionScope, setRetentionScope] = useState<string | null>(null);
+  // Keep an unsaved retention edit across polls, never across workspace/account changes.
+  if (retentionScope !== scope) {
+    setRetentionScope(scope);
+    setRetentionForm(data ? retentionFormValues(data.workspace.retentionEventsDays, data.workspace.retentionUsageDays) : { events: "", usage: "" });
+  }
+  const [recordingAddress, setRecordingAddress] = useState<DraftAddress | null>(null);
+  const dictating = !!(recordingAddress && canCompose && draftAddress && sameEpoch(recordingAddress, draftAddress) && recordingAddress.key === draftAddress.key);
+  // Recording state, like drafts, is addressed to a specific conversation. Stop showing it
+  // immediately on a context change; the layout cleanup independently stops the tracks.
+  if (recordingAddress && !dictating) setRecordingAddress(null);
   const dictationRef = useRef<{ address: DraftAddress; stream: MediaStream | null; recorder: MediaRecorder | null } | null>(null);
   const dictationContext = useRef({ allowed: canCompose, epoch: { scope: draftSession.scope, generation: draftSession.generation } });
   const discardCapture = useCallback(() => {
@@ -389,7 +466,6 @@ export default function Workbench() {
     // A recorder must never remain active behind a read-only or different conversation.
     if (capture && (!canCompose || !draftAddress || !sameEpoch(capture.address, draftAddress) || capture.address.key !== draftAddress.key)) {
       discardCapture();
-      setDictating(false);
     }
   });
   useEffect(() => () => discardCapture(), [discardCapture]);
@@ -400,14 +476,14 @@ export default function Workbench() {
     const previous = dictationRef.current;
     if (previous) {
       if (previous.recorder && previous.recorder.state !== "inactive") {
-        try { previous.recorder.stop(); } catch { discardCapture(); setDictating(false); }
-      } else { discardCapture(); setDictating(false); }
+        try { previous.recorder.stop(); } catch { discardCapture(); setRecordingAddress(null); }
+      } else { discardCapture(); setRecordingAddress(null); }
       return;
     }
     const address = draftAddress;
     const capture = { address, stream: null as MediaStream | null, recorder: null as MediaRecorder | null };
     dictationRef.current = capture;
-    setDictating(true); // the permission request itself can be cancelled
+    setRecordingAddress(address); // the permission request itself can be cancelled
     const currentSession = () => dictationContext.current.allowed && sameEpoch(address, dictationContext.current.epoch);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -419,13 +495,13 @@ export default function Workbench() {
       recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
       recorder.onerror = () => {
         if (dictationRef.current !== capture) return;
-        discardCapture(); setDictating(false); setToast("The microphone recording failed.");
+        discardCapture(); setRecordingAddress(null); setToast("The microphone recording failed.");
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach(track => track.stop());
         if (dictationRef.current !== capture) return;
         dictationRef.current = null;
-        setDictating(false);
+        setRecordingAddress(null);
         if (!currentSession()) return;
         const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
         const form = new FormData();
@@ -442,11 +518,10 @@ export default function Workbench() {
     } catch {
       if (dictationRef.current !== capture) return;
       discardCapture();
-      setDictating(false);
+      setRecordingAddress(null);
       setToast("The microphone is not available in this browser or was refused.");
     }
   };
-  useEffect(() => { if (data) setRetentionForm(retentionFormValues(data.workspace.retentionEventsDays, data.workspace.retentionUsageDays)); }, [data?.workspace.id]);
   const [credForm, setCredForm] = useState({ label: "", kind: "api", secret: "" });
   const [skillForm, setSkillForm] = useState({ name: "", description: "", instructions: "", toolGrants: "" });
   const [mcpCheck, setMcpCheck] = useState<Record<string, { name: string; reachable: boolean; tools: { name: string; description: string; risk: string }[]; error: string | null }[]>>({});
@@ -490,13 +565,21 @@ export default function Workbench() {
   const setTriggerLabel = (label: string) => setTriggerPanel(current => current.labelContext === triggerLabelContext ? { ...current, label } : current);
   const triggerCreated = readSecretReveal(triggerPanel.reveal, triggerRevealContext);
   /** The origin is only known in the browser, so the copy line is filled after mount rather than rendered from a guess. */
-  const [origin, setOrigin] = useState("");
-  useEffect(() => { setOrigin(window.location.origin); }, []);
-  /** A sign-in refusal arrives as a redirect with the sentence; show it once, then clean the URL. */
+  const origin = useSyncExternalStore(subscribeOrigin, browserOrigin, serverOrigin);
+  /** A sign-in refusal arrives as a browser redirect. Reflect the observed URL during
+   * hydration, then remove its transient notice exactly once without a second page load. */
+  const redirectNotice = useSyncExternalStore(subscribeBrowserBoot, redirectAuthNotice, serverOrigin);
+  const [handledAuth, setHandledAuth] = useState("");
+  if (redirectNotice && redirectNotice !== handledAuth) {
+    setHandledAuth(redirectNotice);
+    setAuthNotice(redirectNotice);
+    setToast(redirectNotice);
+  }
   useEffect(() => {
-    const why = new URLSearchParams(window.location.search).get("auth");
-    if (why) { setAuthNotice(why); setToast(why); window.history.replaceState(null, "", window.location.pathname); }
-  }, []);
+    if (!redirectNotice || redirectAuthNotice() !== redirectNotice) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    window.dispatchEvent(new Event(browserBootEvent));
+  }, [redirectNotice]);
   const [atBottom, setAtBottom] = useState(true);
   const [dialog, setDialog] = useState<null | "agent" | "routine" | "team" | "research" | Run>(null);
   const [askDelete, setAskDelete] = useState<DestructiveTarget | null>(null);
@@ -534,7 +617,7 @@ export default function Workbench() {
     drawerReturnFocus.current = false;
     setActivity(false);
     setRail(true);
-  }, []);
+  }, [setActivity]);
   const closeDrawer = useCallback(() => {
     drawerInitialFocus.current = false;
     searchFocusPending.current = false;
@@ -573,14 +656,23 @@ export default function Workbench() {
   /** One key per routine while its request is in flight: a double-click is a retry, not a second run. */
   const runKeys = useRef(new Map<string, string>());
 
-  const load = useCallback(async () => {
-    if (turnRequest.current || earlierRequest.current.pending) return;
+  // One current read owns permission to install its result. Joining refresh signals
+  // avoids duplicate polls, while writes invalidate any older response already in flight.
+  const boardReadEpoch = useRef(0);
+  const pendingBoardRead = useRef<number | null>(null);
+  const load = useCallback(() => {
+    if (turnRequest.current || earlierRequest.current.pending || pendingBoardRead.current === boardReadEpoch.current) return Promise.resolve();
+    const ticket = ++boardReadEpoch.current;
+    pendingBoardRead.current = ticket;
     const historyGeneration = earlierRequest.current.generation;
-    try {
-      const r = await fetch("/api/board", { cache: "no-store" });
+    const current = () => ticket === boardReadEpoch.current && !turnRequest.current && historyGeneration === earlierRequest.current.generation;
+    // Installing data is a response callback, never synchronous work in the mount effect.
+    return fetch("/api/board", { cache: "no-store" }).then(async r => {
+      if (!current()) return;
       if (r.status === 401) {
-        clearDraftSession();
         const reason = await r.json().catch(() => null);
+        if (!current()) return;
+        clearDraftSession();
         // A locked board must not leave its previous workspace visible after session expiry.
         setData(null);
         displayedWorkspace.current = null;
@@ -594,7 +686,7 @@ export default function Workbench() {
       if (!r.ok) throw new Error(`The workspace could not be loaded (${r.status}).`);
       const j = await r.json();
       // Don't overwrite a stream or an older page loaded while this request was in flight.
-      if (turnRequest.current || historyGeneration !== earlierRequest.current.generation) return;
+      if (!current()) return;
       // A different tab may have changed this session's workspace. Keep unsent work
       // in this tab's old context; do not install another tenant's board into its form state.
       if (displayedWorkspace.current && displayedWorkspace.current !== j.workspace.id) {
@@ -605,9 +697,13 @@ export default function Workbench() {
       setSignInProviders(null);
       setAuthNotice("");
       setData(j);
-    } catch (e) { setToast(e instanceof Error ? e.message : "Could not load your workspace"); }
-    finally { setLoading(false); }
-  }, [clearDraftSession]);
+    }).catch(e => {
+      if (current()) setToast(e instanceof Error ? e.message : "Could not load your workspace");
+    }).finally(() => {
+      if (pendingBoardRead.current === ticket) pendingBoardRead.current = null;
+      if (current()) setLoading(false);
+    });
+  }, [clearDraftSession, setToast]);
 
   useEffect(() => { load(); }, [load]);
   /** New workspaces default to New York. Adopt the browser's zone once so "8:00 AM" means the reader's 8:00 AM. */
@@ -619,9 +715,18 @@ export default function Workbench() {
       void fetch("/api/board", { method: "POST", headers: { "Content-Type": "application/json", ...expectedWorkspaceHeaders(data.workspace.id) }, body: JSON.stringify({ action: "updateWorkspace", timezone: local }) }).then(() => load());
     }
   }, [data, load, writeBlocked]);
-  /** A scheduled run finishes after the page loaded, so keep looking while anything is RUNNING. */
-  const executing = !!data && (data.runs.some(r => r.status === "RUNNING") || data.routines.some(r => r.lastStatus === "RUNNING"));
-  useEffect(() => { if (!executing) return; const t = setInterval(() => { void load(); }, 5000); return () => clearInterval(t); }, [executing, load]);
+  // The server clock makes age a polling hint, never a reason to change stored status.
+  const pollDelay = data ? boardPollDelay(data.runs, data.routines, data.overview.approvalCheckedAtMs ?? NaN) : null;
+  const pollWorkspace = data?.workspace.id;
+  useEffect(() => {
+    if (pollDelay === null) return;
+    return startBoardPolling(pollDelay, {
+      visible: () => document.visibilityState === "visible",
+      listen: cb => { document.addEventListener("visibilitychange", cb); return () => document.removeEventListener("visibilitychange", cb); },
+      later: (cb, ms) => { const timer = setTimeout(cb, ms); return () => clearTimeout(timer); },
+      refresh: load,
+    });
+  }, [pollWorkspace, pollDelay, load]);
   // Refresh once at the nearest expiry even if the workspace is idle; use server time, not the browser clock.
   const approvalCheckedAtMs = data?.overview.approvalCheckedAtMs;
   const nextApprovalExpiryMs = data?.overview.nextApprovalExpiryMs;
@@ -652,7 +757,6 @@ export default function Workbench() {
   const hasBoard = !!data;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(String((e.target as HTMLElement | null)?.tagName));
       if (!modalOpen && hasBoard && e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
@@ -672,26 +776,28 @@ export default function Workbench() {
   }, [closeDrawer, compactPanel, drawerVisible, hasBoard, modalOpen, openDrawer, rail]);
 
   /** A daily driver opens where you left off, not on an overview. A first visit still gets Overview. */
+  const savedSeat = useSyncExternalStore(subscribeBrowserBoot, rememberedSeat, serverOrigin);
+  if (data?.agents.length && !agentId) {
+    const touched = [...data.messages].reverse().find(m => data.agents.some(a => a.id === m.agentId))?.agentId;
+    const next = data.agents.find(a => a.id === savedSeat)?.id ?? data.agents.find(a => a.id === touched)?.id;
+    setAgentId(next ?? data.agents[0].id);
+    // Only a remembered conversation moves the opening screen; no history means Overview is the honest start.
+    if (next) setPane(null);
+  }
   useEffect(() => {
-    if (!data?.agents.length) return;
-    if (!agentId) {
-      const saved = localStorage.getItem("arova.lastAgent");
-      const touched = [...data.messages].reverse().find(m => data.agents.some(a => a.id === m.agentId))?.agentId;
-      const next = data.agents.find(a => a.id === saved)?.id ?? data.agents.find(a => a.id === touched)?.id;
-      setAgentId(next ?? data.agents[0].id);
-      // Only a remembered conversation moves the opening screen; no history means Overview is the honest start.
-      if (next) setPane(null);
-    }
-  }, [data, agentId]);
-  useEffect(() => { if (agentId) localStorage.setItem("arova.lastAgent", agentId); }, [agentId]);
+    if (!agentId) return;
+    try {
+      window.localStorage.setItem("arova.lastAgent", agentId);
+      window.dispatchEvent(new Event(browserBootEvent));
+    } catch { /* A browser without storage can still open the workspace. */ }
+  }, [agentId]);
   /** The eval form needs a seat before it can save; adopt the first one once, not on every poll. */
-  useEffect(() => { if (!evalForm.agentId && data?.agents.length) setEvalForm(f => ({ ...f, agentId: data.agents[0].id })); }, [data, evalForm.agentId]);
-  useEffect(() => { if (!suiteForm.agentId && data?.agents.length) setSuiteForm(f => ({ ...f, agentId: data.agents[0].id })); }, [data, suiteForm.agentId]);
-  useEffect(() => {
-    const projects = data?.research.projects ?? [];
-    if (projects.length && (!researchId || !projects.some(p => p.id === researchId))) setResearchId(projects[0].id);
-  }, [data, researchId]);
-  useEffect(() => { if (!sandboxAgent && data?.agents.length) setSandboxAgent(data.agents[0].id); }, [data, sandboxAgent]);
+  const firstSeat = data?.agents[0]?.id;
+  if (!evalForm.agentId && firstSeat) setEvalForm({ ...evalForm, agentId: firstSeat });
+  if (!suiteForm.agentId && firstSeat) setSuiteForm({ ...suiteForm, agentId: firstSeat });
+  const projects = data?.research.projects;
+  if (projects?.length && (!researchId || !projects.some(p => p.id === researchId))) setResearchId(projects[0].id);
+  if (!sandboxAgent && firstSeat) setSandboxAgent(firstSeat);
 
   async function act(action: string, payload: Record<string, unknown> = {}, say?: string) {
     if (writeBlocked || (ownerWriteBlocked && isOwnerBoardAction(action))) {
@@ -699,6 +805,7 @@ export default function Workbench() {
       return null;
     }
     if (turnRequest.current) { setToast("Let the running reply or brief finish before changing the workspace."); return null; }
+    boardReadEpoch.current += 1;
     setActionBusy(true);
     const routineKey = action === "runRoutine" ? String(payload.routineId ?? "") : "";
     if (routineKey && !runKeys.current.has(routineKey)) runKeys.current.set(routineKey, crypto.randomUUID());
@@ -709,7 +816,7 @@ export default function Workbench() {
       if (r.status === 401) clearDraftSession(draftSession);
       if (!r.ok) throw new Error(j.error || `The action failed (${r.status})`);
       // Pagination must keep pages already loaded rather than replace them with the latest window.
-      if (action !== "loadEarlier") setData(j.board);
+      if (action !== "loadEarlier") { boardReadEpoch.current += 1; setData(j.board); }
       if (say) setToast(say);
       return j;
     } catch (e) {
@@ -747,6 +854,7 @@ export default function Workbench() {
       const u = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(u.error ?? "Workspace selection failed.");
       // Reset all pane/form/draft state rather than carrying it into another authenticated tenant.
+      boardReadEpoch.current += 1;
       clearDraftSession();
       window.location.reload();
     } catch (error) { setToast(error instanceof Error ? error.message : "Workspace selection failed."); }
@@ -782,6 +890,8 @@ export default function Workbench() {
 
   function beginTurn(origin: TurnOrigin, content: string, previous: readonly Message[]): ScopedTurnRequest | null {
     if (turnRequest.current || !data) return null;
+    // A board read launched before this turn cannot replace its eventual final board.
+    boardReadEpoch.current += 1;
     const request: ScopedTurnRequest = { origin, workspaceId: data.workspace.id, controller: new AbortController(), invalidated: false };
     turnRequest.current = request;
     setLiveTurn(newLiveTurn<Message>(origin, content, previous.filter(m => m.role === "user").map(m => m.id)));
@@ -1000,9 +1110,9 @@ export default function Workbench() {
   const openChannel = (teamId: string) => { setChannelId(teamId); setPane("channel"); setMemoryOpen(false); setTriggerOpen(false); setTriggerLabel(""); setPanelOpen(true); setRail(false); };
 
   const channel = data?.teams.find(t => t.id === channelId) ?? null;
-  const channelSeats = useMemo(() => (data && channel ? data.agents.filter(a => a.teamId === channel.id) : []), [data, channel]);
+  const channelSeats = data && channel ? data.agents.filter(a => a.teamId === channel.id) : [];
   /** The same rule the server applies, imported rather than restated: the UI must not name a lead a brief would not reach. */
-  const briefLead = useMemo(() => (channel ? resolveLead(channelSeats, channel.leadAgentId) ?? null : null), [channel, channelSeats]);
+  const briefLead = channel ? resolveLead(channelSeats, channel.leadAgentId) : null;
   /** Stored posts, plus the ones this brief has already landed before the board refresh arrives —
    * deduplicated by id, because the 5s poll can deliver a post the SSE frame already showed. */
   /** The exact stored notes the server recorded as used for a reply — the block is shown, not paraphrased. */
@@ -1010,23 +1120,24 @@ export default function Workbench() {
     const ids = (metadata?.memory as { ids?: string[] } | undefined)?.ids ?? [];
     return ids.map(id => (data?.memories ?? []).find(mm => mm.id === id)).filter((mm): mm is NonNullable<typeof mm> => Boolean(mm));
   };
-  const channelFeed = useMemo(() => {    if (!data || !channel) return [];
+  const channelFeed = (() => {
+    if (!data || !channel) return [];
     const stored = data.messages.filter(m => m.teamId === channel.id);
     const known = new Set(stored.map(m => m.id));
     return [...stored, ...livePosts.filter(p => !known.has(p.id))];
-  }, [data, channel, livePosts]);
+  })();
   /** The ceiling the server will actually apply to this lead, so the bar never promises a summons it would refuse. */
   const leadCeiling = summonCeiling({ envMax: data?.limits.maxDelegations ?? 0, seatMaxTurns: briefLead?.capabilities?.maxTurns ?? null });
-  const orgMemories = useMemo(() => (data && channel ? data.memories.filter(m => m.teamId === channel.id) : []), [data, channel]);
+  const orgMemories = data && channel ? data.memories.filter(m => m.teamId === channel.id) : [];
   /** A note something newer supersedes stays listed, struck through, so a correction is visible as one. */
-  const staleMemoryIds = useMemo(() => new Set(orgMemories.map(m => m.supersedes).filter((id): id is string => !!id)), [orgMemories]);
-  const orgTriggers = useMemo(() => (data && channel ? data.triggers.filter(t => t.teamId === channel.id) : []), [data, channel]);
+  const staleMemoryIds = new Set(orgMemories.map(m => m.supersedes).filter((id): id is string => !!id));
+  const orgTriggers = data && channel ? data.triggers.filter(t => t.teamId === channel.id) : [];
 
   /** True once the server has stored the message being answered: the echo would be a duplicate. */
   const threadHasPending = hasStoredPending(activeTurn, (data?.messages ?? []).filter(m => m.agentId === activeSeatId && !m.teamId));
 
   const agent = data?.agents.find(a => a.id === agentId) ?? data?.agents[0];
-  const thread = useMemo(() => (data && agent ? data.messages.filter(m => m.agentId === agent.id) : []), [data, agent]);
+  const thread = data && agent ? data.messages.filter(m => m.agentId === agent.id) : [];
   /** Spec 48 — memory proposals wait in the thread; a person saves or dismisses each. */
   const saveProposal = async (proposalId: string, teamId: string, p: { kind: string; text: string }) => {
     if (await act("saveMemory", { teamId, text: p.text, kind: p.kind }, "Saved to this organisation's memory")) await act("deleteProposalMessage", { messageId: proposalId });
@@ -1046,7 +1157,7 @@ export default function Workbench() {
   /** Only a message the gateway actually produced counts as a reply; a seeded greeting does not. */
   const lastReply = [...thread].reverse().find(m => m.role === "assistant" && m.kind !== "routine_proposal" && m.metadata?.provider);
   /** The board also returns hops that document an older reply, so a "today" label must say so. */
-  const delegationsToday = (data?.delegations ?? []).filter(d => d.createdAt.slice(0, 10) === new Date().toISOString().slice(0, 10));
+  const delegationsToday = (data?.delegations ?? []).filter(d => d.createdAt.slice(0, 10) === data?.scheduler.now.slice(0, 10));
   const lastMessageOf = (id: string) => (data?.messages ?? []).filter(m => m.agentId === id).pop();
   const messageCountOf = (id: string) => (data?.messages ?? []).filter(m => m.agentId === id).length;
   /** Posts in an organisation's channel — the count on the bench's channel entry. */
@@ -1060,7 +1171,8 @@ export default function Workbench() {
   const registryRows = useMemo(() => searchRegistry(data?.registry ?? [], registryQuery), [data, registryQuery]);
 
   /* ── the workbench computes: what each seat is doing, and what the server recorded ── */
-  const nowMs = Date.now();
+  // Use the board’s observed server time, not a new and potentially skewed render clock.
+  const nowMs = Date.parse(data?.scheduler.now ?? "");
   const dueRoutines = useMemo(() => (data?.routines ?? []).filter(r => r.enabled && r.nextRunAt && new Date(r.nextRunAt).getTime() <= nowMs), [data, nowMs]);
   const seatTone = useMemo(() => {
     const map = new Map<string, Tone>();
@@ -1097,7 +1209,7 @@ export default function Workbench() {
   }, [data]);
   const unfiled = useMemo(() => (data?.agents ?? []).filter(a => !a.teamId), [data]);
   /** The selected seat's reporting line, in words, for the identity bar. `manager_id` is the source. */
-  const reportsLine = useMemo(() => {
+  const reportsLine = (() => {
     if (!data || !agent?.managerId) return null;
     const manager = data.agents.find(a => a.id === agent.managerId);
     if (!manager) return null;
@@ -1110,13 +1222,13 @@ export default function Workbench() {
       cursor = up;
     }
     return `reports to ${chain.join(" · ")}`;
-  }, [data, agent]);
+  })();
 
   const openSeat = (id: string) => { setAgentId(id); setPane(null); setRail(false); setActivity(false); };
 
   /* Activity board rows: every one is a stored row (run, delegation, approval, event) or a live
    * SSE fact this client itself received. Nothing here is decorative. */
-  const inFlight = useMemo(() => {
+  const inFlight = (() => {
     const rows: { label: string; note?: string }[] = [];
     if (!activeTurn) return rows;
     const subject = activeTurn.origin.responder;
@@ -1125,8 +1237,8 @@ export default function Workbench() {
     if (stream) { const r = splitReasoning(stream); rows.push({ label: `${subject} is ${r.reasoning && !r.answer ? "reasoning" : "answering"}`, note: `${stream.length} chars received · saved when the reply completes` }); }
     else rows.push({ label: `${subject} is waiting on the model`, note: "the request was sent; nothing has arrived yet" });
     return rows;
-  }, [activeTurn, consulting, stream, livePosts.length]);
-  const waitingRows = useMemo(() => {
+  })();
+  const waitingRows = (() => {
     if (!data) return [];
     return data.runs.filter(r => ["WAITING_FOR_TOOL", "QUEUED", "RUNNING"].includes(r.status)).map(r => ({
       run: r, tone: toneOf(r.status, isSample(r)) as Tone,
@@ -1134,7 +1246,7 @@ export default function Workbench() {
         : r.status === "WAITING_FOR_TOOL" ? r.routineId ? "the daily model budget was reached, so it waited instead of spending more" : "the daily model budget stopped this brief part-way"
         : "queued behind the worker",
     }));
-  }, [data]);
+  })();
 
   if (loading) return <div style={{ display: "grid", placeItems: "center", height: "100dvh" }}><span className="mark"><Sparkles size={15} /></span><p style={{ color: "var(--ink-2)", fontSize: 13, marginTop: 12 }}>Opening your workspace…</p></div>;
   if (!data && signInProviders !== null) return <main className="blank" style={{ margin: "clamp(16px, 6vw, 64px) auto", maxWidth: 480 }} aria-labelledby="signin-heading">
@@ -1622,6 +1734,7 @@ export default function Workbench() {
             <h2>Nothing has been briefed here yet</h2>
             <p>{briefReadiness.ready ? <>Say what you want done. {briefLead?.name ?? "The lead"} answers as the organisation: any teammate it pulls in posts its own answer in this channel, and the report names those posts.</> : briefLead ? "Draft what you want done below; the lead must be ready before the brief can be sent." : briefReadiness.reason}</p>
           </div>}
+          <ConversationSearch key={`${composerActionKey}:${channel.id}:history`} workspaceId={data.workspace.id} kind="team" subjectId={channel.id} />
           <div className="thread channel">
             {data.olderMessages && <button className="ghost load-earlier" type="button" disabled={earlierBusy} onClick={() => void loadEarlier()}><ArrowDown size={13} />{earlierBusy ? "Loading…" : "Load earlier history"}</button>}
             {channelFeed.map((m, i) => {
@@ -1691,6 +1804,7 @@ export default function Workbench() {
           </div>
         </>}
 
+        {!pane && agent && <ConversationSearch key={`${composerActionKey}:${agent.id}:history`} workspaceId={data.workspace.id} kind="seat" subjectId={agent.id} />}
         {!pane && agent && <div className="thread">
           {!thread.length && <div className="thread-empty">
             <span className="entry-face" style={hue}><FaceIcon agent={agent} /></span>
@@ -1741,46 +1855,7 @@ export default function Workbench() {
                       {hop ? <><ReasoningFold text={hop.answer} model={hop.model} /><div className="consult-a">{splitReasoning(hop.answer).answer || "Their answer was reasoning only — see the block above."}</div></> : <p className="consult-a muted">Their answer is recorded but was not kept for display.</p>}
                     </div>;
                   })}
-                  {m.kind === "org_proposal" && <div className="team-card">
-                    {(() => {
-                      const seats = (m.metadata?.agents as Seat[] ?? []).filter(x => x && x.name);
-                      const team = String(m.metadata?.team ?? "New organisation");
-                      return <>
-                        <div className="team-card-head"><span className="mark"><Network size={13} /></span><div><strong>{team}</strong><span>{seats.length} seats · nothing created yet · they would report to {agent.name}</span></div></div>
-                        <div className="org-chart">{orgTree(seats).map(node => <OrgBranch key={node.name} node={node} depth={0} />)}</div>
-                        <div className="team-card-foot">
-                          <span>Confirm and every seat exists inside one organisation, able to ask any other seat in it. The top of the chart becomes the lead you brief, and its summons post in that channel.</span>
-                          <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createOrg", { team, brief: String(m.metadata?.brief ?? ""), members: seats, provider: agent.provider, managerId: agent.id, onBehalfOf: agent.id }, `${team} founded with ${seats.length} seats`)}>Create {seats.length} seats<ArrowRight size={14} /></button>
-                        </div>
-                      </>;
-                    })()}
-                  </div>}
-                  {m.kind === "team_proposal" && <div className="team-card">
-                    <div className="team-card-head"><span className="mark"><Users size={13} /></span><div><strong>{String(m.metadata?.team ?? "New team")}</strong><span>{(m.metadata?.agents as { name: string; role: string }[] ?? []).length} teammates · nothing created yet</span></div></div>
-                    <ul className="team-roster">{(m.metadata?.agents as { name: string; role: string; instructions: string }[] ?? []).map(a => <li key={a.name}><b>{a.name}</b><span>{a.role}</span><em>{a.instructions}</em></li>)}</ul>
-                    <div className="team-card-foot">
-                      <span>They will be able to consult each other on your next question.</span>
-                      <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createTeam", { team: String(m.metadata?.team ?? "New team"), agents: m.metadata?.agents ?? [], provider: agent.provider, onBehalfOf: agent.id }, "Team created")}>Create team<ArrowRight size={14} /></button>
-                    </div>
-                  </div>}
-                  {m.metadata?.handoffFrom ? <div className="consult">
-                    <div className="consult-head"><ArrowLeft size={13} /><span><b>{String(m.metadata.handoffFrom)}</b> handed this turn to <b>{String(m.metadata?.authoredByName ?? agent.name)}</b></span><time className="mono">{clock(m.createdAt)}</time></div>
-                    <p className="consult-q">{String(m.metadata?.reason ?? "")}</p>
-                  </div> : null}
-                  {m.kind === "approval_request" ? (() => {
-                    const approval = data.approvals.find(a => a.id === String(m.metadata?.approvalId));
-                    const pending = approval?.status === "PENDING" && !approval.detail.startsWith("Sample approval");
-                    return <div className="propose">
-                      <div style={{ minWidth: 0 }}><b>{String(m.metadata?.title ?? "Approval needed")}</b><span> · {String(m.metadata?.detail ?? "")}</span></div>
-                      {pending && approval ? <span className="propose-actions"><button disabled={writeBlocked} className="ghost" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "REJECTED" }, "Rejected"); }}>Reject</button><button disabled={writeBlocked} className="primary" aria-disabled={busy} data-approval-id={approval.id} data-approval-destination={`approval-message-${m.id}`} onClick={() => { if (!busy) void act("decideApproval", { approvalId: approval.id, decision: "APPROVED" }, "Recorded. Nothing was sent."); }}>Approve</button></span>
-                        : <span className="hint" id={`approval-message-${m.id}`} tabIndex={-1}>{approval?.status === "REAPPROVAL_REQUIRED" ? "Reapproval required — ask the seat to raise a fresh request." : approval?.status === "EXPIRED" ? "Expired — ask the seat to raise a fresh request." : approval?.status === "APPROVED" ? "Approved" : approval?.status === "REJECTED" ? "Rejected" : "No actionable approval in this view."}</span>}
-                    </div>;
-                  })() : null}
-                  {m.kind === "routine_proposal" && <div className="propose">
-                    <div style={{ minWidth: 0 }}><b>{String(m.metadata?.name ?? "New routine")}</b><span> · {String(m.metadata?.schedule ?? "Every day at 8:00 AM")} · {data.workspace.timezone}</span>
-                      <RoutinePreflight compact seat={agent} profiles={data.profiles} usage={data.limits.usage} dailyModelCalls={data.limits.dailyModelCalls} scheduler={data.scheduler.headline} /></div>
-                    <button className="primary" disabled={writeBlocked || busy} onClick={() => act("createRoutine", { agentId: agent.id, name: String(m.metadata?.name ?? "New routine"), description: String(m.metadata?.description ?? ""), schedule: String(m.metadata?.schedule ?? "Every day at 8:00 AM") }, "Routine saved")}>Save<ArrowRight size={14} /></button>
-                  </div>}
+                  <MessageProposalActions m={m} agent={agent} data={data} writeBlocked={writeBlocked} busy={busy} onAction={act} />
                   {(() => {
                     const sources = Array.isArray(m.metadata?.sources) ? m.metadata.sources as { title?: string; url?: string; index?: number }[] : [];
                     const report = (m.metadata?.citations ?? null) as { unresolved?: unknown } | null;
@@ -2223,6 +2298,7 @@ export default function Workbench() {
         </div>}
 
         {pane === "research" && <ResearchPane
+        key={JSON.stringify([draftScope, draftGeneration, (data.research.projects.find(p => p.id === researchId) ?? data.research.projects[0])?.id ?? null])}
         projects={data.research.projects}
         sources={data.research.sources}
         findings={data.research.findings}
@@ -2391,6 +2467,7 @@ export default function Workbench() {
       <div className="board-head">
         <strong>Activity</strong>
         <span className="push" />
+        <button type="button" className="icon-btn" aria-label="Refresh activity" title="Check the latest stored activity" onClick={() => { void load(); }}><RotateCcw size={15} /></button>
         <button className="icon-btn only-narrow" onClick={() => setActivity(false)} aria-label="Close activity"><X size={15} /></button>
       </div>
       <div className="board-body">
@@ -2429,7 +2506,7 @@ export default function Workbench() {
           {upcoming.map(r => <button className="bd-row" key={r.id} onClick={() => openSeat(r.agentId)}>
             <span className="st"><i /></span>
             <span className="bd-main"><b>{r.name}</b><em>{byId(r.agentId)?.name ?? "removed seat"} · {describeSchedule(r.schedule, r.timezone)}</em></span>
-            <span className="bd-side"><time className="mono">{stamp(r.nextRunAt!)} · in {agoTo(r.nextRunAt!)}</time></span>
+            <span className="bd-side"><time className="mono">{stamp(r.nextRunAt!)} · in {agoTo(r.nextRunAt!, nowMs)}</time></span>
           </button>)}
         </div>
 
@@ -2606,13 +2683,10 @@ function ResearchPane({ projects, sources, findings, agents, teams, projectId, o
   const writeBlocked = useContext(ReadOnlyWorkspace);
   const project = projects.find(p => p.id === projectId) ?? projects[0] ?? null;
   const [editing, setEditing] = useState(false);
-  const [edit, setEdit] = useState({ name: "", question: "", agentId: "", teamId: "" });
+  const [edit, setEdit] = useState(() => ({ name: project?.name ?? "", question: project?.question ?? "", agentId: project?.agentId ?? "", teamId: project?.teamId ?? "" }));
   const [mode, setMode] = useState<"fetch" | "paste">("fetch");
   const [src, setSrc] = useState({ url: "", text: "", title: "", note: "", tag: "" });
   const [finding, setFinding] = useState({ text: "", sourceIds: [] as string[] });
-  useEffect(() => {
-    if (project) setEdit({ name: project.name, question: project.question, agentId: project.agentId ?? "", teamId: project.teamId ?? "" });
-  }, [project?.id]);
 
   if (!project) return <div className="pane">
     <div className="pane-head"><div><p>A project is a question, the sources behind it, and the findings that cite them.</p></div><div className="push" /><button disabled={writeBlocked} className="primary" onClick={onNew}><Plus size={15} />New project</button></div>
@@ -2801,7 +2875,9 @@ function CapabilitiesEditor({ caps, setCaps, teammates, toolNotes }: { caps: Cap
         <input disabled={writeBlocked} value={srv.name} maxLength={40} aria-label={`Server ${i + 1} name`} placeholder="server name" onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, name: e.target.value } : s) })} />
         <select disabled={writeBlocked} value={srv.transport} aria-label={`Server ${i + 1} transport`} onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, transport: e.target.value } : s) })}><option value="stdio">stdio</option><option value="http">http</option></select>
         {srv.transport === "http" && <label className="caps-label"><input disabled={writeBlocked} type="checkbox" checked={srv.ephemeralSession === true}
-          onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, ephemeralSession: e.target.checked } : s) })} />Use a session for Tools only (not model calls)</label>}
+          onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, ephemeralSession: e.target.checked, modelSession: e.target.checked && s.modelSession === true } : s) })} />Use a session for Tools</label>}
+        {srv.transport === "http" && srv.ephemeralSession && <label className="caps-label"><input disabled={writeBlocked} type="checkbox" checked={srv.modelSession === true}
+          onChange={e => setCaps({ ...caps, mcpServers: caps.mcpServers.map((s, j) => j === i ? { ...s, modelSession: e.target.checked } : s) })} />Also allow model-selected reads when the tool loop is on</label>}
         <button disabled={writeBlocked} type="button" className="icon-btn" aria-label={`Remove ${srv.name || "server"}`} onClick={() => setCaps({ ...caps, mcpServers: caps.mcpServers.filter((_, j) => j !== i) })}><X size={15} /></button>
       </div>)}
       <div><button type="button" className="ghost" disabled={writeBlocked || (caps.mcpServers.length >= 6)} onClick={() => setCaps({ ...caps, mcpServers: [...caps.mcpServers, { name: "", transport: "stdio" }] })}><Plus size={14} />Add server</button></div>
