@@ -132,7 +132,8 @@ export async function verifyIdToken(idToken: string, provider: AuthProvider, opt
   if (claims.iss !== provider.issuer) return { error: "The ID token was issued by someone else." };
   const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (!aud.includes(provider.clientId)) return { error: "The ID token was not meant for this client." };
-  if (typeof claims.exp === "number" && claims.exp <= now) return { error: "The ID token had already expired." };
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) return { error: "The ID token has no valid expiration time." };
+  if (claims.exp <= now) return { error: "The ID token had already expired." };
   if (typeof claims.nbf === "number" && claims.nbf > now + 30) return { error: "The ID token is not valid yet." };
   if (opts.nonce && claims.nonce !== opts.nonce) return { error: "The ID token's nonce does not match this browser's flow." };
   if (typeof claims.sub !== "string" || !claims.sub) return { error: "The ID token carries no subject." };
