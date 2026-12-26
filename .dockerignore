@@ -1,8 +1,11 @@
 node_modules
 .next
 .git
+# Runtime env files are supplied by Compose, never by COPY . . during image builds.
 .env
-.env.local
+.env.*
+**/.env
+**/.env.*
 *.pptx
 vibe_images
 .impeccable
