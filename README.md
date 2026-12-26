@@ -1,6 +1,52 @@
 # Arova
 
-Arova is an agent workspace built with Next.js, PostgreSQL, Drizzle ORM, and Tailwind CSS.
+Arova is a self-hosted agent workspace for chat, teams, delegation, scheduled routines and approval-aware tools, built with Next.js, PostgreSQL, Drizzle ORM, and Tailwind CSS.
+
+## First try: local Docker demo
+
+For a **fresh checkout** on your own Linux/macOS or WSL2 computer with a current Docker Engine (28+), Docker Compose 2.24.4+, Bash and OpenSSL. This example binds the app only to IPv4 loopback, preserves the database and uploaded files, and leaves the in-process routine clock, the durable queue worker and the native sandbox off. It requires no model key or identity provider. It is an anonymous local demo, **not** a production or shared-user deployment; do not forward the port or expose it to a network. Avoid configuring scheduled work in this demo.
+
+Check `docker context show` first: use your own local engine, not a remote/shared Docker host. From the repository root in a clean terminal, create a private local configuration and a new attachment directory outside the checkout. The generated project name separates this demo's database volume from existing stacks. Do not use this setup to modify an existing installation.
+
+```bash
+(
+  set -eu
+  umask 077
+  if [ -e .env ] || [ -L .env ]; then
+    echo "Existing .env: stop and follow the upgrade guide instead." >&2
+    exit 1
+  fi
+  project="arova-quickstart-$(openssl rand -hex 8)"
+  password="$(openssl rand -hex 32)"
+  attachments="$HOME/$project-attachments"
+  mkdir -m 700 "$attachments"
+  set -C
+  printf 'COMPOSE_PROJECT_NAME=%s\nPOSTGRES_PASSWORD=%s\nAROVA_ATTACHMENTS_DIR="%s"\n' \
+    "$project" "$password" "$attachments" > .env
+)
+```
+
+If any command fails, stop rather than continuing. The generated database password is URI-safe and unique; keep `.env` private. To avoid inherited shell settings overriding these generated values, clear the relevant Compose variables before starting:
+
+```bash
+unset COMPOSE_PROJECT_NAME COMPOSE_PROFILES POSTGRES_PASSWORD AROVA_ATTACHMENTS_DIR
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml -f deploy/docker-compose.local.yml config --quiet
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml -f deploy/docker-compose.local.yml up -d --build --wait db app
+```
+
+Open **http://127.0.0.1:3000**. Create a first agent and send a harmless message: with no model configured, you should see an explicit local-mode notice, not a provider-generated answer. The first build can take several minutes. If startup fails, inspect `docker compose` service status using the same three files and the same `.env`; do not remove the database volume or attachment directory to troubleshoot.
+
+When finished, stop and remove this demo's containers and network without deleting its data (from the same checkout):
+
+```bash
+unset COMPOSE_PROJECT_NAME COMPOSE_PROFILES POSTGRES_PASSWORD AROVA_ATTACHMENTS_DIR
+docker compose --env-file .env -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.attachments.yml -f deploy/docker-compose.local.yml down
+```
+
+Keep the same `.env`, attachment directory and Compose files for the next start; never add `--volumes` to that command if you want to preserve the database. To set up real model access, authenticated HTTPS hosting, automatic routines, or the separately enabled worker, follow the [installation checks](#installation-checklist-configured-is-not-verified), [24/7 deployment and upgrade guide](docs/ALWAYS-ON.md), [attachment storage guide](docs/ATTACHMENT-STORAGE.md) and [release candidate checklist](docs/RELEASE-CHECKLIST.md). Do not use the local-only overlay for a production deployment.
 
 ## Run locally
 

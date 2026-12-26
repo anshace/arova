@@ -1,0 +1,19 @@
+# Fresh, local-only quickstart. Do not use for an existing or public deployment.
+# Compose >= 2.24.4 is required for !override: a normal merge would preserve the
+# base file's all-interface port alongside the new binding.
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set a unique URI-safe password in .env}"
+  app:
+    environment:
+      DATABASE_URL: &local-database-url "postgresql://arova:${POSTGRES_PASSWORD:?Set a unique URI-safe password in .env}@db:5432/arova"
+      REQUIRE_SIGNIN: "0"
+      SCHEDULER_WORKER: "off"
+      CRON_SECRET: ""
+      AROVA_SANDBOX_PROVIDER: ""
+    ports: !override
+      - "127.0.0.1:3000:3000"
+  worker:
+    environment:
+      DATABASE_URL: *local-database-url

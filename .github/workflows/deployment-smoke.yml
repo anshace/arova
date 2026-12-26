@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/deployment-smoke.yml"
       - "scripts/deployment-smoke.sh"
+      - "scripts/local-quickstart-smoke.sh"
       - "scripts/fixtures/**"
       - ".dockerignore"
       - "deploy/**"
@@ -83,6 +84,9 @@ jobs:
       - name: Build and exercise a disposable Compose deployment
         shell: bash
         run: bash scripts/deployment-smoke.sh
+      - name: Exercise the documented local quickstart
+        shell: bash
+        run: bash scripts/local-quickstart-smoke.sh
       - name: Check the runtime image footprint
         shell: bash
         env:
